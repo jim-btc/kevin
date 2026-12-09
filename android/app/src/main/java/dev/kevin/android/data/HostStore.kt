@@ -5,9 +5,18 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import dev.kevin.android.model.HostProfile
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
+
+@Serializable
+data class PromptSnippet(
+    val id: String,
+    val title: String,
+    val body: String,
+    val category: String = "General",
+)
 
 class HostStore(context: Context) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -121,6 +130,33 @@ class HostStore(context: Context) {
         prefs.edit().putString(KEY_CUSTOM_TITLES, json.encodeToString(titles)).apply()
     }
 
+    fun loadSnippets(): List<PromptSnippet> {
+        val raw = prefs.getString(KEY_PROMPT_SNIPPETS, null) ?: return DEFAULT_SNIPPETS
+        return runCatching { json.decodeFromString<List<PromptSnippet>>(raw) }.getOrDefault(DEFAULT_SNIPPETS)
+    }
+
+    fun saveSnippets(snippets: List<PromptSnippet>) {
+        prefs.edit().putString(KEY_PROMPT_SNIPPETS, json.encodeToString(snippets)).apply()
+    }
+
+    fun upsertSnippet(snippet: PromptSnippet): List<PromptSnippet> {
+        val current = loadSnippets().toMutableList()
+        val idx = current.indexOfFirst { it.id == snippet.id }
+        if (idx >= 0) {
+            current[idx] = snippet
+        } else {
+            current.add(snippet)
+        }
+        saveSnippets(current)
+        return current
+    }
+
+    fun deleteSnippet(snippetId: String): List<PromptSnippet> {
+        val updated = loadSnippets().filterNot { it.id == snippetId }
+        saveSnippets(updated)
+        return updated
+    }
+
     companion object {
         private const val PREFS_NAME = "kevin_android_secure_prefs"
         private const val KEY_CLIENT_ID = "client_id"
@@ -130,6 +166,40 @@ class HostStore(context: Context) {
         private const val KEY_HOST_KEY_FINGERPRINTS = "host_key_fingerprints_v1"
         private const val KEY_PINNED_SURFACE_IDS = "pinned_surface_ids_v1"
         private const val KEY_CUSTOM_TITLES = "custom_titles_v1"
+        private const val KEY_PROMPT_SNIPPETS = "prompt_snippets_v1"
+
+        val DEFAULT_SNIPPETS: List<PromptSnippet> = listOf(
+            PromptSnippet(
+                id = "default-run-tests",
+                title = "Run tests & fix",
+                body = "Run the test suite, inspect any failures, and fix them cleanly.",
+                category = "Testing",
+            ),
+            PromptSnippet(
+                id = "default-review-diff",
+                title = "Review diff",
+                body = "Review the current git diff for bugs, edge cases, and unnecessary changes, then summarize.",
+                category = "Review",
+            ),
+            PromptSnippet(
+                id = "default-explain-changes",
+                title = "Explain changes",
+                body = "Give me a concise summary of what changed, why, and what still needs verification.",
+                category = "Review",
+            ),
+            PromptSnippet(
+                id = "default-check-edge-cases",
+                title = "Check edge cases",
+                body = "Audit the changes for race conditions, null/empty states, and error handling gaps.",
+                category = "Review",
+            ),
+            PromptSnippet(
+                id = "default-commit-cleanly",
+                title = "Commit cleanly",
+                body = "Check git status and diff, make sure no secrets or temporary files are staged, and prepare a clean commit.",
+                category = "Git",
+            ),
+        )
 
         fun hostKeyId(host: String, port: Int): String = "${host.trim().lowercase()}:$port"
 

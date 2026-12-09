@@ -56,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,13 +67,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.ActionQueueKind
+import dev.kevin.android.model.AgentFilterMode
 import dev.kevin.android.model.AgentItem
+import dev.kevin.android.model.AgentSearchFilter
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.HostProfile
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.ssh.ProviderQuota
+import dev.kevin.android.ssh.RepoDiffstat
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.DetailSurface
 
@@ -97,6 +101,7 @@ fun AgentsScreen(
     onDismissBlocked: (String) -> Unit,
     pinnedSurfaceIds: Set<String> = emptySet(),
     customTitles: Map<String, String> = emptyMap(),
+    diffstatsByCwd: Map<String, RepoDiffstat> = emptyMap(),
     isCreatingAgent: Boolean = false,
     createAgentError: String? = null,
     onClearCreateAgentError: () -> Unit = {},
@@ -115,6 +120,8 @@ fun AgentsScreen(
     var wasCreating by remember { mutableStateOf(false) }
     var renamingAgent by remember { mutableStateOf<AgentItem?>(null) }
     var closingAgent by remember { mutableStateOf<AgentItem?>(null) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedFilterMode by rememberSaveable { mutableStateOf(AgentFilterMode.ALL) }
 
     LaunchedEffect(isCreatingAgent, createAgentError) {
         if (wasCreating && !isCreatingAgent && createAgentError == null && showNewAgentSheet) {
@@ -123,10 +130,31 @@ fun AgentsScreen(
         wasCreating = isCreatingAgent
     }
 
-    val pinnedAgents = remember(agents, pinnedSurfaceIds) {
-        agents.filter { it.surfaceId in pinnedSurfaceIds }
+    val filterCounts = remember(agents) { AgentSearchFilter.countByMode(agents) }
+    val filterOptions = remember(filterCounts) {
+        AgentFilterMode.entries.map { mode ->
+            FilterChipOption(
+                key = mode.name,
+                label = mode.label,
+                count = filterCounts[mode] ?: 0,
+            )
+        }
     }
-    val agentGroups = remember(agents) { groupAgentsForDisplay(agents) }
+    val filteredAgents = remember(agents, searchQuery, selectedFilterMode, customTitles) {
+        AgentSearchFilter.filter(agents, searchQuery, selectedFilterMode, customTitles)
+    }
+    val filteredIds = remember(filteredAgents) {
+        filteredAgents.mapTo(HashSet()) { it.surfaceId }
+    }
+    val hasActiveFilter = searchQuery.isNotBlank() || selectedFilterMode != AgentFilterMode.ALL
+    val visibleNeedsYou = remember(needsYou, filteredIds, hasActiveFilter) {
+        if (hasActiveFilter) needsYou.filter { it.agent.surfaceId in filteredIds } else needsYou
+    }
+
+    val pinnedAgents = remember(filteredAgents, pinnedSurfaceIds) {
+        filteredAgents.filter { it.surfaceId in pinnedSurfaceIds }
+    }
+    val agentGroups = remember(filteredAgents) { groupAgentsForDisplay(filteredAgents) }
     val recentCwds = remember(agents) {
         agents.map { it.cwd.trim() }.filter { it.isNotEmpty() }.distinct()
     }
@@ -412,17 +440,33 @@ fun AgentsScreen(
             )
         }
 
+        // V4: Agent Search & Filter bar
+        if (agents.isNotEmpty()) {
+            item(key = "agent-search-filter-bar") {
+                AgentSearchAndFilterBar(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    options = filterOptions,
+                    selectedKey = selectedFilterMode.name,
+                    onSelectKey = { key ->
+                        selectedFilterMode = AgentFilterMode.entries.firstOrNull { it.name == key }
+                            ?: AgentFilterMode.ALL
+                    },
+                )
+            }
+        }
+
         // Inline Needs You triage deck at top (just like Kevin iOS!)
-        if (needsYou.isNotEmpty()) {
+        if (visibleNeedsYou.isNotEmpty()) {
             item {
                 Text(
-                    text = "NEEDS YOU (${needsYou.size})",
+                    text = "NEEDS YOU (${visibleNeedsYou.size})",
                     style = MaterialTheme.typography.labelMedium,
                     color = KevinColors.StatusNeedsYou,
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            items(needsYou.take(3), key = { "needs-${it.agent.surfaceId}" }) { item ->
+            items(visibleNeedsYou.take(3), key = { "needs-${it.agent.surfaceId}" }) { item ->
                 LaunchedEffect(item.agent.surfaceId) {
                     if (item.prompt == null && !item.isEnriching) {
                         onEnrichPrompt(item.agent.surfaceId)
@@ -453,6 +497,38 @@ fun AgentsScreen(
                         )
                     }
                 }
+            } else if (filteredAgents.isEmpty()) {
+                item(key = "empty-filter-result") {
+                    val queryLabel = searchQuery.trim().ifEmpty { selectedFilterMode.label }
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                        border = BorderStroke(1.dp, KevinColors.Border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "No agents match '$queryLabel'",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = KevinColors.TextPrimary,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    searchQuery = ""
+                                    selectedFilterMode = AgentFilterMode.ALL
+                                },
+                                border = BorderStroke(1.dp, KevinColors.Accent.copy(alpha = 0.6f)),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Clear filter", color = KevinColors.Accent)
+                            }
+                        }
+                    }
+                }
             } else {
                 if (pinnedAgents.isNotEmpty()) {
                     item(key = "group-__pinned__") {
@@ -468,6 +544,7 @@ fun AgentsScreen(
                             isCollapsed = pinnedCollapsed,
                             pinnedSurfaceIds = pinnedSurfaceIds,
                             customTitles = customTitles,
+                            diffstatsByCwd = diffstatsByCwd,
                             onToggleCollapse = { pinnedCollapsed = !pinnedCollapsed },
                             onOpenAgent = onOpenAgent,
                             onTogglePin = onTogglePin,
@@ -486,6 +563,7 @@ fun AgentsScreen(
                         isCollapsed = isCollapsed,
                         pinnedSurfaceIds = pinnedSurfaceIds,
                         customTitles = customTitles,
+                        diffstatsByCwd = diffstatsByCwd,
                         onToggleCollapse = { collapsedGroups[group.key] = !isCollapsed },
                         onOpenAgent = onOpenAgent,
                         onTogglePin = onTogglePin,
@@ -614,6 +692,7 @@ private fun AgentGroupSection(
     isCollapsed: Boolean,
     pinnedSurfaceIds: Set<String> = emptySet(),
     customTitles: Map<String, String> = emptyMap(),
+    diffstatsByCwd: Map<String, RepoDiffstat> = emptyMap(),
     onToggleCollapse: () -> Unit,
     onOpenAgent: (surfaceId: String, surface: DetailSurface) -> Unit,
     onTogglePin: (String) -> Unit = {},
@@ -690,10 +769,12 @@ private fun AgentGroupSection(
                     group.agents.forEachIndexed { idx, agent ->
                         val isPinned = agent.surfaceId in pinnedSurfaceIds
                         val displayTitle = customTitles[agent.surfaceId]?.takeIf { it.isNotBlank() } ?: agent.displayName
+                        val diffstat = agent.cwd.takeIf { it.isNotBlank() }?.let { diffstatsByCwd[it] }
                         AgentRowItem(
                             agent = agent,
                             displayTitle = displayTitle,
                             isPinned = isPinned,
+                            diffstat = diffstat,
                             onClickChat = { onOpenAgent(agent.surfaceId, DetailSurface.CHAT) },
                             onClickTerminal = { onOpenAgent(agent.surfaceId, DetailSurface.TERMINAL) },
                             onClickDiffs = { onOpenAgent(agent.surfaceId, DetailSurface.DIFFS) },
@@ -866,6 +947,7 @@ private fun AgentRowItem(
     agent: AgentItem,
     displayTitle: String = agent.displayName,
     isPinned: Boolean = false,
+    diffstat: RepoDiffstat? = null,
     onClickChat: () -> Unit,
     onClickTerminal: () -> Unit,
     onClickDiffs: () -> Unit,
@@ -911,6 +993,13 @@ private fun AgentRowItem(
                     text = agent.agentSource,
                     style = MaterialTheme.typography.labelSmall,
                     color = KevinColors.TextMuted,
+                )
+            }
+            if (diffstat?.hasChanges == true) {
+                DiffstatBadge(
+                    additions = diffstat.additions,
+                    deletions = diffstat.deletions,
+                    changedFiles = diffstat.changedFiles,
                 )
             }
             if (agent.isUnread) {

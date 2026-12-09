@@ -107,6 +107,13 @@ fun KevinApp(
     val hostKeyFingerprints by vm.hostKeyFingerprints.collectAsStateWithLifecycle()
     val isReconnecting by vm.isReconnecting.collectAsStateWithLifecycle()
 
+    // V4 states
+    val diffstatsByCwd by vm.diffstatsByCwd.collectAsStateWithLifecycle()
+    val snippets by vm.snippets.collectAsStateWithLifecycle()
+    val snippetItems = remember(snippets) {
+        snippets.map { PromptSnippetItem(id = it.id, title = it.title, body = it.body, category = it.category) }
+    }
+
     var currentTab by remember {
         mutableStateOf(if (hosts.isEmpty()) MainTab.HOSTS else MainTab.AGENTS)
     }
@@ -188,6 +195,7 @@ fun KevinApp(
                             chatImageBase64 = chatImageBase64,
                             loadingChatImages = loadingChatImages,
                             activeSwarm = activeSwarm,
+                            snippets = snippetItems,
                             onStopAgent = { vm.stopAgent(sid) },
                             onUploadAttachment = { name, bytes -> vm.uploadChatAttachment(name, bytes) },
                             onClearAttachment = { vm.clearPendingAttachment() },
@@ -198,6 +206,10 @@ fun KevinApp(
                                 currentTab = MainTab.SWARMS
                                 vm.selectSwarm(brainDir)
                             },
+                            onSaveSnippet = { id, title, body, category ->
+                                vm.saveSnippet(id, title, body, category)
+                            },
+                            onDeleteSnippet = { vm.deleteSnippet(it) },
                             onShowMessage = { vm.showToast(it) },
                         )
 
@@ -211,6 +223,7 @@ fun KevinApp(
                             onResize = { c, r -> vm.resizeTerminal(sid, c, r) },
                             onSubmitLine = { line -> vm.submitTerminalLine(sid, line) },
                             onSendKey = { key -> vm.sendTerminalKey(sid, key) },
+                            onScrollLines = { lines -> vm.scrollCmuxPane(sid, lines) },
                         )
 
                         DetailSurface.DIFFS -> DiffsScreen(
@@ -355,6 +368,7 @@ fun KevinApp(
                         onDismissBlocked = { vm.dismissBlockedAgent(it) },
                         pinnedSurfaceIds = pinnedSurfaceIds,
                         customTitles = customTitles,
+                        diffstatsByCwd = diffstatsByCwd,
                         isCreatingAgent = isCreatingAgent,
                         createAgentError = createAgentError,
                         onClearCreateAgentError = { vm.clearCreateAgentError() },
@@ -377,6 +391,7 @@ fun KevinApp(
                         onOpenAgent = { sid, surface -> vm.openAgent(sid, surface) },
                         onDismissItem = { vm.dismissQueueItem(it) },
                         onMarkAllRead = { vm.markAllRead() },
+                        onSendReply = { sid, msg -> vm.sendChatMessage(sid, msg) },
                     )
 
                     MainTab.SWARMS -> SwarmsScreen(

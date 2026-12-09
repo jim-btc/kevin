@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.kevin.android.data.HostStore
+import dev.kevin.android.data.PromptSnippet
 import dev.kevin.android.model.ActionQueueEngine
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
@@ -35,6 +36,7 @@ import dev.kevin.android.ssh.PromptParser
 import dev.kevin.android.ssh.ProviderQuota
 import dev.kevin.android.ssh.PtyShellStream
 import dev.kevin.android.ssh.QuotaFetcher
+import dev.kevin.android.ssh.RepoDiffstat
 import dev.kevin.android.ssh.SkillsDiscoveryClient
 import dev.kevin.android.ssh.SlashCommandItem
 import dev.kevin.android.ssh.SshSessionManager
@@ -240,6 +242,20 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isReconnecting = MutableStateFlow(false)
     val isReconnecting: StateFlow<Boolean> = _isReconnecting
+
+    // V4: Inline Diffstats & Saved Prompt Snippets
+    private val _diffstatsByCwd = MutableStateFlow<Map<String, RepoDiffstat>>(emptyMap())
+    val diffstatsByCwd: StateFlow<Map<String, RepoDiffstat>> = _diffstatsByCwd
+
+    private val _snippets = MutableStateFlow(hostStore.loadSnippets())
+    val snippets: StateFlow<List<PromptSnippet>> = _snippets
+
+    @Volatile
+    private var isRefreshingDiffstats: Boolean = false
+    @Volatile
+    private var lastDiffstatRefreshMs: Long = 0L
+    @Volatile
+    private var initialDiffstatsLoaded: Boolean = false
 
     private val lastAlertedStatus = mutableMapOf<String, AgentStatus>()
 
@@ -476,7 +492,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
             // Collect flows
             collectorJobs += viewModelScope.launch {
-                cClient.rawAgents.collect { _rawCmuxAgents.value = it }
+                cClient.rawAgents.collect { rawList ->
+                    _rawCmuxAgents.value = rawList
+                    if (!initialDiffstatsLoaded && rawList.isNotEmpty()) {
+                        initialDiffstatsLoaded = true
+                        refreshDiffstats()
+                    }
+                }
             }
             collectorJobs += viewModelScope.launch {
                 cClient.grids.collect { _cmuxGrids.value = it }
@@ -600,6 +622,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _isRefreshingQueue.value = false
         _isLoadingSwarms.value = false
         _isRefreshingSwarmDetail.value = false
+        _diffstatsByCwd.value = emptyMap()
+        isRefreshingDiffstats = false
+        lastDiffstatRefreshMs = 0L
+        initialDiffstatsLoaded = false
         lastAlertedStatus.clear()
         KevinMonitorService.stop(getApplication())
     }
@@ -635,6 +661,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         launch { runCatching { kevind?.subscribeUnread() } }
                     }
                     refreshQuotas()
+                    refreshDiffstats()
                 }
             } finally {
                 _isRefreshingAgents.value = false
@@ -818,7 +845,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchDetailSurface(surface: DetailSurface) {
+        val prevSurface = _detailSurface.value
         _detailSurface.value = surface
+        if (prevSurface == DetailSurface.DIFFS && surface != DetailSurface.DIFFS) {
+            refreshDiffstats()
+        }
         val sid = _selectedSurfaceId.value ?: return
         when (surface) {
             DetailSurface.CHAT -> {
@@ -835,12 +866,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeAgentDetail() {
         val sid = _selectedSurfaceId.value
+        val wasDiffs = _detailSurface.value == DetailSurface.DIFFS
         _selectedSurfaceId.value = null
         if (sid != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 cmux?.clearViewport(sid)
                 _chatState.value.transcriptPath?.let { kevind?.unsubscribeChat(it) }
             }
+        }
+        if (wasDiffs) {
+            refreshDiffstats()
         }
     }
 
@@ -1420,9 +1455,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun scrollTerminal(surfaceId: String, lines: Int) {
+        if (lines == 0) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { cmux?.scroll(surfaceId, lines) }
         }
+    }
+
+    fun scrollCmuxPane(surfaceId: String, lines: Int) {
+        scrollTerminal(surfaceId, lines)
     }
 
     // --- Direct SSH PTY Shell Fallback (works even without cmux) ---
@@ -1518,6 +1558,45 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         ptyShell = null
         runCatching { prev?.close() }
         _fallbackShellConnected.value = false
+    }
+
+    // --- V4: Batch Git Diffstats & Saved Prompt Snippets ---
+
+    fun refreshDiffstats() {
+        if (!ssh.isConnected || isRefreshingDiffstats) return
+        val now = System.currentTimeMillis()
+        if (now - lastDiffstatRefreshMs < DIFFSTAT_THROTTLE_MS) return
+        val cwds = agents.value.mapNotNull { it.cwd.takeIf { c -> c.isNotBlank() } }
+        if (cwds.isEmpty()) return
+
+        isRefreshingDiffstats = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val stats = GitDiffClient.loadBatchDiffstats(ssh, cwds)
+                _diffstatsByCwd.value = stats
+                lastDiffstatRefreshMs = System.currentTimeMillis()
+            } finally {
+                isRefreshingDiffstats = false
+            }
+        }
+    }
+
+    fun saveSnippet(id: String?, title: String, body: String, category: String) {
+        val cleanTitle = title.trim()
+        val cleanBody = body.trim()
+        val cleanCategory = category.trim().ifBlank { "General" }
+        if (cleanTitle.isEmpty() || cleanBody.isEmpty()) return
+        val snippet = PromptSnippet(
+            id = id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
+            title = cleanTitle,
+            body = cleanBody,
+            category = cleanCategory,
+        )
+        _snippets.value = hostStore.upsertSnippet(snippet)
+    }
+
+    fun deleteSnippet(id: String) {
+        _snippets.value = hostStore.deleteSnippet(id)
     }
 
     // --- V2: Quota Headroom ---
@@ -1859,5 +1938,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         disconnectInternal()
+    }
+
+    companion object {
+        private const val DIFFSTAT_THROTTLE_MS = 30_000L
     }
 }

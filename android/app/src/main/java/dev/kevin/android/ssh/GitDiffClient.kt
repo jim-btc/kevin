@@ -22,11 +22,103 @@ data class GitRepoDiffState(
     val error: String? = null,
 )
 
+data class RepoDiffstat(
+    val cwd: String,
+    val additions: Int,
+    val deletions: Int,
+    val changedFiles: Int,
+) {
+    val hasChanges: Boolean
+        get() = additions > 0 || deletions > 0 || changedFiles > 0
+}
+
 /**
  * Fetches git status, numstat, unified diffs, and file contents from the Mac over SSH.
  */
 object GitDiffClient {
+    private const val MAX_BATCH_CWDS = 24
+    private const val CWD_MARKER_PREFIX = "===CWD:"
+    private const val MARKER_SUFFIX = "==="
+    private const val FILES_PREFIX = "FILES:"
+
     private fun shellQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+    suspend fun loadBatchDiffstats(
+        ssh: SshSessionManager,
+        cwds: Collection<String>,
+    ): Map<String, RepoDiffstat> {
+        val uniqueCwds = cwds.asSequence()
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(MAX_BATCH_CWDS)
+            .toList()
+        if (uniqueCwds.isEmpty()) return emptyMap()
+
+        val quotedDirs = uniqueCwds.joinToString(" ") { shellQuote(it) }
+        val cmd = """
+            for d in $quotedDirs; do
+              git -C "${'$'}d" rev-parse --show-toplevel >/dev/null 2>&1 || continue
+              printf '===CWD:%s===\n' "${'$'}d"
+              FILES=${'$'}(git -C "${'$'}d" status --porcelain=v1 2>/dev/null | wc -l | tr -d ' ')
+              printf 'FILES:%s\n' "${'$'}FILES"
+              if git -C "${'$'}d" rev-parse --verify HEAD >/dev/null 2>&1; then
+                git -C "${'$'}d" diff --numstat HEAD 2>/dev/null
+              else
+                git -C "${'$'}d" diff --numstat --cached 2>/dev/null
+                git -C "${'$'}d" diff --numstat 2>/dev/null
+              fi
+            done
+        """.trimIndent()
+
+        val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 8_000) }.getOrNull() ?: return emptyMap()
+        return parseBatchDiffstats(res.stdout)
+    }
+
+    fun parseBatchDiffstats(output: String): Map<String, RepoDiffstat> {
+        if (output.isBlank()) return emptyMap()
+        val results = linkedMapOf<String, RepoDiffstat>()
+        var currentCwd: String? = null
+        var additions = 0
+        var deletions = 0
+        var changedFiles = 0
+
+        fun flushCurrent() {
+            val cwd = currentCwd ?: return
+            val stat = RepoDiffstat(
+                cwd = cwd,
+                additions = additions,
+                deletions = deletions,
+                changedFiles = changedFiles,
+            )
+            if (stat.hasChanges) {
+                results[cwd] = stat
+            }
+        }
+
+        for (rawLine in output.lineSequence()) {
+            val line = rawLine.trimEnd('\r')
+            if (line.startsWith(CWD_MARKER_PREFIX) && line.endsWith(MARKER_SUFFIX)) {
+                flushCurrent()
+                currentCwd = line.removePrefix(CWD_MARKER_PREFIX).removeSuffix(MARKER_SUFFIX)
+                additions = 0
+                deletions = 0
+                changedFiles = 0
+                continue
+            }
+            if (currentCwd == null) continue
+            if (line.startsWith(FILES_PREFIX)) {
+                changedFiles = line.removePrefix(FILES_PREFIX).trim().toIntOrNull() ?: 0
+                continue
+            }
+            val parts = line.split('\t')
+            if (parts.size >= 3) {
+                additions += parts[0].trim().toIntOrNull() ?: 0
+                deletions += parts[1].trim().toIntOrNull() ?: 0
+            }
+        }
+        flushCurrent()
+        return results
+    }
 
     suspend fun loadRepoStatus(ssh: SshSessionManager, cwd: String): GitRepoDiffState {
         if (cwd.isBlank()) {

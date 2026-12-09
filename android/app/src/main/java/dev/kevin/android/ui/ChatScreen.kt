@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
@@ -247,12 +248,15 @@ fun ChatScreen(
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
     activeSwarm: SwarmRoomSnapshot? = null,
+    snippets: List<PromptSnippetItem> = emptyList(),
     onStopAgent: () -> Unit = {},
     onUploadAttachment: (fileName: String, bytes: ByteArray) -> Unit = { _, _ -> },
     onClearAttachment: () -> Unit = {},
     onAnswerInteractiveQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenSwarm: (String) -> Unit = {},
+    onSaveSnippet: (id: String?, title: String, body: String, category: String) -> Unit = { _, _, _, _ -> },
+    onDeleteSnippet: (String) -> Unit = {},
     onShowMessage: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -263,6 +267,7 @@ fun ChatScreen(
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
     var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
+    var showSnippetsSheet by remember { mutableStateOf(false) }
 
     val latestInteractiveKey = remember(timelineItems) {
         timelineItems.lastOrNull {
@@ -538,6 +543,18 @@ fun ChatScreen(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+                IconButton(
+                    enabled = !chatState.isSending,
+                    onClick = { showSnippetsSheet = true },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BookmarkBorder,
+                        contentDescription = "Snippets",
+                        tint = KevinColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
@@ -605,6 +622,25 @@ fun ChatScreen(
             imageBytes = bytes,
             title = title,
             onDismiss = { fullscreenImage = null },
+        )
+    }
+
+    if (showSnippetsSheet) {
+        SnippetsSheetDialog(
+            snippets = snippets,
+            onInsert = { snippetBody ->
+                val cleanBody = snippetBody.trim()
+                if (cleanBody.isNotEmpty()) {
+                    draft = if (draft.isBlank()) {
+                        cleanBody
+                    } else {
+                        "${draft.trimEnd()}\n$cleanBody"
+                    }
+                }
+            },
+            onSaveSnippet = onSaveSnippet,
+            onDeleteSnippet = onDeleteSnippet,
+            onDismiss = { showSnippetsSheet = false },
         )
     }
 }

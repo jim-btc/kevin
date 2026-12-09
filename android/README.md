@@ -4,8 +4,13 @@ Native Kotlin + Jetpack Compose Android control room for coding agents running o
 
 Zero relay servers. Zero third-party accounts. Connects straight to your Mac over SSH (Tailscale or LAN).
 
-## Features (v0.3.1)
+## Features (v0.4.0)
 
+- **Agent Search & Filter Bar:** Multi-token search across titles, custom names, repos, folders, harnesses, and summaries, plus filter pills (`All`, `Needs You`, `Working`, `Unread`) with live counts.
+- **Inline Git Diffstat Badges:** Batch-fetched `+42 -12` (and untracked/binary file-count) badges rendered inline on agent rows, auto-refreshed on connect, pull-to-refresh, and returning from Diffs.
+- **Action Queue Triage Stepper (`Triage (N)`):** Full-screen modal triage stepper on the Queue tab to step through blocked prompts and unread updates with prompt choices, copyable details, and quick replies.
+- **Saved Prompt Snippets:** Persistent encrypted snippet library (`Saved Snippets`) in the Chat composer bar for one-tap prompt insertion, creation, editing, and deletion.
+- **Terminal Touch Scroll:** Two-way `cmux.scroll` vertical drag & overscroll bridge on live cmux panes, scrollback auto-scroll lock, and a floating `↓ Bottom` jump pill across both `cmux` Terminal and Direct SSH Shell.
 - **Mac Hosts Manager & TOFU SSH Security:** Encrypted local storage (`EncryptedSharedPreferences`) for multiple Mac SSH profiles (Ed25519/RSA private key or password with macOS PAM `keyboard-interactive` support), Trust-On-First-Use (TOFU) SHA-256 host-key verification with key-change alerts, and automatic exponential-backoff reconnect on resume or network switches.
 - **Direct `cmux` + `kevind` Bridges:** Runs Kevin's exact `cmux_host_loop.py` over SSH and bridges `kevind`'s `transcript-index.sock` to an RFC 6455 WebSocket over `127.0.0.1` for real-time transcripts and cross-device unread sync.
 - **Agents Control Room (Pin, Rename, Launch, Stop, Close):** Live workspace/pane list with collapsible Pinned section, custom pane titles, one-tap Stop interrupt, `+` New Agent/Terminal sheet (`agy`, `claude`, `codex`, or shell), close-pane confirmation, and inline `Needs You` triage cards.

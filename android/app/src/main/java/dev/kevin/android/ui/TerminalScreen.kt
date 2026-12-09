@@ -2,6 +2,7 @@ package dev.kevin.android.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -42,12 +43,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -57,6 +65,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kevin.android.model.AgentItem
@@ -69,6 +78,8 @@ import dev.kevin.android.terminal.TerminalLine
 import dev.kevin.android.terminal.TerminalSnapshot
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.DetailSurface
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private data class QuickKey(val label: String, val cmuxKey: String, val rawBytes: ByteArray)
 
@@ -99,18 +110,30 @@ fun CmuxTerminalScreen(
     onResize: (cols: Int, rows: Int) -> Unit,
     onSubmitLine: (String) -> Unit,
     onSendKey: (String) -> Unit,
+    onScrollLines: (Int) -> Unit = {},
 ) {
     var fontSizeSp by remember { mutableFloatStateOf(11.5f) }
     var inputLine by remember { mutableStateOf("") }
     var lastRequestedSize by remember(agent?.surfaceId) { mutableStateOf(0 to 0) }
+    var userScrolledUp by remember(agent?.surfaceId) { mutableStateOf(false) }
+    var accumulatedDragPx by remember(agent?.surfaceId) { mutableFloatStateOf(0f) }
+    var lastScrollDispatchMs by remember(agent?.surfaceId) { mutableLongStateOf(0L) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val isAlternateScreen = grid?.activeScreen == "alternate"
 
     val renderedLines = remember(grid) {
         if (grid == null) emptyList() else renderCmuxGridLines(grid)
     }
 
+    LaunchedEffect(listState.isScrollInProgress, listState.canScrollForward) {
+        if (listState.isScrollInProgress) {
+            userScrolledUp = listState.canScrollForward
+        }
+    }
+
     LaunchedEffect(renderedLines.size) {
-        if (renderedLines.isNotEmpty()) {
+        if (renderedLines.isNotEmpty() && !userScrolledUp) {
             listState.scrollToItem(renderedLines.lastIndex)
         }
     }
@@ -130,11 +153,79 @@ fun CmuxTerminalScreen(
             onJumpNext = onJumpNext,
         )
 
+        val lineHeightPx = with(LocalDensity.current) {
+            (fontSizeSp * 1.35f).sp.toPx().coerceAtLeast(12f)
+        }
+
+        fun dispatchTouchScroll(dragDeltaY: Float) {
+            accumulatedDragPx += dragDeltaY
+            val rawLines = (accumulatedDragPx / lineHeightPx).toInt()
+            if (rawLines == 0) return
+            val now = System.currentTimeMillis()
+            if (now - lastScrollDispatchMs < 60L && abs(rawLines) < 3) return
+            val clamped = rawLines.coerceIn(-10, 10)
+            accumulatedDragPx -= rawLines * lineHeightPx
+            lastScrollDispatchMs = now
+            if (clamped > 0) {
+                userScrolledUp = true
+            }
+            onScrollLines(clamped)
+        }
+
+        val nestedScrollConnection = remember(agent?.surfaceId, lineHeightPx, isAlternateScreen) {
+            object : NestedScrollConnection {
+                override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                    if (source == NestedScrollSource.UserInput && isAlternateScreen && available.y != 0f) {
+                        dispatchTouchScroll(available.y)
+                        return Offset(0f, available.y)
+                    }
+                    return Offset.Zero
+                }
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                        val atTopOverscroll = !listState.canScrollBackward && available.y > 0f
+                        val atBottomOverscroll = !listState.canScrollForward && available.y < 0f && userScrolledUp
+                        if (atTopOverscroll || atBottomOverscroll) {
+                            dispatchTouchScroll(available.y)
+                            return Offset(0f, available.y)
+                        }
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                    accumulatedDragPx = 0f
+                    return Velocity.Zero
+                }
+            }
+        }
+
+        val canScrollLocally = listState.canScrollForward || listState.canScrollBackward
+        val touchDragModifier = if (grid != null && (isAlternateScreen || !canScrollLocally)) {
+            Modifier.pointerInput(agent?.surfaceId, isAlternateScreen, lineHeightPx) {
+                detectVerticalDragGestures(
+                    onDragEnd = { accumulatedDragPx = 0f },
+                    onDragCancel = { accumulatedDragPx = 0f },
+                ) { _, dragAmount ->
+                    dispatchTouchScroll(dragAmount)
+                }
+            }
+        } else {
+            Modifier
+        }
+
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(parseHexColor(grid?.terminalTheme?.background) ?: KevinColors.CodeBackground),
+                .background(parseHexColor(grid?.terminalTheme?.background) ?: KevinColors.CodeBackground)
+                .nestedScroll(nestedScrollConnection)
+                .then(touchDragModifier),
         ) {
             val fontScale = LocalDensity.current.fontScale
             val charWidthDp = fontSizeSp * fontScale * 0.62f
@@ -210,6 +301,23 @@ fun CmuxTerminalScreen(
                     }
                 }
             }
+
+            if (grid != null && renderedLines.isNotEmpty() && (userScrolledUp || listState.canScrollForward)) {
+                TerminalBottomPill(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp),
+                    onClick = {
+                        if (isAlternateScreen && userScrolledUp) {
+                            onScrollLines(-10)
+                        }
+                        userScrolledUp = false
+                        coroutineScope.launch {
+                            listState.animateScrollToItem(renderedLines.lastIndex)
+                        }
+                    },
+                )
+            }
         }
 
         // Quick-key bar
@@ -242,14 +350,22 @@ fun FallbackShellScreen(
     var fontSizeSp by remember { mutableFloatStateOf(11.5f) }
     var inputLine by remember { mutableStateOf("") }
     var lastSize by remember { mutableStateOf(0 to 0) }
+    var userScrolledUp by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
 
     val allLines = remember(snapshot) {
         renderTerminalSnapshot(snapshot)
     }
 
+    LaunchedEffect(listState.isScrollInProgress, listState.canScrollForward) {
+        if (listState.isScrollInProgress) {
+            userScrolledUp = listState.canScrollForward
+        }
+    }
+
     LaunchedEffect(allLines.size, snapshot.cursorRow) {
-        if (allLines.isNotEmpty()) {
+        if (allLines.isNotEmpty() && !userScrolledUp) {
             listState.scrollToItem(allLines.lastIndex)
         }
     }
@@ -394,6 +510,20 @@ fun FallbackShellScreen(
                     }
                 }
             }
+
+            if ((hasOutput || isShellConnected) && allLines.isNotEmpty() && (userScrolledUp || listState.canScrollForward)) {
+                TerminalBottomPill(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp),
+                    onClick = {
+                        userScrolledUp = false
+                        coroutineScope.launch {
+                            listState.animateScrollToItem(allLines.lastIndex)
+                        }
+                    },
+                )
+            }
         }
 
         QuickKeyStrip(onKey = { onSendBytes(it.rawBytes) })
@@ -406,6 +536,27 @@ fun FallbackShellScreen(
                 onSendBytes((inputLine + "\r").toByteArray(Charsets.UTF_8))
                 inputLine = ""
             },
+        )
+    }
+}
+
+@Composable
+private fun TerminalBottomPill(
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        color = KevinColors.Surface.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, KevinColors.Accent.copy(alpha = 0.65f)),
+        modifier = modifier,
+    ) {
+        Text(
+            text = "↓ Bottom",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = KevinColors.Accent,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }
 }

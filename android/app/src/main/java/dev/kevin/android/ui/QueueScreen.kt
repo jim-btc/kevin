@@ -35,9 +35,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kevin.android.model.ActionQueueItem
@@ -57,7 +63,10 @@ fun QueueScreen(
     onOpenAgent: (String, DetailSurface) -> Unit,
     onDismissItem: (ActionQueueItem) -> Unit,
     onMarkAllRead: () -> Unit,
+    onSendReply: (surfaceId: String, message: String) -> Unit = { _, _ -> },
 ) {
+    var showTriageSheet by remember { mutableStateOf(false) }
+
     KevinPullToRefreshBox(
         isRefreshing = isRefreshing,
         onRefresh = onRefresh,
@@ -71,36 +80,56 @@ fun QueueScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Action Queue",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = KevinColors.TextPrimary,
-                        )
-                        Text(
-                            text = "Blocked prompts first, then unread errors & finished turns",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = KevinColors.TextSecondary,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (queue.any { it.kind != ActionQueueKind.BLOCKED }) {
-                            TextButton(onClick = onMarkAllRead) {
-                                Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Read All")
-                            }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Action Queue",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = KevinColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Blocked prompts first, then unread errors & finished turns",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KevinColors.TextSecondary,
+                            )
                         }
-                        RefreshHeaderButton(
-                            isRefreshing = isRefreshing,
-                            onClick = onRefresh,
-                            contentDescription = "Refresh queue",
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (queue.any { it.kind != ActionQueueKind.BLOCKED }) {
+                                TextButton(onClick = onMarkAllRead) {
+                                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Read All")
+                                }
+                            }
+                            RefreshHeaderButton(
+                                isRefreshing = isRefreshing,
+                                onClick = onRefresh,
+                                contentDescription = "Refresh queue",
+                            )
+                        }
+                    }
+
+                    if (queue.isNotEmpty()) {
+                        Surface(
+                            onClick = { showTriageSheet = true },
+                            color = KevinColors.Accent,
+                            shape = RoundedCornerShape(999.dp),
+                        ) {
+                            Text(
+                                text = "Triage (${queue.size})",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -165,6 +194,21 @@ fun QueueScreen(
             }
         }
     }
+    }
+
+    if (showTriageSheet) {
+        ActionQueueTriageSheet(
+            queue = queue,
+            onEnrichPrompt = onEnrichPrompt,
+            onSubmitChoice = onSubmitChoice,
+            onSendReply = onSendReply,
+            onOpenAgent = { sid, surface ->
+                showTriageSheet = false
+                onOpenAgent(sid, surface)
+            },
+            onDismissItem = onDismissItem,
+            onClose = { showTriageSheet = false },
+        )
     }
 }
 
