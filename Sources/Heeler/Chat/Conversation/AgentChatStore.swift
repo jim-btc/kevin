@@ -871,6 +871,11 @@ final class AgentChatStore {
         self.resolution = resolution
         conversation = ChatConversationSnapshot()
         blocked = BlockedCardStore(program: program, io: source.screen)
+        blocked.onAutoTrusted = { [weak self] in
+            guard let self else { return }
+            self.sessionEvidenceMayHaveChanged()
+            self.wake()
+        }
         if source.requiresIndependentInputSession, !program.pinsComposerToSession {
             blocked.captureSessionCheck = { [weak self] in
                 guard let self, let session = followed?.sessionID else { return nil }
@@ -1746,10 +1751,15 @@ final class AgentChatStore {
         // an already-followed chat via show()/resume(), sync the known
         // transcript delta BEFORE blocking on the slower SSH process check,
         // then wake immediately on the next beat to confirm process binding.
+        // Only defer when a session is already bound (`!isAwaitingSession`):
+        // while `isAwaitingSession` is true, the guard below returns before
+        // polling, so deferring `refreshAgent()` would deadlock forever on
+        // "Waiting for the Agent to report its conversation."
         let isFollowingKnownTranscript: Bool
         if case .following = conversation.phase { isFollowingKnownTranscript = true } else { isFollowingKnownTranscript = false }
         let defersProcessRefreshForCachedSync =
             runningVisible
+            && !isAwaitingSession
             && engine != nil
             && followed != nil
             && source.sessionEvidence != nil
@@ -2105,7 +2115,10 @@ final class AgentChatStore {
     // MARK: Session
 
     private var sessionRecheckIsDue: Bool {
-        if agentRefreshFailure != nil || (isAwaitingSession && transcriptReadFailure != nil) {
+        if agentRefreshFailure != nil
+            || (isAwaitingSession && transcriptReadFailure != nil)
+            || (isVisible && isAwaitingSession && evidenceReason == nil && staleSession == nil)
+        {
             guard let lastAgentRefresh else { return true }
             return now().timeIntervalSince(lastAgentRefresh) >= timing.sessionRecheck
         }

@@ -870,6 +870,8 @@ struct AgentDetailHeaderTitle: Equatable {
     let kind: String
     let directory: String?
     var repoName: String? = nil
+    var repoRoot: String? = nil
+    var checkoutPath: String? = nil
     var connection: String?
 
     var folder: String? { directory.map(RemoteHostPath.lastComponent(of:)) }
@@ -888,7 +890,9 @@ extension AgentDetailHeaderTitle {
             title: AgentTerminalView.displayTitle(for: agent),
             kind: agent.agent.kind,
             directory: agent.agent.cwd.isEmpty ? nil : agent.agent.cwd,
-            repoName: agent.repositoryCheckout?.repoName)
+            repoName: agent.repositoryCheckout?.repoName,
+            repoRoot: agent.repositoryCheckout?.repoRoot,
+            checkoutPath: agent.repositoryCheckout?.checkoutPath)
     }
 
     init(hostName: String, serverKind: ServerKind?) {
@@ -1339,6 +1343,30 @@ struct AgentHeaderUsageSummary: Equatable, Sendable {
         var compactWindowsText: String {
             windows.map(\.compactText).joined(separator: " · ")
         }
+
+        /// Formats all active limit windows together with each window's own
+        /// reset countdown (e.g. both 5h and 7d resets instead of only the
+        /// soonest one).
+        func subtitle(now: Date, locale: Locale) -> String {
+            if windows.count <= 1 {
+                let metrics = compactWindowsText
+                guard let reset = windows.first?.resetsAt, reset > now else {
+                    return metrics
+                }
+                let countdown = AgentUsageStyle.countdown(to: reset, now: now, locale: locale)
+                return "\(metrics) · \(String(localized: "resets in \(countdown)"))"
+            }
+            return windows.map { window in
+                guard let reset = window.resetsAt, reset > now else {
+                    return window.compactText
+                }
+                let countdown = AgentUsageStyle.countdown(to: reset, now: now, locale: locale)
+                    .replacingOccurrences(of: " ", with: "\u{00A0}")
+                let resetText = String(localized: "resets \(countdown)")
+                    .replacingOccurrences(of: " ", with: "\u{00A0}")
+                return "\(window.compactText)\u{00A0}(\(resetText))"
+            }.joined(separator: " · ")
+        }
     }
 
     let rows: [SubscriptionRow]
@@ -1629,12 +1657,7 @@ private struct AgentHeaderUsageMenuContent: View {
         now: Date,
         locale: Locale
     ) -> String {
-        let metrics = row.compactWindowsText
-        guard let soonest = row.windows.compactMap(\.resetsAt).filter({ $0 > now }).min() else {
-            return metrics
-        }
-        let countdown = AgentUsageStyle.countdown(to: soonest, now: now, locale: locale)
-        return "\(metrics) · \(String(localized: "resets in \(countdown)"))"
+        row.subtitle(now: now, locale: locale)
     }
 }
 
@@ -2339,6 +2362,7 @@ struct AgentBottomControlBarModel {
     var surfaceSwitch: AgentDetailSurfaceSwitch? = nil
     var usageSummary: AgentHeaderUsageSummary? = nil
     var onRefreshUsage: (@MainActor () -> Void)? = nil
+    var onOpenFiles: (@MainActor () -> Void)? = nil
     /// Compact per-session context readout (e.g. `273K` or `44.0%`).
     var sessionContextText: String? = nil
 }
@@ -2721,7 +2745,7 @@ struct AgentBottomControlBar: View {
 /// controls (removed from the bar itself so session + repo own the pill), and
 /// styled agent switcher cards with status avatars, workspace/repo metadata,
 /// and status pills.
-private struct AgentSessionSwitcherSheet: View {
+struct AgentSessionSwitcherSheet: View {
     let model: AgentBottomControlBarModel
     let switcher: TerminalAgentSwitcher
     let controls: AgentSessionControls?
@@ -2819,16 +2843,19 @@ private struct AgentSessionSwitcherSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 if let controls {
                     let isInteractive = controls.isEnabled && model.connectionStatusTitle == nil
-                    let selectedModelID = controls.modelChoices.first {
-                        controls.modelMatches(model.sessionSettings?.model, $0.id)
-                    }?.id
+                    let ordered = Self.orderedModelChoices(
+                        from: controls.modelChoices,
+                        activeModel: model.sessionSettings?.model,
+                        matches: controls.modelMatches)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(controls.modelChoices, id: \.id) { choice in
-                                let isSelected = choice.id == selectedModelID
+                            ForEach(ordered.choices, id: \.id) { choice in
+                                let isSelected = choice.id == ordered.selectedID
                                 Button {
-                                    controls.setModel(choice.id)
+                                    if !isSelected {
+                                        controls.setModel(choice.id)
+                                    }
                                     dismiss()
                                 } label: {
                                     HStack(spacing: 5) {
@@ -2848,8 +2875,8 @@ private struct AgentSessionSwitcherSheet: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(!isInteractive)
-                                .opacity(isInteractive ? 1 : 0.55)
+                                .disabled(!isInteractive && !isSelected)
+                                .opacity(isInteractive || isSelected ? 1 : 0.55)
                             }
                         }
                     }
@@ -2996,6 +3023,27 @@ private struct AgentSessionSwitcherSheet: View {
         }
     }
 
+    /// Places the currently active model first in the strip so it is immediately
+    /// visible and highlighted without scrolling. If the active model is not in
+    /// `choices`, inserts a leading selected chip for it.
+    nonisolated static func orderedModelChoices(
+        from choices: [(id: String, title: String)],
+        activeModel: String?,
+        matches: (String?, String) -> Bool
+    ) -> (choices: [(id: String, title: String)], selectedID: String?) {
+        if let index = choices.firstIndex(where: { matches(activeModel, $0.id) }) {
+            let selected = choices[index]
+            var reordered = choices
+            reordered.remove(at: index)
+            reordered.insert(selected, at: 0)
+            return (reordered, selected.id)
+        }
+        if let trimmed = activeModel?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return ([(id: trimmed, title: trimmed)] + choices, trimmed)
+        }
+        return (choices, nil)
+    }
+
     private func statusBadge(status: AgentStatus, title: String) -> some View {
         let ink = Color(uiColor: status.inkUIColor)
         return Text(verbatim: title)
@@ -3097,7 +3145,7 @@ struct AgentBottomClosedFooter: View {
         let showsChangesGroup = showsGit || showsTotals
         let openChanges = showsChangesGroup ? changes?.open : nil
         let showsStatus = model.status.displayTitle != nil || showStatusExplanation != nil
-        let folderName = model.title.folder ?? model.title.repoName
+        let location = AgentStatusLocation.resolve(title: model.title, changes: store)
         let usageText = model.usageSummary.flatMap { Self.usageText(for: $0, width: footerWidth) }
 
         HStack(spacing: 0) {
@@ -3105,18 +3153,25 @@ struct AgentBottomClosedFooter: View {
                 statusItem
                     .layoutPriority(2)
             }
-            if let folderName, !folderName.isEmpty {
+            if let location {
                 if showsStatus { footerDivider }
-                workingDirectoryItem(name: folderName, fullPath: model.title.directory)
-                    .layoutPriority(1.5)
+                AgentStatusLocationView(
+                    location: location,
+                    font: .system(size: 11.5, weight: .medium),
+                    iconSize: 10,
+                    alignment: .center,
+                    touchSlop: Self.touchSlop,
+                    onOpenFiles: model.onOpenFiles,
+                    accessibilityIdentifier: "agent.footer.location")
+                    .layoutPriority(0.5)
             }
             if showsPermissionMode, let session = model.sessionSettings {
-                if showsStatus || folderName != nil { footerDivider }
+                if showsStatus || location != nil { footerDivider }
                 AgentPermissionModeLabel(settings: session, controls: model.sessionControls)
                     .layoutPriority(1)
             }
             if showsChangesGroup, let store {
-                if showsStatus || folderName != nil || showsPermissionMode { footerDivider }
+                if showsStatus || location != nil || showsPermissionMode { footerDivider }
                 changesItem(store: store, open: openChanges)
                     .layoutPriority(-1)
             }
@@ -3153,22 +3208,6 @@ struct AgentBottomClosedFooter: View {
             .frame(width: 1, height: 9)
             .padding(.horizontal, 6)
             .accessibilityHidden(true)
-    }
-
-    private func workingDirectoryItem(name: String, fullPath: String?) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: "folder")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-            Text(verbatim: name)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(String(localized: "Working directory"))
-        .accessibilityValue(Text(verbatim: fullPath ?? name))
     }
 
     @ViewBuilder

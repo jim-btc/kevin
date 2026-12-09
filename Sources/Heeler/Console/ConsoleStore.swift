@@ -325,6 +325,10 @@ final class ConsoleStore {
     /// its Host's platform.
     @ObservationIgnored private let chatAdapter: @Sendable (ChatProgram) -> ChatTranscriptAdapter?
     @ObservationIgnored private var chatStores: [ConsoleAgent.ID: AgentChatStore] = [:]
+    /// Folders explicitly selected by the user when launching an Agent from Kevin.
+    /// Kept briefly so startup workspace trust prompts for that folder are auto-accepted once.
+    @ObservationIgnored private var launchedTrustDirectories: [ConsoleAgent.ID: (directory: String, expiresAt: ContinuousClock.Instant)] = [:]
+    private static let launchedTrustTTL: Duration = .seconds(120)
     @ObservationIgnored private var visibleClaudeDialogs: [ConsoleAgent.ID: UUID] = [:]
     @ObservationIgnored private var visibleAgyDialogs: Set<ConsoleAgent.ID> = []
     @ObservationIgnored private var agyDialogObservationTokens: [ConsoleAgent.ID: UUID] = [:]
@@ -632,8 +636,47 @@ final class ConsoleStore {
             },
             playSuccessHaptic: {
                 ActionQueueStore.triggerSuccessHaptic()
+            },
+            agyProjectContext: { [weak self] agent in
+                self?.agyProjectContext(for: agent)
+            },
+            saveAgyProjectPermissionRules: { [weak self] rules, context, agent in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.saveAgyProjectPermissionRules(rules, context: context, on: agent.hostID)
             }
         )
+    }
+
+    private func agyProjectContext(for agent: ConsoleAgent) -> AgyProjectConfigStore.ProjectContext? {
+        guard agent.agent.kind == ChatProgram.agy.rawValue else { return nil }
+        guard hostPlatforms[agent.hostID] != .nativeWindows else { return nil }
+        let capabilities = capabilities(for: agent.hostID)
+        guard !capabilities.readOnlyChatPrograms.contains(.agy), !capabilities.requiresBoundAntigravity else {
+            return nil
+        }
+        guard let directory = agent.directory, !directory.isEmpty, directory.hasPrefix("/") else { return nil }
+        return AgyProjectConfigStore.ProjectContext(
+            directory: directory,
+            repoRoot: agent.repositoryCheckout?.repoRoot,
+            checkoutPath: agent.repositoryCheckout?.checkoutPath,
+            repoName: agent.repositoryCheckout?.repoName)
+    }
+
+    private func agyProjectContext(hostID: Host.ID, paneID: String) -> AgyProjectConfigStore.ProjectContext? {
+        guard let agent = projections[hostID]?.agentsByPane[paneID] else { return nil }
+        return agyProjectContext(for: agent)
+    }
+
+    private func saveAgyProjectPermissionRules(
+        _ rules: [String],
+        context: AgyProjectConfigStore.ProjectContext,
+        on hostID: Host.ID
+    ) async throws -> AgyProjectConfigStore.Target {
+        let services = try await harnessEditServices(on: hostID)
+        return try await AgyProjectConfigStore.addAllowRules(
+            rules,
+            context: context,
+            over: HostServicesAgyProjectFileAccess(services: services))
     }
 
     private func syncActionQueue(displayedLive: [ConsoleAgent]) {
@@ -1918,7 +1961,28 @@ final class ConsoleStore {
             source.picks = nil
             source.sessionEvidence = { try await amp.evidence() }
         }
+        if !capabilities.readOnlyChatPrograms.contains(program),
+           !(program == .agy && capabilities.requiresBoundAntigravity),
+           files.amp?.isReadOnly != true
+        {
+            let trustAgentID = agent.id
+            source.screen.autoTrustDirectory = { [weak self] in
+                self?.autoTrustDirectory(for: trustAgentID)
+            }
+            source.screen.onAutoTrusted = { [weak self] in
+                self?.clearAutoTrustDirectory(for: trustAgentID)
+            }
+        }
         if program == .agy {
+            if !capabilities.requiresBoundAntigravity, !capabilities.readOnlyChatPrograms.contains(.agy) {
+                source.screen.agyProjectAllowContext = { [weak self] in
+                    self?.agyProjectContext(hostID: hostID, paneID: paneID)
+                }
+                source.screen.saveAgyProjectPermissionRules = { [weak self] rules, context in
+                    guard let self else { throw TransportError.cancelled }
+                    return try await self.saveAgyProjectPermissionRules(rules, context: context, on: hostID)
+                }
+            }
             source.onAgyConversationBound = { [weak self] root, rootID in
                 guard let self, let projection = self.projections[hostID],
                     let current = projection.agentsByPane[paneID] ?? projection.departedAgentsByPane[paneID]
@@ -1943,6 +2007,16 @@ final class ConsoleStore {
                 guard let self, !self.isRebuilding else { return }
                 self.rebuild()
             }
+        }
+        let previousRecordAnswer = source.screen.recordAnswer
+        let answeredAgentID = agent.id
+        source.screen.recordAnswer = { [weak self] kind in
+            if kind != .unknown {
+                await MainActor.run {
+                    self?.actionQueue.markExternallyAnswered(answeredAgentID)
+                }
+            }
+            await previousRecordAnswer?(kind)
         }
         source.onDidBecomeVisible = { [weak self] in
             guard let self else { return }
@@ -2715,6 +2789,12 @@ final class ConsoleStore {
     ) async throws -> Agent {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgent(request)
+        let workspaceDirectory = request.workspaceID.flatMap { workspaceID in
+            workspaces(for: hostID).first(where: { $0.id == workspaceID })?.launchDirectory
+        }
+        recordLaunchedTrustDirectory(
+            request.cwd ?? (agent.cwd.isEmpty ? workspaceDirectory : agent.cwd),
+            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
         flushScheduledRebuild()
         return agent
     }
@@ -2780,6 +2860,9 @@ final class ConsoleStore {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgentInNewWorktree(
             request, worktree: worktree)
+        recordLaunchedTrustDirectory(
+            agent.cwd.isEmpty ? request.cwd : agent.cwd,
+            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
         flushScheduledRebuild()
         return agent
     }
@@ -2793,8 +2876,31 @@ final class ConsoleStore {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgentInNewWorkspace(
             request, workspace: workspace)
+        recordLaunchedTrustDirectory(
+            workspace.directory,
+            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
         flushScheduledRebuild()
         return agent
+    }
+
+    func recordLaunchedTrustDirectory(_ directory: String?, for id: ConsoleAgent.ID) {
+        guard let trimmed = directory?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return
+        }
+        launchedTrustDirectories[id] = (trimmed, ContinuousClock.now + Self.launchedTrustTTL)
+    }
+
+    func autoTrustDirectory(for id: ConsoleAgent.ID) -> String? {
+        guard let entry = launchedTrustDirectories[id] else { return nil }
+        if ContinuousClock.now >= entry.expiresAt {
+            launchedTrustDirectories.removeValue(forKey: id)
+            return nil
+        }
+        return entry.directory
+    }
+
+    func clearAutoTrustDirectory(for id: ConsoleAgent.ID) {
+        launchedTrustDirectories.removeValue(forKey: id)
     }
 
     /// Suspends until `id` is reported by its Host's sync machinery, its program

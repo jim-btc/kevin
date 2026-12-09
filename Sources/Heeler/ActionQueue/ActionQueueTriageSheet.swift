@@ -122,6 +122,7 @@ struct ActionQueueTriageSheet: View {
                     }
                 }
                 .padding(16)
+                .opacity(item.isProcessing ? 0.62 : 1)
             }
             .scrollBounceBehavior(.basedOnSize)
 
@@ -246,22 +247,14 @@ struct ActionQueueTriageSheet: View {
         VStack(spacing: 10) {
             if item.isBlocked {
                 switch item.execution {
-                case .sending:
+                case .sending, .sent:
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Verifying prompt and sending...")
+                        Text(verbatim: item.execution.processingStatusText ?? String(localized: "Verifying prompt and sending..."))
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                case .sent(let label):
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color(uiColor: AgentStatusPalette.greenInk))
-                        Text(String(localized: "Sent: \(label)"))
-                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
@@ -350,7 +343,11 @@ struct ActionQueueTriageSheet: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(choiceForeground(choice))
                     Spacer(minLength: 4)
-                    if choice.isPersistentOrModeSwitch {
+                    if choice.projectAllowRules != nil {
+                        Text("Project")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    } else if choice.isPersistentOrModeSwitch {
                         Text("Persists")
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -358,7 +355,7 @@ struct ActionQueueTriageSheet: View {
                 }
                 if let detail = choice.detail, !detail.isEmpty {
                     Text(verbatim: detail)
-                        .font(.caption)
+                        .font(choice.projectAllowRules != nil ? .caption.monospaced() : .caption)
                         .foregroundStyle(choice.isPrimary ? .white.opacity(0.85) : .secondary)
                         .lineLimit(2)
                 }

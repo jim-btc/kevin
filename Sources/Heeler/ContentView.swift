@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var hasRestoredRoute = false
     @State private var pendingRestoredAgentID: ConsoleAgent.ID?
     @State private var activation = SceneActivationTracker(isRestored: false)
+    @State private var isShowingKeepAliveIntro = false
     /// `AgentRoute.sceneStorageValue`; nil while the window shows the Console.
     @SceneStorage(AppIdentity.qualified("agentRoute")) private var storedRoute: String?
     @Environment(\.scenePhase) private var scenePhase
@@ -58,6 +59,7 @@ struct ContentView: View {
         .environment(\.hostOnboardingDependencies, app.hostOnboarding)
         // The Hosts tab's badge, card and Updates page.
         .environment(app.hostUpdates)
+        .environment(app.backgroundKeepAlive)
         .environment(\.sceneWindow, window)
         .environment(
             \.agentSceneRouting,
@@ -153,6 +155,12 @@ struct ContentView: View {
         // still gets the new window it was dropped to create.
         .handlesExternalEvents(
             preferring: [Self.linkEventPrefix], allowing: ["*"])
+        .sheet(
+            isPresented: $isShowingKeepAliveIntro,
+            onDismiss: { app.backgroundKeepAlive.settings.markPost89IntroShown() }
+        ) {
+            BackgroundKeepAliveOnboardingSheet(controller: app.backgroundKeepAlive)
+        }
     }
 
     private static let linkEventPrefix = "\(AgentActivityLink.scheme)://"
@@ -160,6 +168,12 @@ struct ContentView: View {
     /// Counts only a newly opened window's first activation as the user
     /// working in it.
     private func sceneDidBecomeActive() {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+            app.backgroundKeepAlive.settings.shouldShowPost89Intro,
+            !isShowingKeepAliveIntro
+        {
+            isShowingKeepAliveIntro = true
+        }
         guard activation.sceneDidBecomeActive() else { return }
         app.sceneDirectory.sceneDidBecomeActive(sceneID: sceneID)
     }

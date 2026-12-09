@@ -9,7 +9,7 @@ SCHEME  := Heeler
 ARCHIVE := build/Heeler.xcarchive
 EXPORT_DIR := build/export
 EXPORT_OPTIONS := scripts/kevin-export-options.plist
-IPA := $(EXPORT_DIR)/Heeler.ipa
+IPA := $(EXPORT_DIR)/Kevin.ipa
 ASC_APP_ID ?=
 ASC_GROUP ?= Internal Testers
 ASC_KEY_FILE = $(patsubst ~/%,$(HOME)/%,$(ASC_PRIVATE_KEY_PATH))
@@ -229,14 +229,14 @@ archive: generate ## Archive Release (VERSION=X.Y.Z BUILD=N; ASC_KEY_ID, ASC_ISS
 		HEELER_SOURCE_REVISION=$$(scripts/source-revision.sh) archive
 
 .PHONY: kevin-export kevin-upload kevin-testflight
-kevin-export: ## Export the archive to build/export/Heeler.ipa for App Store Connect
+kevin-export: ## Export the archive to build/export/Kevin.ipa for App Store Connect
 	rm -rf '$(EXPORT_DIR)'
 	PATH="/usr/bin:$$PATH" xcodebuild -exportArchive -archivePath $(ARCHIVE) -exportPath '$(EXPORT_DIR)' \
 		-exportOptionsPlist $(EXPORT_OPTIONS) -allowProvisioningUpdates $(ASC_XCODE_AUTH)
 
-kevin-upload: ## Upload the IPA with asc and add it to the internal group ASC_GROUP (ASC_APP_ID=<numeric id>)
+kevin-upload: ## Upload the IPA with asc, attach changelog notes, and add it to ASC_GROUP (ASC_APP_ID=<numeric id>)
 	@test -n "$(ASC_APP_ID)" || { echo "ASC_APP_ID is required: asc apps list --bundle-id $(APP_ID)"; exit 1; }
-	asc publish testflight --app '$(ASC_APP_ID)' --ipa '$(IPA)' --group '$(ASC_GROUP)' --wait
+	asc publish testflight --app '$(ASC_APP_ID)' --ipa '$(IPA)' --group '$(ASC_GROUP)' --test-notes "$$(python3 scripts/testflight-changelog.py)" --locale 'en-US' --wait
 
 kevin-testflight: ## Archive, export, upload to internal testers, in that order (BUILD=N ASC_APP_ID=<id>)
 	@test -n "$(ASC_APP_ID)" || { echo "ASC_APP_ID is required: asc apps list --bundle-id $(APP_ID)"; exit 1; }

@@ -269,6 +269,7 @@
 		29E467FC10E09CA167422B57 /* CodexDialogParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBA123A64B34EE3BD45EE650 /* CodexDialogParserTests.swift */; };
 		29FAA96A9EC0DBBEAF24BF7B /* TmuxPaneAttachTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C557145C32D45CA853361D3 /* TmuxPaneAttachTests.swift */; };
 		2ABAAFCCAF8BCC3165BC1C7E /* DroidTranscriptReducer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DAF3609AFB01D26FCDDB47A /* DroidTranscriptReducer.swift */; };
+		2AE64A286B67F60D097F77AD /* AgyProjectPermissionGrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BFE6E66888120643F05A4C7 /* AgyProjectPermissionGrant.swift */; };
 		2B08FE9D8EA1192EFCE69A80 /* DiffLineViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E1A61E71692A04A0B75F4FB /* DiffLineViews.swift */; };
 		2B0A3695E7198E7E0AC017D8 /* HerdrCoreLaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBAB9931A7E4F047FC4A2C63 /* HerdrCoreLaunchTests.swift */; };
 		2B6AC2CCE69832D077D7CBB7 /* VolcengineSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73D91B95AA9BCAC00CB50D9A /* VolcengineSpeech.swift */; };
@@ -366,6 +367,7 @@
 		3BCCCDA491F3DB50F7C4C584 /* HostAuthenticationSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84BC7901176C05D7FB374FA4 /* HostAuthenticationSection.swift */; };
 		3BD1EADE4599D89CB1B8382F /* HerdrCoreLocatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62F35E1A9ED2D6A1B5C8EA1B /* HerdrCoreLocatorTests.swift */; };
 		3BF21E53FFA012D9810A675E /* VolcengineSpeechTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E4FD084B43C6ADF51CF5FA9 /* VolcengineSpeechTests.swift */; };
+		3C283F0175D2274D23BB3D22 /* Ambition100xPerfTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4A10B9EDBADA422A19C9925 /* Ambition100xPerfTests.swift */; };
 		3C4DE9EC8CA4CAE3F1927B22 /* HerdrCoreTurnState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 375EF75971DB69998BC3701F /* HerdrCoreTurnState.swift */; };
 		3C5AFE8D3844A13198DDBEEA /* AttachLinkIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5870640477FDEB252DEE80B7 /* AttachLinkIndex.swift */; };
 		3C887B853B2B6DFAADEAD38E /* SnippetStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 962BDE6D5BFCD443EC3B5FF4 /* SnippetStoreTests.swift */; };
@@ -756,6 +758,7 @@
 		7A5A7C25B2A40DC0730E7105 /* NewHostSetupGuideTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DD0B30510BC7D4BF50312AF /* NewHostSetupGuideTests.swift */; };
 		7A73A34256C7B55060AAE9DE /* ConsoleDetailPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86F44B0C95580FC88ED880FD /* ConsoleDetailPresentationTests.swift */; };
 		7A8A7E5229F7D8B6D8DD0DAA /* HeelerSSH in Frameworks */ = {isa = PBXBuildFile; productRef = AA935DB3E0C8656A6B4C33B2 /* HeelerSSH */; };
+		7AC89CA5A9AE9F20B8173194 /* AgyProjectPermissionGrantTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8619CDCF543291A502FC8A30 /* AgyProjectPermissionGrantTests.swift */; };
 		7ACE1FE29838DB3023D0F0E9 /* cmux-grid-dev.json in Resources */ = {isa = PBXBuildFile; fileRef = 0987EDEB19614BBD561C1DE1 /* cmux-grid-dev.json */; };
 		7AE6192AFC124330E8A619E3 /* ChatSendWitness.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52E227DFBE58A2EC6054B55A /* ChatSendWitness.swift */; };
 		7B1292E9A9C6175D1272755D /* ConsoleHostStatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 530D32C2D59D0DD128053804 /* ConsoleHostStatusPresentation.swift */; };
@@ -1019,6 +1022,7 @@
 		A65D5B9E1A885A8287AD762C /* SolvingOrbRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F979754410821940D0C4DEC /* SolvingOrbRendererTests.swift */; };
 		A6747734905576A8861C945A /* AgentFocusCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 370A6461E16FB281B88126B4 /* AgentFocusCoordinator.swift */; };
 		A710DC772852F8D909370ADB /* RecentLaunchStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76D94843B584DE447215D8DF /* RecentLaunchStore.swift */; };
+		A71E7DD2665243200C7B86EB /* BackgroundConnectionKeepAlive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84AC46378EB04FEF9CEC9BEE /* BackgroundConnectionKeepAlive.swift */; };
 		A78B859E6A515AAC10461AA5 /* CmuxGridFixtureWidths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A304385C10168BBF70A6DCC /* CmuxGridFixtureWidths.swift */; };
 		A7A367F921FF3EA4D9EEDF48 /* HostMachineDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 610D3C30643561689E21A5FC /* HostMachineDetailView.swift */; };
 		A7C2C6945D44E8693FDFA13C /* GitProbePatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1ADBC931C815068BD91E9850 /* GitProbePatchTests.swift */; };
@@ -1163,6 +1167,7 @@
 		C047391810B2F0E459C9D240 /* AgyBackgroundWorkFollower.swift in Sources */ = {isa = PBXBuildFile; fileRef = B43F5BDDBA2ABA4400AA33E5 /* AgyBackgroundWorkFollower.swift */; };
 		C07DBBA6976DCE57F1608DC2 /* GrokPromptHistoryWitness.swift in Sources */ = {isa = PBXBuildFile; fileRef = A96773BDF5177E9327BB22C2 /* GrokPromptHistoryWitness.swift */; };
 		C0CA2928B947520D9FB9CAF9 /* SharedAsyncOperation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A058322630CB1827F69DBF53 /* SharedAsyncOperation.swift */; };
+		C0D1D823906E3BB3B9E748DE /* BackgroundConnectionKeepAliveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3CE67867404BE134CD89E86 /* BackgroundConnectionKeepAliveTests.swift */; };
 		C0EFC9A2622B21272002DDF6 /* UnixDomainSocketChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1DCC9DD7AB03D8C78B53F35 /* UnixDomainSocketChannel.swift */; };
 		C0F5DC7258848D70F66DC972 /* AgyAnnotationTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD4184E98AD0CB0C686A061C /* AgyAnnotationTitle.swift */; };
 		C106FF6EBA7ACE3A59ADB67B /* GitProbeRecordings+Counts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1402BDD10553398A4014420 /* GitProbeRecordings+Counts.swift */; };
@@ -2438,6 +2443,7 @@
 		83B421AF1D58CF1B60168BC8 /* CodexRolloutRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexRolloutRecord.swift; sourceTree = "<group>"; };
 		8447BDA9562A3E257F7D166F /* RexHostUpdatesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RexHostUpdatesTests.swift; sourceTree = "<group>"; };
 		847A1406F4AAEBF2F1EDFA1F /* TerminalScreenView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalScreenView.swift; sourceTree = "<group>"; };
+		84AC46378EB04FEF9CEC9BEE /* BackgroundConnectionKeepAlive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundConnectionKeepAlive.swift; sourceTree = "<group>"; };
 		84B25AFAD3E646ABF634F732 /* HerdrCoreHostSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrCoreHostSessionTests.swift; sourceTree = "<group>"; };
 		84B301A7BB79196E5CF0DFEC /* HerdrCoreAttach.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrCoreAttach.swift; sourceTree = "<group>"; };
 		84BC7901176C05D7FB374FA4 /* HostAuthenticationSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostAuthenticationSection.swift; sourceTree = "<group>"; };
@@ -2454,6 +2460,7 @@
 		85FBDB7E94F4A7114362B3D5 /* ScriptedRexHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptedRexHost.swift; sourceTree = "<group>"; };
 		8600859EA0F94A1A75BAE9CA /* ChatTranscriptAdapter+Programs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatTranscriptAdapter+Programs.swift"; sourceTree = "<group>"; };
 		8605CA8535D417168E314D87 /* HerdrCoreComposerStop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrCoreComposerStop.swift; sourceTree = "<group>"; };
+		8619CDCF543291A502FC8A30 /* AgyProjectPermissionGrantTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyProjectPermissionGrantTests.swift; sourceTree = "<group>"; };
 		86642A7BA9C1F1E3456D64E3 /* SSHChannelAdmission.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHChannelAdmission.swift; sourceTree = "<group>"; };
 		866CBB6E58F431BF10EA101C /* ChatTextSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTextSettingsTests.swift; sourceTree = "<group>"; };
 		8676E870CC318F78C437284B /* HeelerAppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeelerAppModel.swift; sourceTree = "<group>"; };
@@ -2589,6 +2596,7 @@
 		9B3FC354D57BB2EAC4997CBC /* CmuxGridEncoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CmuxGridEncoderTests.swift; sourceTree = "<group>"; };
 		9B945C6F305F5ABDF68697CD /* LiveActivityHostSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityHostSnapshotTests.swift; sourceTree = "<group>"; };
 		9BE6F2584168ADFD4196698A /* RexTerminalPaint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RexTerminalPaint.swift; sourceTree = "<group>"; };
+		9BFE6E66888120643F05A4C7 /* AgyProjectPermissionGrant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgyProjectPermissionGrant.swift; sourceTree = "<group>"; };
 		9C0FE372DA87C9222894ABD1 /* HerdrCoreEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrCoreEvent.swift; sourceTree = "<group>"; };
 		9C7D28071688F3A69201EEE7 /* HerdrHostPath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrHostPath.swift; sourceTree = "<group>"; };
 		9C7DDBB62D64D6A5B2B20CFC /* WebSocketHandshakeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebSocketHandshakeTests.swift; sourceTree = "<group>"; };
@@ -3101,6 +3109,7 @@
 		F39AE350E10D2ED1125CC201 /* ChatTranscriptSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTranscriptSource.swift; sourceTree = "<group>"; };
 		F3A2671C7EA2B3AB18BBA51D /* HerdrCoreStart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HerdrCoreStart.swift; sourceTree = "<group>"; };
 		F3A63EFEB7D00E59949CF331 /* HostDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostDraft.swift; sourceTree = "<group>"; };
+		F3CE67867404BE134CD89E86 /* BackgroundConnectionKeepAliveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundConnectionKeepAliveTests.swift; sourceTree = "<group>"; };
 		F405DAA24014435F4FE4ED13 /* OMPDialogPlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OMPDialogPlanner.swift; sourceTree = "<group>"; };
 		F409910487F86138C7D00EE4 /* TmuxConsoleProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TmuxConsoleProjection.swift; sourceTree = "<group>"; };
 		F41B33316AEDFD6F278DC927 /* HostServerScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostServerScannerTests.swift; sourceTree = "<group>"; };
@@ -3109,6 +3118,7 @@
 		F4616CECA2722086A6B8B490 /* ComposerAttachmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerAttachmentTests.swift; sourceTree = "<group>"; };
 		F48A426E3BD78BFF2A38528B /* LongChatAmbitionPerfTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LongChatAmbitionPerfTests.swift; sourceTree = "<group>"; };
 		F4926339DC2CC7D0D6B58069 /* Notices */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Notices; path = Sources/Heeler/Resources/Notices; sourceTree = SOURCE_ROOT; };
+		F4A10B9EDBADA422A19C9925 /* Ambition100xPerfTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ambition100xPerfTests.swift; sourceTree = "<group>"; };
 		F4A38EA0E0EA6F0382E91E5E /* ChatHostFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatHostFiles.swift; sourceTree = "<group>"; };
 		F4ABB6F8C8FE6655D524EAE2 /* HostConnectionTone.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostConnectionTone.swift; sourceTree = "<group>"; };
 		F51526E3C1896151021264BB /* CodexLegacyReplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexLegacyReplayTests.swift; sourceTree = "<group>"; };
@@ -3319,6 +3329,7 @@
 				8A49BBEB429777D9DE06EC84 /* AgyLongTranscriptTests.swift */,
 				BCFD962B174719B5E4067E80 /* AgyModelSessionTests.swift */,
 				23D87373582444108D255663 /* AgyMountedFrameTests.swift */,
+				8619CDCF543291A502FC8A30 /* AgyProjectPermissionGrantTests.swift */,
 				21F628ADBD5C56632A59B1AE /* AgyPromptHistoryWitnessTests.swift */,
 				01191A96395B5B56D9778DDD /* AgyRealBrainOpenTests.swift */,
 				1F421BFD1889B9725B3A3117 /* AgyStaleCacheOpenTests.swift */,
@@ -3327,6 +3338,7 @@
 				B6C7BBA388B4E7E7A63C194F /* AgyTranscriptLocatorTests.swift */,
 				734BF77E90D0078DABABF2CB /* AgyTranscriptReducerTests.swift */,
 				1C0B08A00E22F8B2A2B342D4 /* AgyWindowTrimTests.swift */,
+				F4A10B9EDBADA422A19C9925 /* Ambition100xPerfTests.swift */,
 				0A8B652D3C598761A02E9535 /* AmpChatTests.swift */,
 				8312DDAA1D7F4763CA3DDA6D /* ANSIScreenDecoderTests.swift */,
 				CFB39D40748D247CC747A83D /* AppActivityCoordinatorTests.swift */,
@@ -3338,6 +3350,7 @@
 				D6BD5F61844F525B628AB358 /* AttachRestorationTraceTests.swift */,
 				8C5A562F5A01AE08691B8479 /* AttachTerminalStoreTests.swift */,
 				AE9AF5C6F7066900959E7E10 /* AttachUserMessageIndexTests.swift */,
+				F3CE67867404BE134CD89E86 /* BackgroundConnectionKeepAliveTests.swift */,
 				5F53ECA125F1F72654BA7E53 /* BlockedCardStoreTests.swift */,
 				2B4D400D62E214597C08166D /* BlockedHistoryTests.swift */,
 				A0825D7BB5E854C78C08833F /* BoundedHostScriptTests.swift */,
@@ -4780,6 +4793,7 @@
 			isa = PBXGroup;
 			children = (
 				E0B72AE2059C59D8A59C9B2A /* AppActivityCoordinator.swift */,
+				84AC46378EB04FEF9CEC9BEE /* BackgroundConnectionKeepAlive.swift */,
 				32413805C1AA874DBEE37547 /* Base64URL.swift */,
 				2974026C02D293680F9119D0 /* ChatOpenTrace.swift */,
 				5433C446084E3B43749C61B7 /* ChipWrap.swift */,
@@ -5222,6 +5236,7 @@
 				039F9ADB9FC1492503945ECC /* AgyBackgroundTaskStop.swift */,
 				B43F5BDDBA2ABA4400AA33E5 /* AgyBackgroundWorkFollower.swift */,
 				25DEE4A8A81DB029C6A7C728 /* AgyModelCatalog.swift */,
+				9BFE6E66888120643F05A4C7 /* AgyProjectPermissionGrant.swift */,
 				C460D3AF53ECA04312DB4E7D /* AgyPromptHistoryWitness.swift */,
 				1A52D0FE0B8C158B226BFF86 /* AgySlashCommands.swift */,
 				9454B2FE4D1BA88B3CCAECA7 /* AgyStep.swift */,
@@ -5831,6 +5846,7 @@
 				F6814974ED116F3287E97B1D /* AgyDialogPlanner.swift in Sources */,
 				FAE0A146BA645B872E898B49 /* AgyInputBoxDetector.swift in Sources */,
 				F373F71B6F5D49BAE235DF88 /* AgyModelCatalog.swift in Sources */,
+				2AE64A286B67F60D097F77AD /* AgyProjectPermissionGrant.swift in Sources */,
 				837E0ECA45085E6EC52D22CA /* AgyPromptHistoryWitness.swift in Sources */,
 				BC818C4BFAE21D0206EDF393 /* AgyScreen.swift in Sources */,
 				07ABBBA7A2EDCE2B68B0FA5C /* AgySlashCommands.swift in Sources */,
@@ -5859,6 +5875,7 @@
 				052916002C06699B9F2F1A4B /* AttachTerminalStore.swift in Sources */,
 				CCEBF66BA9AFE64EDD371A78 /* AttachUserMessageIndex.swift in Sources */,
 				B787DA8CB25A81E3914F8638 /* AttachmentStaging.swift in Sources */,
+				A71E7DD2665243200C7B86EB /* BackgroundConnectionKeepAlive.swift in Sources */,
 				35205050C9CB8E473D8A28C0 /* Base64URL.swift in Sources */,
 				3D099ED9422F4D769AC505D1 /* BlockedCardStore.swift in Sources */,
 				4BDD6193FB565DDA336E76D3 /* BlockedCardView.swift in Sources */,
@@ -6649,6 +6666,7 @@
 				572EC8E2FA3FD24C0D029EC5 /* AgyLongTranscriptTests.swift in Sources */,
 				C73CB619B44A54701352537E /* AgyModelSessionTests.swift in Sources */,
 				BF52460704B0492C9AB0D38E /* AgyMountedFrameTests.swift in Sources */,
+				7AC89CA5A9AE9F20B8173194 /* AgyProjectPermissionGrantTests.swift in Sources */,
 				4F7640BFEBE281C9796F08A4 /* AgyPromptHistoryWitnessTests.swift in Sources */,
 				2247EFDADED3E037C7507CCC /* AgyRealBrainOpenTests.swift in Sources */,
 				EB7DCAD29ABEADBCA0EAC735 /* AgyStaleCacheOpenTests.swift in Sources */,
@@ -6658,6 +6676,7 @@
 				27DF3A52227496B94FF1C783 /* AgyTranscriptLocatorTests.swift in Sources */,
 				DE29F47E606C1C05DA95DFE3 /* AgyTranscriptReducerTests.swift in Sources */,
 				EA1BA5FFEDEBA2021A17AE9B /* AgyWindowTrimTests.swift in Sources */,
+				3C283F0175D2274D23BB3D22 /* Ambition100xPerfTests.swift in Sources */,
 				0EF7A06881F44E4733573AE8 /* AmpChatTests.swift in Sources */,
 				2148C7A8E3AD93AD1943AD77 /* AppActivityCoordinatorTests.swift in Sources */,
 				F2EDACBD031E425D1B629920 /* AppAppearanceSettingsTests.swift in Sources */,
@@ -6669,6 +6688,7 @@
 				E40D1C6F825ABCD68AA5F196 /* AttachTerminalStoreTests.swift in Sources */,
 				DED05CBB7CDC71B3D92B7B36 /* AttachUserMessageIndexTests.swift in Sources */,
 				5150B659FACE9AFD9ECF9F6D /* AuthorizedKeysTestLock.swift in Sources */,
+				C0D1D823906E3BB3B9E748DE /* BackgroundConnectionKeepAliveTests.swift in Sources */,
 				E342AA28F1D4A22E526BECAD /* BlockedCardStoreTests.swift in Sources */,
 				84F0519C83C047C8CD9CF79A /* BlockedHistoryTests.swift in Sources */,
 				32C7CB70CF950B0C19F6B9AB /* BoundedHostScriptTests.swift in Sources */,
@@ -7395,7 +7415,10 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Kevin uses the camera to scan the Pairing Code shown on your computer, so you can add that machine without typing anything.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Kevin uses your local network to connect directly to Hosts on your Tailscale, ZeroTier, or EasyTier network when they are nearby, and to find machines that offer SSH.";
+				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Optional: Kevin can use coarse 3 km cell/Wi-Fi location (no GPS) to keep SSH connections open in the background when you choose Location keepalive in Settings. Coordinates are never stored or transmitted.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Optional: Kevin can use coarse 3 km cell/Wi-Fi location (no GPS) to keep SSH connections open while you switch apps. Coordinates are never stored or transmitted.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Kevin records your voice when you tap the microphone in the Composer, and turns it into text on this device or with the speech service you chose in Settings.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Kevin saves images opened from Chat or Terminal to your Photos library when you tap Save.";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -7583,7 +7606,10 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Kevin uses the camera to scan the Pairing Code shown on your computer, so you can add that machine without typing anything.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Kevin uses your local network to connect directly to Hosts on your Tailscale, ZeroTier, or EasyTier network when they are nearby, and to find machines that offer SSH.";
+				INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription = "Optional: Kevin can use coarse 3 km cell/Wi-Fi location (no GPS) to keep SSH connections open in the background when you choose Location keepalive in Settings. Coordinates are never stored or transmitted.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Optional: Kevin can use coarse 3 km cell/Wi-Fi location (no GPS) to keep SSH connections open while you switch apps. Coordinates are never stored or transmitted.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Kevin records your voice when you tap the microphone in the Composer, and turns it into text on this device or with the speech service you chose in Settings.";
+				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "Kevin saves images opened from Chat or Terminal to your Photos library when you tap Save.";
 				INFOPLIST_KEY_NSSupportsLiveActivities = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

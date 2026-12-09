@@ -408,7 +408,13 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
             status = .connected
         case .grid(let frame) where generation == frame.generation:
             guard let surface = surfaces[frame.surfaceID] else { return }
-            var grid = try frame.decodeGrid(CmuxGrid.self)
+            guard var grid = try? frame.decodeGrid(CmuxGrid.self) else {
+                if let held = surface.attachment, held == frame.attachment, let transport {
+                    let surfaceGen = surface.generation
+                    Task { _ = try? await transport.send(.settle(held), generation: surfaceGen) }
+                }
+                return
+            }
             if grid.surfaceID.isEmpty { grid.surfaceID = frame.surfaceID }
             guard grid.isFull, grid.surfaceID.caseInsensitiveCompare(surface.id) == .orderedSame else { return }
             guard let held = surface.attachment else {
@@ -980,7 +986,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
         pendingLaunchedAgents[agent.paneID] = PendingLaunchedAgent(
             agent: agent,
             workspaceLabel: workspaceLabel,
-            expiresAt: ContinuousClock.now + .seconds(15))
+            expiresAt: ContinuousClock.now + .seconds(30))
         if agentsByPane[agent.paneID] == nil {
             let row = ConsoleAgent(
                 hostID: host.id, hostName: host.displayName, agent: agent,
