@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -310,6 +311,16 @@ fun ChatScreen(
         if (timelineItems.isNotEmpty() && newestSeq > lastAutoScrolledSeq) {
             lastAutoScrolledSeq = newestSeq
             listState.animateScrollToItem(timelineItems.lastIndex)
+        }
+    }
+
+    // Smoothly prefetch earlier turns as the user approaches the top of the scrollback
+    val nearTop by remember(chatState.surfaceId) {
+        derivedStateOf { listState.firstVisibleItemIndex <= 3 }
+    }
+    LaunchedEffect(chatState.surfaceId, nearTop, chatState.hasMoreOlder, chatState.isLoading, timelineItems.size) {
+        if (nearTop && chatState.hasMoreOlder && !chatState.isLoading && timelineItems.size > 4 && lastAutoScrolledSeq >= 0) {
+            onLoadOlder()
         }
     }
 

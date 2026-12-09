@@ -4,14 +4,14 @@ Native Kotlin + Jetpack Compose Android control room for coding agents running o
 
 Zero relay servers. Zero third-party accounts. Connects straight to your Mac over SSH (Tailscale or LAN).
 
-## Features (v0.3.0)
+## Features (v0.3.1)
 
 - **Mac Hosts Manager & TOFU SSH Security:** Encrypted local storage (`EncryptedSharedPreferences`) for multiple Mac SSH profiles (Ed25519/RSA private key or password with macOS PAM `keyboard-interactive` support), Trust-On-First-Use (TOFU) SHA-256 host-key verification with key-change alerts, and automatic exponential-backoff reconnect on resume or network switches.
 - **Direct `cmux` + `kevind` Bridges:** Runs Kevin's exact `cmux_host_loop.py` over SSH and bridges `kevind`'s `transcript-index.sock` to an RFC 6455 WebSocket over `127.0.0.1` for real-time transcripts and cross-device unread sync.
 - **Agents Control Room (Pin, Rename, Launch, Stop, Close):** Live workspace/pane list with collapsible Pinned section, custom pane titles, one-tap Stop interrupt, `+` New Agent/Terminal sheet (`agy`, `claude`, `codex`, or shell), close-pane confirmation, and inline `Needs You` triage cards.
-- **Power Chat Composer & Rich Timeline:** Voice dictation (`RecognizerIntent`), image uploads over SSH, `/` slash command & remote Mac skill autocomplete, tappable `AskUserQuestion` cards, inline edit diffs, and pinch-to-zoom inline chat images.
+- **Power Chat Composer & Rich Timeline:** Voice dictation (`RecognizerIntent`), image uploads over SSH, `/` slash command & remote Mac skill autocomplete, tappable `AskUserQuestion` cards, inline edit diffs, deeper scrollback with automatic top-edge prefetch, and pinch-to-zoom inline chat images with Save & Share.
 - **Action Queue (`Queue` tab + `Next (N)` pill):** Prioritizes oldest blocked prompts first, then unread errors, then unread finished turns. Live screen fingerprint verification ensures approval keys are never sent blind.
-- **Subscription Quota Headroom:** Reads Antigravity, Codex, and Claude rate-limit windows directly from your Mac and displays headroom pills + an expandable progress breakdown in the Agents header.
+- **Subscription Quota Headroom:** Reads Antigravity, Codex, and Claude rate-limit windows directly from your Mac and displays headroom pills + an expandable progress breakdown with 5h/7d reset countdowns in the Agents header.
 - **Interactive Swarms (Labeled Hive + Inspector + Board Composer):** Discovers Antigravity native swarms and Redis `swarm` CLI rooms, renders a labeled **Hexagon Hive** canvas, worker **Cards**, a tappable worker inspector sheet with live CLI logs, and a **Board** message composer with `@agent` targeting, plus a live Swarm status bar inside Chat.
 - **Syntax-Highlighted Code, Git Diffs & File Viewer:** Multi-language syntax highlighting across Chat code blocks, unified Git diffs (`Chat | Term | Diffs`), and a full Host file viewer.
 - **Live Terminal + Direct SSH Shell:** Colored `cmux.render-grid.v1` rendering with dynamic resize, font zoom, quick-key bar (`Esc`, `Tab`, `⇧Tab`, `^C`, `^D`, arrows, `PgUp`/`PgDn`), plus an auto-reconnecting direct SSH PTY shell tab.
@@ -47,3 +47,13 @@ app/build/outputs/apk/debug/kevin-v<version>-debug.apk
 1. Enable **System Settings → General → Sharing → Remote Login (SSH)** on your Mac.
 2. Connect your Mac and Pixel to the same LAN or [Tailscale](https://tailscale.com) tailnet.
 3. Open **Kevin** on your Pixel → **Hosts** tab → tap **+** → enter your Mac's Tailscale IP or hostname, macOS username, and SSH private key or password → **Connect**.
+
+## Staying Synced with Upstream (`STRML/kevin`)
+
+- **Weekly GitHub Actions watch:** [`.github/workflows/upstream-watch.yml`](../.github/workflows/upstream-watch.yml) checks `STRML/kevin:main` every Monday (or via manual dispatch) and opens/updates a tracking issue listing new commits affecting `Cmux/`, `plugin/helper/`, `Chat/`, `Usage/`, and `Swarm/`.
+- **Local check & `cmux` sync script:**
+  ```sh
+  python3 android/scripts/sync-upstream.py --check
+  git merge upstream/main
+  python3 android/scripts/sync-upstream.py --extract-cmux
+  ```

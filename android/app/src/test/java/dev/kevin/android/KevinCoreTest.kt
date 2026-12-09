@@ -509,6 +509,39 @@ class KevinCoreTest {
         assertTrue(snap.scrollback.any { it.plainText() == "line-1" })
     }
 
+    @Test
+    fun cmuxGridMergeSupportsScrollbackSpansDelta() {
+        val prev = CmuxGrid(
+            scrollbackRows = 3,
+            scrollbackSpans = listOf(
+                CmuxSpan(row = 0, column = 0, text = "oldest"),
+                CmuxSpan(row = 1, column = 0, text = "row-1"),
+                CmuxSpan(row = 2, column = 0, text = "row-2"),
+            ),
+        )
+        // Window stays 3 rows tall and 1 new scrollback line was pushed -> row 0 drops, rows 1..2 shift to 0..1
+        val delta = CmuxGrid(
+            scrollbackRows = 3,
+            scrollbackSpansDelta = true,
+            scrollbackPushed = 1,
+            scrollbackSpans = listOf(CmuxSpan(row = 2, column = 0, text = "newest")),
+        )
+        val merged = delta.mergeWith(prev)
+        assertEquals(3, merged.scrollbackRows)
+        assertEquals(listOf(0 to "row-1", 1 to "row-2", 2 to "newest"), merged.scrollbackSpans.map { it.row to it.text })
+    }
+
+    @Test
+    fun quotaResetCountdownFormatsIsoAndEpoch() {
+        val nowMs = 1_800_000_000_000L
+        val twoHoursTenMinLaterSec = (nowMs / 1000L) + (2 * 3600L) + (10 * 60L)
+        assertEquals("resets in 2h 10m", QuotaFetcher.formatResetCountdown(twoHoursTenMinLaterSec.toString(), nowMs))
+
+        val isoLater = java.time.Instant.ofEpochMilli(nowMs + 36L * 3600L * 1000L).toString()
+        assertEquals("resets in 1d 12h", QuotaFetcher.formatResetCountdown(isoLater, nowMs))
+        assertEquals("resets soon", QuotaFetcher.formatResetCountdown((nowMs / 1000L - 5).toString(), nowMs))
+    }
+
     private fun makeAgent(id: String, status: AgentStatus, unread: Boolean, at: Long) = AgentItem(
         hostId = "host-1",
         hostName = "mac",

@@ -1,0 +1,70 @@
+name: Upstream Watch (STRML/kevin)
+
+on:
+  schedule:
+    # Every Monday at 09:00 UTC
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout android branch
+        uses: actions/checkout@v4
+        with:
+          ref: android
+          fetch-depth: 0
+
+      - name: Fetch upstream STRML/kevin
+        id: compare
+        run: |
+          git remote add upstream https://github.com/STRML/kevin.git || git remote set-url upstream https://github.com/STRML/kevin.git
+          git fetch upstream main --depth=100
+
+          COUNT=$(git rev-list --count HEAD..upstream/main)
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "Up to date with STRML/kevin main."
+            exit 0
+          fi
+
+          {
+            echo "### $COUNT new upstream commit(s) on \`STRML/kevin:main\`"
+            echo ""
+            echo "#### Shared protocol / Android-relevant highlights"
+            for path in "Sources/Heeler/Transport/Cmux/" "plugin/helper/" "Sources/Heeler/Chat/" "Sources/Heeler/Usage/" "Sources/Heeler/Swarm"; do
+              HITS=$(git log HEAD..upstream/main --oneline -- "$path" | head -n 10)
+              if [ -n "$HITS" ]; then
+                echo ""
+                echo "**\`$path\`**"
+                echo '```'
+                echo "$HITS"
+                echo '```'
+              fi
+            done
+            echo ""
+            echo "#### All new commits"
+            echo '```'
+            git log HEAD..upstream/main --oneline | head -n 40
+            echo '```'
+            echo ""
+            echo "Run \`python3 android/scripts/sync-upstream.py --check\` locally, merge \`upstream/main\`, and run \`python3 android/scripts/sync-upstream.py --extract-cmux\` to update \`cmux_host_loop.py\`."
+          } > /tmp/upstream-report.md
+
+      - name: Open or update tracking issue
+        if: steps.compare.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Upstream sync: new STRML/kevin commits"
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --repo "${{ github.repository }}" --body-file /tmp/upstream-report.md
+          else
+            gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/upstream-report.md
+          fi

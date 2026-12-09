@@ -1,7 +1,12 @@
 package dev.kevin.android.ui
 
+import android.content.ContentValues
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.provider.MediaStore
 import android.util.Base64
+import android.widget.Toast
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -34,6 +39,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,6 +67,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -544,6 +552,7 @@ fun FullScreenImageDialog(
     title: String? = null,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val bitmap = remember(imageBytes) {
         runCatching {
             BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.asImageBitmap()
@@ -551,6 +560,49 @@ fun FullScreenImageDialog(
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+
+    fun saveImageToMediaStore(shareAfter: Boolean) {
+        runCatching {
+            val safeName = (title?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "kevin-image-${System.currentTimeMillis()}.png")
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val mimeType = when {
+                safeName.endsWith(".jpg", true) || safeName.endsWith(".jpeg", true) -> "image/jpeg"
+                safeName.endsWith(".webp", true) -> "image/webp"
+                safeName.endsWith(".gif", true) -> "image/gif"
+                else -> "image/png"
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Kevin")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not allocate MediaStore entry")
+            resolver.openOutputStream(uri)?.use { it.write(imageBytes) }
+                ?: error("Could not write image stream")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            if (shareAfter) {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, "Share image"))
+            } else {
+                Toast.makeText(context, "Saved to Pictures/Kevin", Toast.LENGTH_SHORT).show()
+            }
+        }.onFailure { err ->
+            Toast.makeText(context, "Image action failed: ${err.message ?: "unknown error"}", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -624,12 +676,28 @@ fun FullScreenImageDialog(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = KevinColors.TextPrimary,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { saveImageToMediaStore(shareAfter = false) }) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Save image",
+                            tint = KevinColors.TextPrimary,
+                        )
+                    }
+                    IconButton(onClick = { saveImageToMediaStore(shareAfter = true) }) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Share image",
+                            tint = KevinColors.TextPrimary,
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = KevinColors.TextPrimary,
+                        )
+                    }
                 }
             }
         }

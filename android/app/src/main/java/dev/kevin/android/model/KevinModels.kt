@@ -471,6 +471,8 @@ data class CmuxGrid(
     @SerialName("scrollback_rows") val scrollbackRows: Int = 0,
     @SerialName("scrollback_spans") val scrollbackSpans: List<CmuxSpan> = emptyList(),
     @SerialName("scrollback_unchanged") val scrollbackUnchanged: Boolean = false,
+    @SerialName("scrollback_spans_delta") val scrollbackSpansDelta: Boolean = false,
+    @SerialName("scrollback_pushed") val scrollbackPushed: Int = 0,
     @SerialName("terminal_theme") val terminalTheme: CmuxTerminalTheme? = null,
     @SerialName("theme_unchanged") val themeUnchanged: Boolean = false,
 ) {
@@ -481,8 +483,34 @@ data class CmuxGrid(
         if (previous == null) return this
         val mergedModes = if (modesUnchanged) previous.modes else modes
         val mergedTheme = if (themeUnchanged) previous.terminalTheme else terminalTheme
-        val mergedScrollback = if (scrollbackUnchanged) previous.scrollbackSpans else scrollbackSpans
-        val mergedScrollbackRows = if (scrollbackUnchanged) previous.scrollbackRows else scrollbackRows
+        val mergedScrollback: List<CmuxSpan>
+        val mergedScrollbackRows: Int
+        when {
+            scrollbackUnchanged -> {
+                mergedScrollback = previous.scrollbackSpans
+                mergedScrollbackRows = previous.scrollbackRows
+            }
+            scrollbackSpansDelta -> {
+                val kept = scrollbackRows - scrollbackPushed
+                if (scrollbackPushed >= 0 && kept >= 0 && kept <= previous.scrollbackRows) {
+                    val offset = previous.scrollbackRows - kept
+                    val shifted = previous.scrollbackSpans
+                        .asSequence()
+                        .filter { it.row in offset until previous.scrollbackRows }
+                        .map { it.copy(row = it.row - offset) }
+                        .toList()
+                    mergedScrollback = shifted + scrollbackSpans
+                    mergedScrollbackRows = scrollbackRows
+                } else {
+                    mergedScrollback = scrollbackSpans
+                    mergedScrollbackRows = scrollbackRows
+                }
+            }
+            else -> {
+                mergedScrollback = scrollbackSpans
+                mergedScrollbackRows = scrollbackRows
+            }
+        }
         val mergedSpans = if (rowSpansDelta) {
             val dirtySet = dirtyRows.toSet()
             val kept = previous.rowSpans.filterNot { it.row in dirtySet }
@@ -496,6 +524,8 @@ data class CmuxGrid(
             terminalTheme = mergedTheme,
             scrollbackSpans = mergedScrollback,
             scrollbackRows = mergedScrollbackRows,
+            scrollbackSpansDelta = false,
+            scrollbackPushed = 0,
             rowSpans = mergedSpans,
             styles = mergedStyles,
             rowSpansDelta = false,

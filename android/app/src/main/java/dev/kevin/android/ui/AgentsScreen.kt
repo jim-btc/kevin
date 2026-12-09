@@ -830,11 +830,20 @@ private fun QuotaHeadroomStrip(
                                     w.remainingPercent <= 40 -> KevinColors.StatusNeedsYou
                                     else -> KevinColors.StatusWorking
                                 }
+                                val resetLabel = dev.kevin.android.ssh.QuotaFetcher.formatResetCountdown(w.resetsAt)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(w.label, style = MaterialTheme.typography.labelSmall, color = KevinColors.TextSecondary)
+                                    Text(
+                                        text = if (resetLabel != null) "${w.label} · $resetLabel" else w.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KevinColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     Text("${w.remainingPercent}% left", style = MaterialTheme.typography.labelSmall, color = barColor)
                                 }
                                 LinearProgressIndicator(

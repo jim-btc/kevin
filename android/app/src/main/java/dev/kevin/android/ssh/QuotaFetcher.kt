@@ -352,4 +352,31 @@ object QuotaFetcher {
         "weekly", "7d" -> "Weekly"
         else -> code
     }
+
+    /**
+     * Formats an ISO-8601 timestamp or Unix epoch seconds/millis reset timestamp into a concise
+     * countdown such as `"resets in 2h 15m"` or `"resets in 3d 4h"`.
+     */
+    fun formatResetCountdown(resetsAt: String?, nowMs: Long = System.currentTimeMillis()): String? {
+        val raw = resetsAt?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val targetMs = raw.toLongOrNull()?.let { epoch ->
+            if (epoch < 10_000_000_000L) epoch * 1000L else epoch
+        } ?: runCatching {
+            java.time.Instant.parse(raw).toEpochMilli()
+        }.getOrNull() ?: runCatching {
+            java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli()
+        }.getOrNull() ?: return null
+
+        val diffSec = (targetMs - nowMs) / 1000L
+        if (diffSec <= 0L) return "resets soon"
+        val totalMin = (diffSec + 59L) / 60L
+        val days = totalMin / (60L * 24L)
+        val hours = (totalMin % (60L * 24L)) / 60L
+        val mins = totalMin % 60L
+        return when {
+            days > 0L -> if (hours > 0L) "resets in ${days}d ${hours}h" else "resets in ${days}d"
+            hours > 0L -> if (mins > 0L) "resets in ${hours}h ${mins}m" else "resets in ${hours}h"
+            else -> "resets in ${mins}m"
+        }
+    }
 }

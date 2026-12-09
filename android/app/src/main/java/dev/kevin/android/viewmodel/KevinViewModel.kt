@@ -970,7 +970,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            runCatching { kClient.subscribeChat(path, limit = 80) }
+            runCatching { kClient.subscribeChat(path, limit = 200) }
                 .onSuccess { tail ->
                     if (_selectedSurfaceId.value != surfaceId) return@onSuccess
                     val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
@@ -1031,7 +1031,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         return@runWithMinRefreshDuration
                     }
 
-                    val limit = maxOf(80, _chatState.value.rows.size)
+                    val limit = maxOf(200, _chatState.value.rows.size)
                     runCatching { kClient.subscribeChat(path, limit = limit) }
                         .onSuccess { tail ->
                             val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
@@ -1061,7 +1061,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.IO) {
             _chatState.value = cur.copy(isLoading = true)
-            runCatching { kevind?.pageChat(path, before = firstSeq, limit = 50) }
+            runCatching { kevind?.pageChat(path, before = firstSeq, limit = 150) }
                 .onSuccess { page ->
                     if (page != null) {
                         val existing = cur.rows.map { it.seq }.toHashSet()
