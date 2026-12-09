@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,7 +65,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.kevin.android.data.HostStore
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.HostProfile
@@ -82,6 +85,8 @@ fun HostsScreen(
     onDisconnect: () -> Unit,
     onSaveHost: (HostProfile) -> Unit,
     onDeleteHost: (String) -> Unit,
+    hostKeyFingerprints: Map<String, String> = emptyMap(),
+    onResetHostKey: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
@@ -222,10 +227,14 @@ fun HostsScreen(
                 items(hosts, key = { it.id }) { host ->
                     val isActive = activeHost?.id == host.id &&
                         (connectionState is ConnectionState.Connected || connectionState is ConnectionState.Connecting)
+                    val hostKeyId = HostStore.hostKeyId(host.host, host.port)
+                    val pinnedFingerprint = hostKeyFingerprints[hostKeyId]
                     HostProfileCard(
                         profile = host,
                         isActive = isActive,
                         isConnecting = isActive && connectionState is ConnectionState.Connecting,
+                        pinnedFingerprint = pinnedFingerprint,
+                        onResetHostKey = { onResetHostKey(hostKeyId) },
                         onConnect = { onConnect(host) },
                         onDisconnect = onDisconnect,
                         onEdit = {
@@ -370,6 +379,8 @@ private fun HostProfileCard(
     profile: HostProfile,
     isActive: Boolean,
     isConnecting: Boolean,
+    pinnedFingerprint: String?,
+    onResetHostKey: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -455,8 +466,61 @@ private fun HostProfileCard(
                     }
                 }
             }
+
+            if (!pinnedFingerprint.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Surface(
+                        color = KevinColors.SurfaceElevated,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, KevinColors.Border),
+                        modifier = Modifier.weight(1f, fill = false),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VerifiedUser,
+                                contentDescription = null,
+                                tint = KevinColors.StatusWorking,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = truncateFingerprint(pinnedFingerprint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KevinColors.TextSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onResetHostKey,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "Reset key",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+private fun truncateFingerprint(fingerprint: String): String {
+    val trimmed = fingerprint.trim()
+    if (trimmed.length <= 28) return trimmed
+    return trimmed.take(20) + "…" + trimmed.takeLast(6)
 }
 
 @Composable

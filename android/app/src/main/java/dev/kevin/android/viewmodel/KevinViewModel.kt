@@ -9,9 +9,12 @@ import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AgentSummary
+import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.HostProfile
+import dev.kevin.android.model.InteractiveQuestion
+import dev.kevin.android.model.InteractiveQuestionOption
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.model.PromptSnapshot
@@ -23,18 +26,26 @@ import dev.kevin.android.ssh.CmuxConnectionStatus
 import dev.kevin.android.ssh.GitChangedFile
 import dev.kevin.android.ssh.GitDiffClient
 import dev.kevin.android.ssh.GitRepoDiffState
+import dev.kevin.android.ssh.HostKeyChallenge
+import dev.kevin.android.ssh.HostKeyRejectedException
 import dev.kevin.android.ssh.InventorySnapshot
 import dev.kevin.android.ssh.KevindClient
+import dev.kevin.android.ssh.NetworkConnectivityMonitor
 import dev.kevin.android.ssh.PromptParser
 import dev.kevin.android.ssh.ProviderQuota
 import dev.kevin.android.ssh.PtyShellStream
 import dev.kevin.android.ssh.QuotaFetcher
+import dev.kevin.android.ssh.SkillsDiscoveryClient
+import dev.kevin.android.ssh.SlashCommandItem
 import dev.kevin.android.ssh.SshSessionManager
 import dev.kevin.android.ssh.SwarmCliClient
 import dev.kevin.android.ssh.UnixSocketBridge
 import dev.kevin.android.ssh.UnreadDeltaEvent
 import dev.kevin.android.terminal.TerminalBuffer
 import dev.kevin.android.terminal.TerminalSnapshot
+import dev.kevin.android.ui.AgentLaunchPreset
+import dev.kevin.android.ui.SlashCommandDisplayItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -50,6 +61,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class DetailSurface {
     CHAT,
@@ -83,9 +95,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private var ptyResizeJob: Job? = null
     private val ptyWriteMutex = Mutex()
     private var connectJob: Job? = null
+    private var reconnectLoopJob: Job? = null
     private var chatLoadJob: Job? = null
     private var diffLoadJob: Job? = null
+    private var skillsLoadJob: Job? = null
     private val fallbackTerminalBuffer = TerminalBuffer(initialCols = 80, initialRows = 28)
+    private val remoteSkillsCache = ConcurrentHashMap<String, List<SlashCommandItem>>()
+
+    @Volatile
+    private var manualDisconnect: Boolean = false
+    private var hostKeyChallengeDeferred: CompletableDeferred<Boolean>? = null
 
     private val _hosts = MutableStateFlow(hostStore.loadHosts())
     val hosts: StateFlow<List<HostProfile>> = _hosts
@@ -161,15 +180,91 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _backgroundAlertsEnabled = MutableStateFlow(hostStore.isBackgroundAlertsEnabled())
     val backgroundAlertsEnabled: StateFlow<Boolean> = _backgroundAlertsEnabled
 
+    // V3: Agent Controls (Pin / Rename / Create / Stop)
+    private val _pinnedSurfaceIds = MutableStateFlow(hostStore.loadPinnedSurfaceIds())
+    val pinnedSurfaceIds: StateFlow<Set<String>> = _pinnedSurfaceIds
+
+    private val _customTitles = MutableStateFlow(hostStore.loadCustomTitles())
+    val customTitles: StateFlow<Map<String, String>> = _customTitles
+
+    private val _isCreatingAgent = MutableStateFlow(false)
+    val isCreatingAgent: StateFlow<Boolean> = _isCreatingAgent
+
+    private val _createAgentError = MutableStateFlow<String?>(null)
+    val createAgentError: StateFlow<String?> = _createAgentError
+
+    // V3: Power Chat Composer (Slash commands, Image attachment, Interactive questions, Inline images)
+    private val _slashCommands = MutableStateFlow<List<SlashCommandDisplayItem>>(emptyList())
+    val slashCommands: StateFlow<List<SlashCommandDisplayItem>> = _slashCommands
+
+    private val _pendingAttachmentName = MutableStateFlow<String?>(null)
+    val pendingAttachmentName: StateFlow<String?> = _pendingAttachmentName
+
+    private val _pendingAttachmentRemotePath = MutableStateFlow<String?>(null)
+    val pendingAttachmentRemotePath: StateFlow<String?> = _pendingAttachmentRemotePath
+
+    private val _isUploadingAttachment = MutableStateFlow(false)
+    val isUploadingAttachment: StateFlow<Boolean> = _isUploadingAttachment
+
+    private val _attachmentError = MutableStateFlow<String?>(null)
+    val attachmentError: StateFlow<String?> = _attachmentError
+
+    private val _answeredQuestionKeys = MutableStateFlow<Set<String>>(emptySet())
+    val answeredQuestionKeys: StateFlow<Set<String>> = _answeredQuestionKeys
+
+    private val _chatImageBase64 = MutableStateFlow<Map<String, String>>(emptyMap())
+    val chatImageBase64: StateFlow<Map<String, String>> = _chatImageBase64
+
+    private val _loadingChatImages = MutableStateFlow<Set<String>>(emptySet())
+    val loadingChatImages: StateFlow<Set<String>> = _loadingChatImages
+
+    // V3: Interactive Swarms
+    private val _isSendingSwarmMessage = MutableStateFlow(false)
+    val isSendingSwarmMessage: StateFlow<Boolean> = _isSendingSwarmMessage
+
+    private val _swarmSendError = MutableStateFlow<String?>(null)
+    val swarmSendError: StateFlow<String?> = _swarmSendError
+
+    private val _workerLogsByKey = MutableStateFlow<Map<String, String>>(emptyMap())
+    val workerLogsByKey: StateFlow<Map<String, String>> = _workerLogsByKey
+
+    private val _loadingWorkerLogsKey = MutableStateFlow<String?>(null)
+    val loadingWorkerLogsKey: StateFlow<String?> = _loadingWorkerLogsKey
+
+    // V3: TOFU SSH Host Keys & Auto-Reconnect
+    private val _pendingHostKeyChallenge = MutableStateFlow<HostKeyChallenge?>(null)
+    val pendingHostKeyChallenge: StateFlow<HostKeyChallenge?> = _pendingHostKeyChallenge
+
+    private val _hostKeyFingerprints = MutableStateFlow(hostStore.loadAllHostKeyFingerprints())
+    val hostKeyFingerprints: StateFlow<Map<String, String>> = _hostKeyFingerprints
+
+    private val _isReconnecting = MutableStateFlow(false)
+    val isReconnecting: StateFlow<Boolean> = _isReconnecting
+
     private val lastAlertedStatus = mutableMapOf<String, AgentStatus>()
 
+    init {
+        viewModelScope.launch {
+            NetworkConnectivityMonitor.observeNetworkAvailability(application).collect { available ->
+                if (available) {
+                    maybeTriggerAutoReconnect("network available")
+                }
+            }
+        }
+    }
+
+    private val agentCustomizationsFlow = combine(_pinnedSurfaceIds, _customTitles) { pins, titles ->
+        pins to titles
+    }
+
     val agents: StateFlow<List<AgentItem>> = combine(
-        _rawCmuxAgents,
-        _helperInventory,
-        _unreadState,
+        combine(_rawCmuxAgents, _helperInventory, _unreadState) { raw, inv, unread ->
+            Triple(raw, inv, unread)
+        },
         _transcriptPaths,
         _dismissedBlockedAt,
-    ) { rawList, helperInv, unreadEv, pathMap, dismissedBlocked ->
+        agentCustomizationsFlow,
+    ) { (rawList, helperInv, unreadEv), pathMap, dismissedBlocked, (pinnedIds, titleMap) ->
         val statusPanes = helperInv.statuses?.panes.orEmpty().entries.associate { it.key.lowercase() to it.value }
         val summaryPanes = helperInv.summaries?.panes.orEmpty().entries.associate { it.key.lowercase() to it.value }
 
@@ -202,17 +297,21 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
             val sessionId = hStatus?.session ?: hSummary?.session ?: agent.sessionId
             val resolvedPid = hStatus?.pid ?: hSummary?.pid ?: agent.foregroundPid
+            val customTitle = titleMap[agent.surfaceId]?.trim()?.takeIf { it.isNotEmpty() }
+            val isPinnedByUser = agent.surfaceId in pinnedIds
             agent.copy(
                 status = resolvedStatus,
                 summary = mergedSummary,
                 isUnread = isUnread,
+                isPinned = agent.isPinned || isPinnedByUser,
+                customTitle = customTitle,
                 sessionId = sessionId,
                 foregroundPid = resolvedPid,
                 transcriptPath = pathMap[agent.surfaceId] ?: agent.transcriptPath,
                 waitingSinceMs = mergedSummary?.atMs ?: agent.waitingSinceMs,
                 lastActivityMs = lastActivity,
             )
-        }
+        }.sortedWith(compareByDescending<AgentItem> { it.surfaceId in pinnedIds })
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val actionQueue: StateFlow<List<ActionQueueItem>> = combine(
@@ -227,7 +326,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _toastMessage.value = null
     }
 
-    private fun showToast(msg: String) {
+    fun showToast(msg: String) {
         _toastMessage.value = msg
     }
 
@@ -246,102 +345,209 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connectHost(profile: HostProfile) {
+        manualDisconnect = false
+        reconnectLoopJob?.cancel()
+        reconnectLoopJob = null
+        _isReconnecting.value = false
         connectJob?.cancel()
         connectJob = viewModelScope.launch(Dispatchers.IO) {
-            disconnectInternal()
-            _activeHost.value = profile
-            _lastHostId.value = profile.id
-            hostStore.setLastHostId(profile.id)
-            _connectionState.value = ConnectionState.Connecting("Connecting to ${profile.username}@${profile.host}…")
+            establishConnection(profile)
+        }
+    }
 
-            try {
-                ssh.connect(profile)
-                _connectionState.value = ConnectionState.Connecting("Starting kevind & cmux bridges…")
+    fun respondToHostKeyChallenge(trusted: Boolean) {
+        hostKeyChallengeDeferred?.complete(trusted)
+        hostKeyChallengeDeferred = null
+        _pendingHostKeyChallenge.value = null
+    }
 
-                // 1. Start kevind Unix socket bridge + WebSocket client
-                val bridge = ssh.startUnixSocketBridge(viewModelScope, profile.helperSocketPath)
-                unixBridge = bridge
-                val kClient = KevindClient(viewModelScope, bridge.localPort)
-                kevind = kClient
-                kClient.start()
+    fun resetHostKey(hostKeyId: String) {
+        hostStore.clearHostKeyFingerprint(hostKeyId)
+        _hostKeyFingerprints.value = hostStore.loadAllHostKeyFingerprints()
+        showToast("Cleared saved host key")
+    }
 
-                // 2. Start cmux host loop using Kevin's exact bundled Python script
-                val loopSource = getApplication<Application>().assets
-                    .open("cmux_host_loop.py")
-                    .bufferedReader(Charsets.UTF_8)
-                    .use { it.readText() }
-
-                val cClient = CmuxClient(
-                    scope = viewModelScope,
-                    ssh = ssh,
-                    hostId = profile.id,
-                    hostName = profile.name.ifBlank { profile.host },
-                    clientId = clientId,
-                    hostLoopPythonSource = loopSource,
-                )
-                cmux = cClient
-                cClient.start()
-
-                // Collect flows
-                collectorJobs += viewModelScope.launch {
-                    cClient.rawAgents.collect { _rawCmuxAgents.value = it }
-                }
-                collectorJobs += viewModelScope.launch {
-                    cClient.grids.collect { _cmuxGrids.value = it }
-                }
-                collectorJobs += viewModelScope.launch {
-                    kClient.inventory.collect { _helperInventory.value = it }
-                }
-                collectorJobs += viewModelScope.launch {
-                    kClient.unread.collect { _unreadState.value = it }
-                }
-                collectorJobs += viewModelScope.launch {
-                    kClient.chatUpdates.collect { update ->
-                        val cur = _chatState.value
-                        if (cur.transcriptPath == update.path) {
-                            val mergedRows = if (update.reset) {
-                                update.rows
-                            } else {
-                                val existingSeqs = cur.rows.map { it.seq }.toHashSet()
-                                cur.rows + update.rows.filterNot { it.seq in existingSeqs }
-                            }
-                            _chatState.value = cur.copy(rows = mergedRows)
-                        }
-                    }
-                }
-                collectorJobs += viewModelScope.launch {
-                    kClient.swarmUpdates.collect { incoming ->
-                        upsertSwarmSnapshot(incoming)
-                    }
-                }
-                collectorJobs += viewModelScope.launch {
-                    agents.collect { list ->
-                        handleAgentNotifications(list, profile.name.ifBlank { profile.host })
-                    }
-                }
-                // Kick off initial V2 quota & swarm discovery in background
-                refreshQuotas()
-                refreshSwarms()
-                collectorJobs += viewModelScope.launch {
-                    combine(cClient.status, kClient.connected) { cmuxStatus, kevindOk ->
-                        val cmuxOk = cmuxStatus is CmuxConnectionStatus.Connected
-                        val warn = (cmuxStatus as? CmuxConnectionStatus.Unavailable)?.detail
-                        ConnectionState.Connected(
-                            hostName = profile.name.ifBlank { profile.host },
-                            cmuxConnected = cmuxOk,
-                            kevindConnected = kevindOk,
-                            cmuxWarning = warn,
-                        )
-                    }.collect { _connectionState.value = it }
-                }
-            } catch (t: Throwable) {
-                disconnectInternal()
-                _connectionState.value = ConnectionState.Error(t.message ?: "SSH connection failed")
+    fun onAppResumed() {
+        val host = _activeHost.value ?: return
+        if (manualDisconnect || _pendingHostKeyChallenge.value != null) return
+        if (!ssh.isConnected) {
+            maybeTriggerAutoReconnect("app resumed")
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { cmux?.refreshInventory() }
             }
         }
     }
 
+    private fun maybeTriggerAutoReconnect(@Suppress("UNUSED_PARAMETER") reason: String) {
+        val host = _activeHost.value ?: return
+        if (manualDisconnect) return
+        if (_pendingHostKeyChallenge.value != null) return
+        if (ssh.isConnected) return
+        if (connectJob?.isActive == true || reconnectLoopJob?.isActive == true) return
+
+        reconnectLoopJob = viewModelScope.launch(Dispatchers.IO) {
+            _isReconnecting.value = true
+            val backoffs = listOf(1_500L, 3_000L, 6_000L)
+            try {
+                for (delayMs in backoffs) {
+                    if (manualDisconnect || _pendingHostKeyChallenge.value != null || _activeHost.value?.id != host.id || ssh.isConnected) {
+                        return@launch
+                    }
+                    delay(delayMs)
+                    if (manualDisconnect || _pendingHostKeyChallenge.value != null || _activeHost.value?.id != host.id || ssh.isConnected) {
+                        return@launch
+                    }
+                    val ok = establishConnection(host)
+                    if (ok || manualDisconnect || _pendingHostKeyChallenge.value != null) {
+                        return@launch
+                    }
+                }
+            } finally {
+                _isReconnecting.value = false
+            }
+        }
+    }
+
+    private suspend fun connectSshWithTofu(profile: HostProfile) {
+        val hostKeyId = HostStore.hostKeyId(profile.host, profile.port)
+        val knownFingerprint = hostStore.getHostKeyFingerprint(hostKeyId)
+        val verified = ssh.connect(
+            profile = profile,
+            knownFingerprint = knownFingerprint,
+            onHostKeyChallenge = { challenge ->
+                val deferred = CompletableDeferred<Boolean>()
+                hostKeyChallengeDeferred?.complete(false)
+                hostKeyChallengeDeferred = deferred
+                _pendingHostKeyChallenge.value = challenge
+                try {
+                    deferred.await()
+                } finally {
+                    if (hostKeyChallengeDeferred === deferred) {
+                        hostKeyChallengeDeferred = null
+                    }
+                    if (_pendingHostKeyChallenge.value == challenge) {
+                        _pendingHostKeyChallenge.value = null
+                    }
+                }
+            },
+        )
+        val fpToSave = verified ?: ssh.lastVerifiedFingerprint
+        if (!fpToSave.isNullOrBlank()) {
+            hostStore.saveHostKeyFingerprint(hostKeyId, fpToSave)
+            _hostKeyFingerprints.value = hostStore.loadAllHostKeyFingerprints()
+        }
+    }
+
+    private suspend fun establishConnection(profile: HostProfile): Boolean {
+        disconnectInternal()
+        _activeHost.value = profile
+        _lastHostId.value = profile.id
+        hostStore.setLastHostId(profile.id)
+        _connectionState.value = ConnectionState.Connecting("Connecting to ${profile.username}@${profile.host}…")
+
+        return try {
+            connectSshWithTofu(profile)
+            _connectionState.value = ConnectionState.Connecting("Starting kevind & cmux bridges…")
+
+            // 1. Start kevind Unix socket bridge + WebSocket client
+            val bridge = ssh.startUnixSocketBridge(viewModelScope, profile.helperSocketPath)
+            unixBridge = bridge
+            val kClient = KevindClient(viewModelScope, bridge.localPort)
+            kevind = kClient
+            kClient.start()
+
+            // 2. Start cmux host loop using Kevin's exact bundled Python script
+            val loopSource = getApplication<Application>().assets
+                .open("cmux_host_loop.py")
+                .bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+
+            val cClient = CmuxClient(
+                scope = viewModelScope,
+                ssh = ssh,
+                hostId = profile.id,
+                hostName = profile.name.ifBlank { profile.host },
+                clientId = clientId,
+                hostLoopPythonSource = loopSource,
+            )
+            cmux = cClient
+            cClient.start()
+
+            // Collect flows
+            collectorJobs += viewModelScope.launch {
+                cClient.rawAgents.collect { _rawCmuxAgents.value = it }
+            }
+            collectorJobs += viewModelScope.launch {
+                cClient.grids.collect { _cmuxGrids.value = it }
+            }
+            collectorJobs += viewModelScope.launch {
+                kClient.inventory.collect { _helperInventory.value = it }
+            }
+            collectorJobs += viewModelScope.launch {
+                kClient.unread.collect { _unreadState.value = it }
+            }
+            collectorJobs += viewModelScope.launch {
+                kClient.chatUpdates.collect { update ->
+                    val cur = _chatState.value
+                    if (cur.transcriptPath == update.path) {
+                        val mergedRows = if (update.reset) {
+                            update.rows
+                        } else {
+                            val existingSeqs = cur.rows.map { it.seq }.toHashSet()
+                            cur.rows + update.rows.filterNot { it.seq in existingSeqs }
+                        }
+                        _chatState.value = cur.copy(rows = mergedRows)
+                    }
+                }
+            }
+            collectorJobs += viewModelScope.launch {
+                kClient.swarmUpdates.collect { incoming ->
+                    upsertSwarmSnapshot(incoming)
+                }
+            }
+            collectorJobs += viewModelScope.launch {
+                agents.collect { list ->
+                    handleAgentNotifications(list, profile.name.ifBlank { profile.host })
+                }
+            }
+            // Kick off initial V2 quota & swarm discovery in background
+            refreshQuotas()
+            refreshSwarms()
+            var sawCmuxConnected = false
+            collectorJobs += viewModelScope.launch {
+                combine(cClient.status, kClient.connected) { cmuxStatus, kevindOk ->
+                    if (cmuxStatus is CmuxConnectionStatus.Connected) {
+                        sawCmuxConnected = true
+                    } else if (sawCmuxConnected && cmuxStatus is CmuxConnectionStatus.Disconnected && !manualDisconnect && !ssh.isConnected) {
+                        maybeTriggerAutoReconnect("cmux stream disconnected")
+                    }
+                    val cmuxOk = cmuxStatus is CmuxConnectionStatus.Connected
+                    val warn = (cmuxStatus as? CmuxConnectionStatus.Unavailable)?.detail
+                    ConnectionState.Connected(
+                        hostName = profile.name.ifBlank { profile.host },
+                        cmuxConnected = cmuxOk,
+                        kevindConnected = kevindOk,
+                        cmuxWarning = warn,
+                    )
+                }.collect { _connectionState.value = it }
+            }
+            true
+        } catch (t: Throwable) {
+            disconnectInternal()
+            if (t is HostKeyRejectedException) {
+                manualDisconnect = true
+            }
+            _connectionState.value = ConnectionState.Error(t.message ?: "SSH connection failed")
+            false
+        }
+    }
+
     fun disconnect() {
+        manualDisconnect = true
+        reconnectLoopJob?.cancel()
+        reconnectLoopJob = null
+        _isReconnecting.value = false
         connectJob?.cancel()
         connectJob = null
         viewModelScope.launch(Dispatchers.IO) {
@@ -352,10 +558,15 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun disconnectInternal() {
+        hostKeyChallengeDeferred?.complete(false)
+        hostKeyChallengeDeferred = null
+        _pendingHostKeyChallenge.value = null
         chatLoadJob?.cancel()
         chatLoadJob = null
         diffLoadJob?.cancel()
         diffLoadJob = null
+        skillsLoadJob?.cancel()
+        skillsLoadJob = null
         collectorJobs.forEach { it.cancel() }
         collectorJobs.clear()
         closeFallbackShell()
@@ -375,6 +586,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _swarms.value = emptyList()
         _selectedSwarmBrain.value = null
         _quotas.value = emptyList()
+        _slashCommands.value = emptyList()
+        remoteSkillsCache.clear()
+        clearPendingAttachment()
+        _answeredQuestionKeys.value = emptySet()
+        _chatImageBase64.value = emptyMap()
+        _loadingChatImages.value = emptySet()
+        _workerLogsByKey.value = emptyMap()
+        _loadingWorkerLogsKey.value = null
+        _swarmSendError.value = null
+        _isSendingSwarmMessage.value = false
         _isRefreshingAgents.value = false
         _isRefreshingQueue.value = false
         _isLoadingSwarms.value = false
@@ -469,11 +690,130 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         if (agent != null && agent.isUnread) {
             markAgentRead(agent)
         }
+        clearPendingAttachment()
+        refreshSlashCommandsForAgent(agent)
 
         when (surface) {
             DetailSurface.CHAT -> openChatForSurface(surfaceId)
             DetailSurface.TERMINAL -> attachTerminal(surfaceId)
             DetailSurface.DIFFS -> loadDiffsForSurface(surfaceId)
+        }
+    }
+
+    // --- V3: Agent Controls (Pin, Rename, Stop, Create, Close) ---
+
+    fun togglePinAgent(surfaceId: String) {
+        val current = _pinnedSurfaceIds.value
+        val updated = if (surfaceId in current) current - surfaceId else current + surfaceId
+        _pinnedSurfaceIds.value = updated
+        hostStore.setPinnedSurfaceIds(updated)
+    }
+
+    fun renameAgent(surfaceId: String, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        val updated = _customTitles.value + (surfaceId to clean)
+        _customTitles.value = updated
+        hostStore.setCustomTitles(updated)
+        showToast("Renamed to \"$clean\"")
+    }
+
+    fun resetAgentTitle(surfaceId: String) {
+        val current = _customTitles.value
+        if (surfaceId !in current) return
+        val updated = current - surfaceId
+        _customTitles.value = updated
+        hostStore.setCustomTitles(updated)
+        showToast("Title reset to default")
+    }
+
+    fun stopAgent(surfaceId: String) {
+        val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        viewModelScope.launch(Dispatchers.IO) {
+            val cClient = cmux
+            if (cClient == null) {
+                showToast("cmux not connected")
+                return@launch
+            }
+            runCatching { cClient.stopAgent(surfaceId, agent?.agentSource) }
+                .onSuccess {
+                    showToast("Sent interrupt to ${agent?.displayName ?: "agent"}")
+                    delay(250)
+                    cClient.refreshInventory()
+                }
+                .onFailure { err ->
+                    showToast(err.message ?: "Failed to stop agent")
+                }
+        }
+    }
+
+    fun clearCreateAgentError() {
+        _createAgentError.value = null
+    }
+
+    fun createNewAgent(
+        preset: AgentLaunchPreset,
+        cwd: String,
+        title: String?,
+        workspaceId: String?,
+    ) {
+        if (_isCreatingAgent.value) return
+        val cClient = cmux
+        if (cClient == null || !ssh.isConnected) {
+            _createAgentError.value = "Not connected to Mac host"
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isCreatingAgent.value = true
+            _createAgentError.value = null
+            runCatching {
+                val cleanCwd = cwd.trim().takeIf { it.isNotEmpty() }
+                val (_, createdSurfaceId) = if (workspaceId == null) {
+                    cClient.createWorkspace(title = title, cwd = cleanCwd, argv = preset.argv)
+                } else {
+                    cClient.createTerminal(workspaceId = workspaceId, cwd = cleanCwd, argv = preset.argv)
+                }
+                cClient.refreshInventory()
+                createdSurfaceId
+            }.onSuccess { createdSurfaceId ->
+                _isCreatingAgent.value = false
+                val targetSurface = if (preset == AgentLaunchPreset.TERMINAL) {
+                    DetailSurface.TERMINAL
+                } else {
+                    DetailSurface.CHAT
+                }
+                openAgent(createdSurfaceId, targetSurface)
+                showToast("Launched ${preset.label}")
+            }.onFailure { err ->
+                _isCreatingAgent.value = false
+                _createAgentError.value = err.message ?: "Failed to launch agent"
+            }
+        }
+    }
+
+    fun closeAgentSurface(surfaceId: String, force: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cClient = cmux
+            if (cClient == null) {
+                showToast("cmux not connected")
+                return@launch
+            }
+            runCatching { cClient.closeSurface(surfaceId, force) }
+                .onSuccess {
+                    if (_selectedSurfaceId.value == surfaceId) {
+                        closeAgentDetail()
+                    }
+                    if (surfaceId in _pinnedSurfaceIds.value) {
+                        val updatedPins = _pinnedSurfaceIds.value - surfaceId
+                        _pinnedSurfaceIds.value = updatedPins
+                        hostStore.setPinnedSurfaceIds(updatedPins)
+                    }
+                    cClient.refreshInventory()
+                    showToast("Pane closed")
+                }
+                .onFailure { err ->
+                    showToast(err.message ?: "Failed to close pane")
+                }
         }
     }
 
@@ -606,6 +946,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
             if (_selectedSurfaceId.value != surfaceId) return@launch
             val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+            refreshSlashCommandsForAgent(agent)
             val path = agent?.transcriptPath ?: discoverTranscriptPath(agent)
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (path == null) {
@@ -741,18 +1082,207 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendChatMessage(surfaceId: String, text: String) {
+        val remotePath = _pendingAttachmentRemotePath.value
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        val finalMessage = when {
+            remotePath != null && trimmed.isNotEmpty() -> "[Attached image: $remotePath]\n$trimmed"
+            remotePath != null -> remotePath
+            else -> trimmed
+        }
+        if (finalMessage.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             _chatState.value = _chatState.value.copy(isSending = true)
-            runCatching { cmux?.sendChatMessage(surfaceId, trimmed) }
+            runCatching { cmux?.sendChatMessage(surfaceId, finalMessage) }
                 .onSuccess {
                     _chatState.value = _chatState.value.copy(isSending = false)
+                    if (remotePath != null) {
+                        clearPendingAttachment()
+                    }
                 }
                 .onFailure { err ->
                     _chatState.value = _chatState.value.copy(isSending = false)
                     showToast(err.message ?: "Failed to send message")
                 }
+        }
+    }
+
+    // --- V3: Slash Commands, Attachments, Interactive Questions & Inline Images ---
+
+    private fun refreshSlashCommandsForAgent(agent: AgentItem?) {
+        val builtIns = SkillsDiscoveryClient.builtInCommands(agent?.agentSource)
+        val hostId = _activeHost.value?.id.orEmpty()
+        val cwd = agent?.cwd?.trim().orEmpty()
+        val cacheKey = "$hostId|$cwd"
+
+        fun mergeDisplayItems(remote: List<SlashCommandItem>): List<SlashCommandDisplayItem> {
+            val seen = HashSet<String>()
+            val merged = ArrayList<SlashCommandDisplayItem>(builtIns.size + remote.size)
+            for (item in builtIns + remote) {
+                val key = item.command.lowercase()
+                if (seen.add(key)) {
+                    merged.add(SlashCommandDisplayItem(item.command, item.description, item.source))
+                }
+            }
+            return merged
+        }
+
+        val cached = remoteSkillsCache[cacheKey]
+        _slashCommands.value = mergeDisplayItems(cached.orEmpty())
+
+        if (cached != null || !ssh.isConnected) return
+        skillsLoadJob?.cancel()
+        skillsLoadJob = viewModelScope.launch(Dispatchers.IO) {
+            val discovered = runCatching {
+                SkillsDiscoveryClient.discoverRemoteSkills(ssh, cwd.takeIf { it.isNotEmpty() })
+            }.getOrDefault(emptyList())
+            remoteSkillsCache[cacheKey] = discovered
+            _slashCommands.value = mergeDisplayItems(discovered)
+        }
+    }
+
+    fun uploadChatAttachment(fileName: String, bytes: ByteArray) {
+        if (bytes.isEmpty()) {
+            _attachmentError.value = "Selected file is empty"
+            return
+        }
+        if (bytes.size > 15 * 1024 * 1024) {
+            _pendingAttachmentName.value = fileName
+            _pendingAttachmentRemotePath.value = null
+            _attachmentError.value = "Image exceeds 15 MB limit"
+            return
+        }
+        if (!ssh.isConnected) {
+            _pendingAttachmentName.value = fileName
+            _pendingAttachmentRemotePath.value = null
+            _attachmentError.value = "Not connected to Mac host"
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _pendingAttachmentName.value = fileName
+            _pendingAttachmentRemotePath.value = null
+            _isUploadingAttachment.value = true
+            _attachmentError.value = null
+            runCatching { ssh.uploadFileBytes(fileName, bytes) }
+                .onSuccess { remotePath ->
+                    _pendingAttachmentRemotePath.value = remotePath
+                    _isUploadingAttachment.value = false
+                }
+                .onFailure { err ->
+                    _isUploadingAttachment.value = false
+                    _attachmentError.value = err.message ?: "Upload failed"
+                }
+        }
+    }
+
+    fun clearPendingAttachment() {
+        _pendingAttachmentName.value = null
+        _pendingAttachmentRemotePath.value = null
+        _isUploadingAttachment.value = false
+        _attachmentError.value = null
+    }
+
+    fun interactiveAnswerKey(
+        surfaceId: String,
+        question: InteractiveQuestion,
+        option: InteractiveQuestionOption,
+    ): String = "$surfaceId|${question.prompt}|${option.label}"
+
+    fun answerInteractiveQuestion(
+        surfaceId: String,
+        question: InteractiveQuestion,
+        option: InteractiveQuestionOption,
+    ) {
+        val key = interactiveAnswerKey(surfaceId, question, option)
+        val promptSnap = _promptsBySurface.value[surfaceId]
+        val matchingChoice = promptSnap?.choices?.firstOrNull { choice ->
+            choice.key == option.index.toString() ||
+                choice.label.equals(option.label, ignoreCase = true)
+        }
+        if (promptSnap != null && matchingChoice != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val res = cmux?.submitVerifiedChoice(surfaceId, promptSnap.fingerprint, matchingChoice.key)
+                    ?: Result.failure(IllegalStateException("cmux not connected"))
+                res.onSuccess {
+                    _answeredQuestionKeys.update { it + key }
+                    _promptsBySurface.update { it - surfaceId }
+                    showToast("Sent \"${option.label}\"")
+                    cmux?.refreshInventory()
+                }.onFailure {
+                    cmux?.let { client ->
+                        runCatching { client.sendChatMessage(surfaceId, option.label) }
+                            .onSuccess {
+                                _answeredQuestionKeys.update { it + key }
+                            }
+                            .onFailure { err ->
+                                showToast(err.message ?: "Failed to send answer")
+                            }
+                    }
+                }
+            }
+        } else {
+            viewModelScope.launch(Dispatchers.IO) {
+                _chatState.value = _chatState.value.copy(isSending = true)
+                runCatching { cmux?.sendChatMessage(surfaceId, option.label) }
+                    .onSuccess {
+                        _chatState.value = _chatState.value.copy(isSending = false)
+                        _answeredQuestionKeys.update { it + key }
+                    }
+                    .onFailure { err ->
+                        _chatState.value = _chatState.value.copy(isSending = false)
+                        showToast(err.message ?: "Failed to send answer")
+                    }
+            }
+        }
+    }
+
+    fun loadChatImage(imageRef: ChatImageRef) {
+        val key = imageRef.cacheKey()
+        if (key.isEmpty()) return
+        if (key in _chatImageBase64.value || key in _loadingChatImages.value) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            _loadingChatImages.update { it + key }
+            try {
+                var base64: String? = null
+                val transcriptPath = _chatState.value.transcriptPath
+
+                // 1. Try kevind blob fetch when offset/length and transcriptPath are available
+                val parsedPair = imageRef.blobId?.split(':')?.takeIf { it.size == 2 }?.let { parts ->
+                    val off = parts[0].toLongOrNull()
+                    val len = parts[1].toIntOrNull()
+                    if (off != null && len != null) off to len else null
+                }
+                val blobOff = imageRef.blobOffset ?: parsedPair?.first
+                val blobLen = imageRef.blobLength ?: parsedPair?.second
+                if (transcriptPath != null && blobOff != null && blobLen != null && kevind != null) {
+                    base64 = runCatching { kevind?.fetchBlobBase64(transcriptPath, blobOff, blobLen) }.getOrNull()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+
+                // 2. Fallback to safe SSH base64 read for local file paths (capped at 5 MB)
+                val localPath = imageRef.localPath?.trim()?.takeIf { it.isNotEmpty() }
+                if (base64 == null && localPath != null && ssh.isConnected) {
+                    val quoted = SshSessionManager.shellQuote(localPath)
+                    val cmd = """
+                        P=$quoted
+                        [ -f "${'$'}P" ] || exit 1
+                        SZ=${'$'}(wc -c < "${'$'}P" | tr -d ' ')
+                        [ "${'$'}SZ" -gt 0 ] && [ "${'$'}SZ" -le 5242880 ] || exit 2
+                        base64 < "${'$'}P" | tr -d '\n'
+                    """.trimIndent()
+                    val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 10_000) }.getOrNull()
+                    if (res != null && res.exitCode == 0) {
+                        base64 = res.stdout.trim().takeIf { it.isNotEmpty() }
+                    }
+                }
+
+                if (!base64.isNullOrBlank()) {
+                    _chatImageBase64.update { it + (key to base64) }
+                }
+            } finally {
+                _loadingChatImages.update { it - key }
+            }
         }
     }
 
@@ -905,7 +1435,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             if (!ssh.isConnected && host != null) {
-                runCatching { ssh.connect(host) }.onFailure { err ->
+                runCatching { connectSshWithTofu(host) }.onFailure { err ->
                     showToast(err.message ?: "SSH reconnect failed")
                     return@launch
                 }
@@ -1148,6 +1678,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectSwarm(brainDir: String) {
+        _swarmSendError.value = null
         _selectedSwarmBrain.value = brainDir
         refreshSelectedSwarm(brainDir)
     }
@@ -1175,7 +1706,69 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearSelectedSwarm() {
+        _swarmSendError.value = null
         _selectedSwarmBrain.value = null
+    }
+
+    fun activeSwarmForAgent(agent: AgentItem?): SwarmRoomSnapshot? {
+        if (agent == null) return null
+        val list = _swarms.value
+        if (list.isEmpty()) return null
+        val tPath = agent.transcriptPath?.trim().orEmpty()
+        val sid = agent.sessionId?.trim().orEmpty()
+        val cwd = agent.cwd.trim()
+
+        val matches = list.filter { room ->
+            (tPath.isNotEmpty() && room.brain.isNotBlank() && tPath.startsWith(room.brain)) ||
+                (sid.isNotEmpty() && room.brain.contains(sid, ignoreCase = true)) ||
+                (cwd.isNotEmpty() && (room.brain == cwd || room.swarmDir == cwd))
+        }
+        return matches.firstOrNull { it.workingCount > 0 || it.stuckOrErrorCount > 0 }
+            ?: matches.firstOrNull()
+    }
+
+    fun sendSwarmMessage(room: SwarmRoomSnapshot, text: String, targetAgent: String?) {
+        if (_isSendingSwarmMessage.value) return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _isSendingSwarmMessage.value = true
+            _swarmSendError.value = null
+            val res = SwarmCliClient.sendMessage(
+                ssh = ssh,
+                room = room,
+                message = trimmed,
+                targetAgent = targetAgent,
+            )
+            res.onSuccess {
+                _isSendingSwarmMessage.value = false
+                runCatching { SwarmCliClient.loadRoomDetail(ssh, room) }
+                    .onSuccess { loaded -> upsertSwarmSnapshot(loaded, replaceCliDetail = true) }
+            }.onFailure { err ->
+                _isSendingSwarmMessage.value = false
+                _swarmSendError.value = err.message ?: "Failed to send swarm message"
+            }
+        }
+    }
+
+    fun swarmWorkerLogKey(room: SwarmRoomSnapshot, agentName: String): String =
+        "${room.brain}|$agentName"
+
+    fun loadSwarmWorkerLogs(room: SwarmRoomSnapshot, agentName: String) {
+        if (!room.isCliRoom) return
+        val key = swarmWorkerLogKey(room, agentName)
+        if (_loadingWorkerLogsKey.value == key) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _loadingWorkerLogsKey.value = key
+            try {
+                val logs = SwarmCliClient.fetchWorkerLogs(ssh, room, agentName)
+                _workerLogsByKey.update { it + (key to logs) }
+            } finally {
+                if (_loadingWorkerLogsKey.value == key) {
+                    _loadingWorkerLogsKey.value = null
+                }
+            }
+        }
     }
 
     private fun upsertSwarmSnapshot(incoming: SwarmRoomSnapshot, replaceCliDetail: Boolean = false) {

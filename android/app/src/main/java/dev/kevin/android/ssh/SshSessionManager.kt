@@ -2,6 +2,8 @@ package dev.kevin.android.ssh
 
 import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelShell
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
@@ -14,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -22,7 +25,27 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Properties
+
+data class HostKeyChallenge(
+    val host: String,
+    val port: Int,
+    val keyType: String,
+    val sha256Fingerprint: String,
+    val previousFingerprint: String?,
+)
+
+class HostKeyRejectedException(
+    message: String,
+    val challenge: HostKeyChallenge? = null,
+) : SecurityException(message)
+
+sealed interface TofuDecision {
+    data class Accept(val fingerprint: String) : TofuDecision
+    data class Reject(val challenge: HostKeyChallenge, val reason: String) : TofuDecision
+}
 
 data class ExecResult(
     val exitCode: Int,
@@ -80,12 +103,65 @@ class SshSessionManager {
     @Volatile
     private var session: Session? = null
 
+    @Volatile
+    var lastVerifiedFingerprint: String? = null
+        private set
+
     val isConnected: Boolean
         get() = session?.isConnected == true
 
-    suspend fun connect(profile: HostProfile) = withContext(Dispatchers.IO) {
+    suspend fun connect(
+        profile: HostProfile,
+        knownFingerprint: String? = null,
+        onHostKeyChallenge: (suspend (HostKeyChallenge) -> Boolean)? = null,
+    ): String? = withContext(Dispatchers.IO) {
         disconnect()
         val jsch = JSch()
+        val normalizedKnown = knownFingerprint?.trim()?.takeIf { it.isNotEmpty() }
+        var verifiedFingerprint: String? = null
+        var rejectedError: HostKeyRejectedException? = null
+
+        jsch.hostKeyRepository = object : HostKeyRepository {
+            override fun check(host: String?, key: ByteArray?): Int {
+                if (key == null || key.isEmpty()) {
+                    rejectedError = HostKeyRejectedException("Empty host key received from ${profile.host}:${profile.port}")
+                    return HostKeyRepository.NOT_INCLUDED
+                }
+                val fp = formatSha256Fingerprint(key)
+                val keyType = parseSshKeyType(key)
+                val decision = evaluateTofuHostKey(
+                    host = profile.host.trim(),
+                    port = profile.port,
+                    keyType = keyType,
+                    fingerprint = fp,
+                    knownFingerprint = normalizedKnown,
+                    onChallenge = onHostKeyChallenge?.let { cb ->
+                        { challenge -> runBlocking { cb(challenge) } }
+                    },
+                )
+                return when (decision) {
+                    is TofuDecision.Accept -> {
+                        verifiedFingerprint = decision.fingerprint
+                        HostKeyRepository.OK
+                    }
+                    is TofuDecision.Reject -> {
+                        rejectedError = HostKeyRejectedException(decision.reason, decision.challenge)
+                        if (normalizedKnown != null) {
+                            HostKeyRepository.CHANGED
+                        } else {
+                            HostKeyRepository.NOT_INCLUDED
+                        }
+                    }
+                }
+            }
+
+            override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+            override fun remove(host: String?, type: String?) = Unit
+            override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+            override fun getKnownHostsRepositoryID(): String = "kevin-tofu"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
 
         if (profile.authType == AuthType.PRIVATE_KEY && profile.privateKey.isNotBlank()) {
             val keyBytes = profile.privateKey.trim().toByteArray(Charsets.UTF_8)
@@ -101,7 +177,7 @@ class SshSessionManager {
                 override fun getPassword(): String = profile.password
                 override fun promptPassword(message: String?): Boolean = true
                 override fun promptPassphrase(message: String?): Boolean = false
-                override fun promptYesNo(message: String?): Boolean = true
+                override fun promptYesNo(message: String?): Boolean = false
                 override fun showMessage(message: String?) = Unit
                 override fun promptKeyboardInteractive(
                     destination: String?,
@@ -114,7 +190,7 @@ class SshSessionManager {
         }
 
         val config = Properties().apply {
-            put("StrictHostKeyChecking", "no")
+            put("StrictHostKeyChecking", "yes")
             put(
                 "PreferredAuthentications",
                 if (profile.authType == AuthType.PRIVATE_KEY) {
@@ -128,17 +204,29 @@ class SshSessionManager {
         s.setConfig(config)
         s.serverAliveInterval = 15_000
         s.serverAliveCountMax = 3
-        s.connect(15_000)
+        try {
+            s.connect(15_000)
+        } catch (t: Throwable) {
+            rejectedError?.let { throw it }
+            throw t
+        }
+        lastVerifiedFingerprint = verifiedFingerprint
         session = s
+        verifiedFingerprint
     }
 
     fun disconnect() {
         val current = session
         session = null
+        lastVerifiedFingerprint = null
         runCatching { current?.disconnect() }
     }
 
-    suspend fun execOneShot(command: String, timeoutMs: Long = 10_000): ExecResult =
+    suspend fun execOneShot(
+        command: String,
+        timeoutMs: Long = 10_000,
+        stdinBytes: ByteArray? = null,
+    ): ExecResult =
         withContext(Dispatchers.IO) {
             val s = session ?: error("SSH session not connected")
             val channel = s.openChannel("exec") as ChannelExec
@@ -147,8 +235,28 @@ class SshSessionManager {
             val stderrBuf = ByteArrayOutputStream()
             val outStream = channel.inputStream
             val errStream = channel.errStream
+            val stdinStream = if (stdinBytes != null) channel.outputStream else null
             val boundedTimeoutMs = timeoutMs.coerceIn(2_000L, 60_000L)
             channel.connect(boundedTimeoutMs.toInt().coerceAtMost(30_000))
+            val writerThread = if (stdinBytes != null && stdinStream != null) {
+                Thread {
+                    try {
+                        var offset = 0
+                        val chunkSize = 16_384
+                        while (offset < stdinBytes.size) {
+                            val len = minOf(chunkSize, stdinBytes.size - offset)
+                            stdinStream.write(stdinBytes, offset, len)
+                            offset += len
+                        }
+                        stdinStream.flush()
+                    } catch (_: Throwable) {
+                    } finally {
+                        runCatching { stdinStream.close() }
+                    }
+                }.apply { isDaemon = true; start() }
+            } else {
+                null
+            }
             val deadlineMs = System.currentTimeMillis() + boundedTimeoutMs
             try {
                 val buf = ByteArray(8192)
@@ -177,15 +285,30 @@ class SshSessionManager {
                         delay(20)
                     }
                 }
+                writerThread?.join(500)
                 ExecResult(
                     exitCode = channel.exitStatus,
                     stdout = stdoutBuf.toString(Charsets.UTF_8.name()),
                     stderr = stderrBuf.toString(Charsets.UTF_8.name()),
                 )
             } finally {
+                runCatching { stdinStream?.close() }
                 runCatching { channel.disconnect() }
             }
         }
+
+    suspend fun uploadFileBytes(remoteFileName: String, bytes: ByteArray): String {
+        val sanitized = sanitizeUploadFileName(remoteFileName)
+        val remotePath = "/tmp/kevin-uploads/$sanitized"
+        val base64Bytes = Base64.getEncoder().encode(bytes)
+        val cmd = buildUploadFileCommand(remotePath)
+        val res = execOneShot(cmd, timeoutMs = 30_000, stdinBytes = base64Bytes)
+        if (res.exitCode != 0) {
+            val detail = res.stderr.trim().ifBlank { res.stdout.trim() }
+            error("Upload failed (exit ${res.exitCode}): $detail")
+        }
+        return remotePath
+    }
 
     suspend fun openExecStream(command: String): ExecStream = withContext(Dispatchers.IO) {
         val s = session ?: error("SSH session not connected")
@@ -284,6 +407,83 @@ class SshSessionManager {
     }
 
     companion object {
+        fun formatSha256Fingerprint(rawKey: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(rawKey)
+            val encoded = Base64.getEncoder().withoutPadding().encodeToString(digest)
+            return "SHA256:$encoded"
+        }
+
+        fun parseSshKeyType(rawKey: ByteArray): String {
+            if (rawKey.size < 4) return "unknown"
+            val len = ((rawKey[0].toInt() and 0xFF) shl 24) or
+                ((rawKey[1].toInt() and 0xFF) shl 16) or
+                ((rawKey[2].toInt() and 0xFF) shl 8) or
+                (rawKey[3].toInt() and 0xFF)
+            if (len <= 0 || len > 128 || 4 + len > rawKey.size) return "unknown"
+            return String(rawKey, 4, len, Charsets.US_ASCII)
+        }
+
+        fun evaluateTofuHostKey(
+            host: String,
+            port: Int,
+            keyType: String,
+            fingerprint: String,
+            knownFingerprint: String?,
+            onChallenge: ((HostKeyChallenge) -> Boolean)?,
+        ): TofuDecision {
+            val normalizedKnown = knownFingerprint?.trim()?.takeIf { it.isNotEmpty() }
+            if (normalizedKnown != null && normalizedKnown == fingerprint) {
+                return TofuDecision.Accept(fingerprint)
+            }
+            val challenge = HostKeyChallenge(
+                host = host,
+                port = port,
+                keyType = keyType,
+                sha256Fingerprint = fingerprint,
+                previousFingerprint = normalizedKnown,
+            )
+            if (onChallenge == null) {
+                return if (normalizedKnown == null) {
+                    // Legacy caller: trust on first connect, reject on mismatch.
+                    TofuDecision.Accept(fingerprint)
+                } else {
+                    TofuDecision.Reject(
+                        challenge = challenge,
+                        reason = "SSH host key changed for $host:$port (expected $normalizedKnown, got $fingerprint)",
+                    )
+                }
+            }
+            val trusted = runCatching { onChallenge(challenge) }.getOrDefault(false)
+            return if (trusted) {
+                TofuDecision.Accept(fingerprint)
+            } else {
+                val msg = if (normalizedKnown != null) {
+                    "Changed SSH host key rejected for $host:$port"
+                } else {
+                    "SSH host key rejected for $host:$port"
+                }
+                TofuDecision.Reject(challenge = challenge, reason = msg)
+            }
+        }
+
+        fun sanitizeUploadFileName(remoteFileName: String): String {
+            val base = remoteFileName
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .trim()
+            val cleaned = base
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trimStart('.')
+                .take(120)
+            return cleaned.ifBlank { "upload.bin" }
+        }
+
+        fun buildUploadFileCommand(remotePath: String): String =
+            "mkdir -p /tmp/kevin-uploads && base64 -d > ${shellQuote(remotePath)}"
+
+        fun shellQuote(value: String): String =
+            "'" + value.replace("'", "'\\''") + "'"
+
         fun buildUnixSocketBridgeCommand(remoteSocketOverride: String): String {
             val escapedOverride = remoteSocketOverride.trim().replace("'", "'\\''")
             val resolveSock = if (escapedOverride.isNotEmpty()) {

@@ -133,6 +133,7 @@ data class AgentItem(
     val tty: String? = null,
     val foregroundPid: Int? = null,
     val rawAgentState: String? = null,
+    val customTitle: String? = null,
 ) {
     /** Wire agentId format used by kevind unread sync: "<hostUUID-lowercase>:<paneID>" */
     val wireAgentId: String
@@ -140,6 +141,8 @@ data class AgentItem(
 
     val displayName: String
         get() {
+            val custom = customTitle?.trim()?.takeIf { it.isNotEmpty() }
+            if (custom != null) return custom
             val cleanTitle = stripLeadingStatusGlyphs(title)
             val cleanWs = stripLeadingStatusGlyphs(workspaceTitle)
             val titleIsGeneric = cleanTitle.isBlank() || isGenericProgramTitle(cleanTitle, agentSource)

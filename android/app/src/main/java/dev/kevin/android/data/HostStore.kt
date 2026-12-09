@@ -74,11 +74,65 @@ class HostStore(context: Context) {
         prefs.edit().putBoolean(KEY_BG_ALERTS, enabled).apply()
     }
 
+    fun getHostKeyFingerprint(hostKeyId: String): String? {
+        val normalized = normalizeHostKeyId(hostKeyId)
+        if (normalized.isEmpty()) return null
+        return loadAllHostKeyFingerprints()[normalized]
+    }
+
+    fun saveHostKeyFingerprint(hostKeyId: String, fingerprint: String) {
+        val normalized = normalizeHostKeyId(hostKeyId)
+        val cleanFp = fingerprint.trim()
+        if (normalized.isEmpty() || cleanFp.isEmpty()) return
+        val updated = loadAllHostKeyFingerprints().toMutableMap()
+        updated[normalized] = cleanFp
+        prefs.edit().putString(KEY_HOST_KEY_FINGERPRINTS, json.encodeToString(updated)).apply()
+    }
+
+    fun clearHostKeyFingerprint(hostKeyId: String) {
+        val normalized = normalizeHostKeyId(hostKeyId)
+        if (normalized.isEmpty()) return
+        val current = loadAllHostKeyFingerprints()
+        if (!current.containsKey(normalized)) return
+        val updated = current.toMutableMap().apply { remove(normalized) }
+        prefs.edit().putString(KEY_HOST_KEY_FINGERPRINTS, json.encodeToString(updated)).apply()
+    }
+
+    fun loadAllHostKeyFingerprints(): Map<String, String> {
+        val raw = prefs.getString(KEY_HOST_KEY_FINGERPRINTS, null) ?: return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    fun loadPinnedSurfaceIds(): Set<String> {
+        val raw = prefs.getString(KEY_PINNED_SURFACE_IDS, null) ?: return emptySet()
+        return runCatching { json.decodeFromString<Set<String>>(raw) }.getOrDefault(emptySet())
+    }
+
+    fun setPinnedSurfaceIds(ids: Set<String>) {
+        prefs.edit().putString(KEY_PINNED_SURFACE_IDS, json.encodeToString(ids)).apply()
+    }
+
+    fun loadCustomTitles(): Map<String, String> {
+        val raw = prefs.getString(KEY_CUSTOM_TITLES, null) ?: return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    fun setCustomTitles(titles: Map<String, String>) {
+        prefs.edit().putString(KEY_CUSTOM_TITLES, json.encodeToString(titles)).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "kevin_android_secure_prefs"
         private const val KEY_CLIENT_ID = "client_id"
         private const val KEY_HOSTS = "host_profiles_v1"
         private const val KEY_LAST_HOST_ID = "last_host_id"
         private const val KEY_BG_ALERTS = "background_alerts_enabled"
+        private const val KEY_HOST_KEY_FINGERPRINTS = "host_key_fingerprints_v1"
+        private const val KEY_PINNED_SURFACE_IDS = "pinned_surface_ids_v1"
+        private const val KEY_CUSTOM_TITLES = "custom_titles_v1"
+
+        fun hostKeyId(host: String, port: Int): String = "${host.trim().lowercase()}:$port"
+
+        private fun normalizeHostKeyId(hostKeyId: String): String = hostKeyId.trim().lowercase()
     }
 }

@@ -116,6 +116,9 @@ data class SwarmRoomSnapshot(
     val source: SwarmSource
         get() = if (sourceKind == "swarm_cli") SwarmSource.SWARM_CLI else SwarmSource.ANTIGRAVITY
 
+    val isCliRoom: Boolean
+        get() = sourceKind == "swarm_cli"
+
     val displayTitle: String
         get() = title?.takeIf { it.isNotBlank() }
             ?: roomId?.takeIf { it.isNotBlank() }

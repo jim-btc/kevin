@@ -1,16 +1,53 @@
 package dev.kevin.android.model
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+
+data class InteractiveQuestionOption(
+    val index: Int, // 1-based
+    val label: String,
+    val description: String? = null,
+)
+
+data class InteractiveQuestion(
+    val prompt: String,
+    val header: String? = null,
+    val multiSelect: Boolean = false,
+    val options: List<InteractiveQuestionOption> = emptyList(),
+)
+
+data class InlineEditDiff(
+    val filePath: String?,
+    val oldText: String,
+    val newText: String,
+)
+
+data class ChatImageRef(
+    val blobId: String? = null,
+    val localPath: String? = null,
+    val alt: String? = null,
+    val blobOffset: Long? = null,
+    val blobLength: Int? = null,
+) {
+    fun cacheKey(): String =
+        blobId?.takeIf { it.isNotBlank() }?.let { "blob:$it" }
+            ?: localPath?.takeIf { it.isNotBlank() }?.let { "path:$it" }
+            ?: ""
+}
 
 data class ToolActivityEntry(
     val name: String,
     val summary: String,
     val detail: String? = null,
     val isResult: Boolean = false,
+    val editDiff: InlineEditDiff? = null,
+    val images: List<ChatImageRef> = emptyList(),
 )
 
 sealed interface ChatTimelineItem {
@@ -20,6 +57,7 @@ sealed interface ChatTimelineItem {
     data class UserMessage(
         val seq: Int,
         val text: String,
+        val images: List<ChatImageRef> = emptyList(),
     ) : ChatTimelineItem {
         override val stableKey: String = "user-$seq"
         override val lastSeq: Int = seq
@@ -29,6 +67,8 @@ sealed interface ChatTimelineItem {
         val seq: Int,
         val text: String,
         val questions: List<String> = emptyList(),
+        val interactiveQuestions: List<InteractiveQuestion> = emptyList(),
+        val images: List<ChatImageRef> = emptyList(),
     ) : ChatTimelineItem {
         override val stableKey: String = "assistant-$seq"
         override val lastSeq: Int = seq
@@ -131,6 +171,21 @@ object ChatRowFilter {
     )
 
     private val QUESTION_REGEX = Regex(""""question"\s*:\s*"((?:\\.|[^"\\])*)""")
+    private val MARKDOWN_IMAGE_REGEX = Regex("""!\[([^\]]*)\]\(([^)\s]+)\)""")
+    private val PLAIN_IMAGE_PATH_REGEX = Regex(
+        """(?:^|[\s"'`(=:])(/(?!/)[^\s"'`<>()\[\]{}]+\.(?:png|jpe?g|webp|gif))(?=$|[\s"'`),;:\]])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif")
+    private val EDIT_TOOL_NAMES = setOf(
+        "edit",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "multiedit",
+    )
+    private val WRITE_TOOL_NAMES = setOf("write", "write_file", "write_to_file")
+    private const val WRITE_PREVIEW_MAX_LINES = 40
 
     fun stripInternalScaffolding(text: String): String {
         if (text.isBlank()) return ""
@@ -233,7 +288,8 @@ object ChatRowFilter {
                 val oneLine = (firstToolSummary.ifBlank { detailText })
                     .replace(Regex("\\s+"), " ")
                     .take(120)
-                if (oneLine.isNotBlank() || detailText.isNotBlank()) {
+                val resultImages = extractRowImages(row, detailText)
+                if (oneLine.isNotBlank() || detailText.isNotBlank() || resultImages.isNotEmpty()) {
                     addToolEntry(
                         row.seq,
                         ToolActivityEntry(
@@ -241,6 +297,7 @@ object ChatRowFilter {
                             summary = oneLine,
                             detail = detailText.takeIf { it.length > oneLine.length || it.contains('\n') },
                             isResult = true,
+                            images = resultImages,
                         ),
                     )
                 }
@@ -251,26 +308,42 @@ object ChatRowFilter {
             val isUser = row.role.equals("user", ignoreCase = true) || row.type.equals("USER_INPUT", ignoreCase = true)
             if (isUser) {
                 flushTools()
-                if (cleanText.isNotBlank()) {
-                    timeline.add(ChatTimelineItem.UserMessage(row.seq, cleanText))
+                val userImages = extractRowImages(row, cleanText)
+                if (cleanText.isNotBlank() || userImages.isNotEmpty()) {
+                    timeline.add(
+                        ChatTimelineItem.UserMessage(
+                            seq = row.seq,
+                            text = cleanText,
+                            images = userImages,
+                        ),
+                    )
                 }
                 continue
             }
 
             // 4. Non-error system message (only if meaningful prose remains after XML stripping)
             if (row.role.equals("system", ignoreCase = true) || row.type.equals("SYSTEM_MESSAGE", ignoreCase = true)) {
-                if (cleanText.isNotBlank()) {
+                val sysImages = extractRowImages(row, cleanText)
+                if (cleanText.isNotBlank() || sysImages.isNotEmpty()) {
                     flushTools()
-                    timeline.add(ChatTimelineItem.AssistantMessage(row.seq, cleanText))
+                    timeline.add(
+                        ChatTimelineItem.AssistantMessage(
+                            seq = row.seq,
+                            text = cleanText,
+                            images = sysImages,
+                        ),
+                    )
                 }
                 continue
             }
 
             // 5. Assistant turn: separate AskUserQuestion from regular tools
-            val questions = row.tools
-                .filter { isQuestionToolName(it.name) }
+            val questionTools = row.tools.filter { isQuestionToolName(it.name) }
+            val questions = questionTools
                 .map { formatToolSummary(it) }
                 .filter { it.isNotBlank() }
+            val interactiveQuestions = questionTools
+                .flatMap { extractInteractiveQuestions(it.summary) }
 
             val regularTools = row.tools.filterNot { isQuestionToolName(it.name) }
             for (tool in regularTools) {
@@ -280,13 +353,24 @@ object ChatRowFilter {
                         name = tool.name.ifBlank { "tool" },
                         summary = formatToolSummary(tool),
                         isResult = false,
+                        editDiff = extractInlineEditDiff(tool.name, tool.summary),
+                        images = extractToolImages(tool),
                     ),
                 )
             }
 
-            if (cleanText.isNotBlank() || questions.isNotEmpty()) {
+            val assistantImages = extractRowImages(row, cleanText)
+            if (cleanText.isNotBlank() || questions.isNotEmpty() || interactiveQuestions.isNotEmpty() || assistantImages.isNotEmpty()) {
                 flushTools()
-                timeline.add(ChatTimelineItem.AssistantMessage(row.seq, cleanText, questions))
+                timeline.add(
+                    ChatTimelineItem.AssistantMessage(
+                        seq = row.seq,
+                        text = cleanText,
+                        questions = questions,
+                        interactiveQuestions = interactiveQuestions,
+                        images = assistantImages,
+                    ),
+                )
             }
         }
 
@@ -301,6 +385,255 @@ object ChatRowFilter {
             extractQuestionText(raw)?.let { return it }
         }
         return raw
+    }
+
+    fun extractInteractiveQuestions(raw: String): List<InteractiveQuestion> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val parsed = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+            ?: return emptyList()
+
+        val questionObjects = parsed["questions"]?.let { elem ->
+            runCatching { elem.jsonArray.mapNotNull { runCatching { it.jsonObject }.getOrNull() } }.getOrNull()
+        }
+
+        val targets = if (!questionObjects.isNullOrEmpty()) {
+            questionObjects
+        } else if (parsed.containsKey("question") || parsed.containsKey("prompt")) {
+            listOf(parsed)
+        } else {
+            emptyList()
+        }
+
+        return targets.mapNotNull { q ->
+            val prompt = q.firstString("question", "prompt") ?: return@mapNotNull null
+            val header = q.firstString("header")
+            val multiSelect = (q["multiSelect"] ?: q["is_multi_select"] ?: q["multi_select"])
+                ?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() }
+                ?: false
+            val optionsArray = q["options"]?.let { runCatching { it.jsonArray }.getOrNull() }
+            val options = optionsArray.orEmpty().mapIndexedNotNull { idx, optElem ->
+                when (optElem) {
+                    is JsonPrimitive -> {
+                        val label = optElem.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: return@mapIndexedNotNull null
+                        InteractiveQuestionOption(index = idx + 1, label = label)
+                    }
+                    is JsonObject -> {
+                        val label = optElem.firstString("label", "title", "name")
+                            ?: return@mapIndexedNotNull null
+                        val desc = optElem.firstString("description", "desc")
+                        InteractiveQuestionOption(index = idx + 1, label = label, description = desc)
+                    }
+                    else -> null
+                }
+            }
+            InteractiveQuestion(
+                prompt = prompt,
+                header = header,
+                multiSelect = multiSelect,
+                options = options,
+            )
+        }
+    }
+
+    fun extractInlineEditDiff(toolName: String, rawSummary: String): InlineEditDiff? {
+        val normalized = toolName.trim().lowercase()
+        if (normalized !in EDIT_TOOL_NAMES && normalized !in WRITE_TOOL_NAMES) return null
+        val obj = runCatching { json.parseToJsonElement(rawSummary.trim()).jsonObject }.getOrNull()
+            ?: return null
+
+        val filePath = obj.firstString("file_path", "Path", "TargetFile", "path", "filePath")
+
+        if (normalized in WRITE_TOOL_NAMES) {
+            val content = obj.firstRawString("content", "Content", "CodeContent") ?: return null
+            val lines = content.lines()
+            val preview = if (lines.size > WRITE_PREVIEW_MAX_LINES) {
+                lines.take(WRITE_PREVIEW_MAX_LINES).joinToString("\n")
+            } else {
+                content
+            }
+            return InlineEditDiff(filePath = filePath, oldText = "", newText = preview)
+        }
+
+        val chunkArray = (obj["edits"] ?: obj["Edits"] ?: obj["ReplacementChunks"] ?: obj["chunks"])
+            ?.let { runCatching { it.jsonArray }.getOrNull() }
+
+        if (!chunkArray.isNullOrEmpty()) {
+            val oldParts = mutableListOf<String>()
+            val newParts = mutableListOf<String>()
+            for (item in chunkArray) {
+                val chunkObj = runCatching { item.jsonObject }.getOrNull() ?: continue
+                val oldChunk = chunkObj.firstRawString("old_string", "Target", "TargetContent", "oldText")
+                val newChunk = chunkObj.firstRawString("new_string", "Replacement", "ReplacementContent", "newText")
+                if (oldChunk != null || newChunk != null) {
+                    oldParts.add(oldChunk.orEmpty())
+                    newParts.add(newChunk.orEmpty())
+                }
+            }
+            if (oldParts.isEmpty() && newParts.isEmpty()) return null
+            val combinedOld = oldParts.filter { it.isNotEmpty() }.joinToString("\n")
+            val combinedNew = newParts.filter { it.isNotEmpty() }.joinToString("\n")
+            if (combinedOld.isEmpty() && combinedNew.isEmpty()) return null
+            return InlineEditDiff(filePath = filePath, oldText = combinedOld, newText = combinedNew)
+        }
+
+        val oldText = obj.firstRawString("old_string", "Target", "TargetContent", "oldText")
+        val newText = obj.firstRawString("new_string", "Replacement", "ReplacementContent", "newText")
+        if (oldText == null && newText == null) return null
+        val safeOld = oldText.orEmpty()
+        val safeNew = newText.orEmpty()
+        if (safeOld.isEmpty() && safeNew.isEmpty()) return null
+        return InlineEditDiff(filePath = filePath, oldText = safeOld, newText = safeNew)
+    }
+
+    fun extractImagesFromText(text: String): List<ChatImageRef> {
+        if (text.isBlank()) return emptyList()
+        val results = mutableListOf<ChatImageRef>()
+        val seenPaths = mutableSetOf<String>()
+        val seenBlobs = mutableSetOf<String>()
+
+        for (match in MARKDOWN_IMAGE_REGEX.findAll(text)) {
+            val alt = match.groupValues[1].trim().takeIf { it.isNotEmpty() }
+            val rawTarget = match.groupValues[2].trim().removeSurrounding("<", ">")
+            if (rawTarget.startsWith("blob:", ignoreCase = true)) {
+                val blobId = rawTarget.substring(5).trim()
+                if (blobId.isNotEmpty() && seenBlobs.add(blobId)) {
+                    results.add(ChatImageRef(blobId = blobId, alt = alt))
+                }
+            } else {
+                val localPath = normalizeFileUrl(rawTarget)
+                if (hasImageExtension(localPath) && seenPaths.add(localPath)) {
+                    results.add(ChatImageRef(localPath = localPath, alt = alt))
+                }
+            }
+        }
+
+        for (match in PLAIN_IMAGE_PATH_REGEX.findAll(text)) {
+            val localPath = match.groupValues[1].trim()
+            if (hasImageExtension(localPath) && seenPaths.add(localPath)) {
+                results.add(ChatImageRef(localPath = localPath))
+            }
+        }
+
+        return results
+    }
+
+    private fun extractRowImages(row: ProjectedTranscriptRow, text: String): List<ChatImageRef> {
+        val results = mutableListOf<ChatImageRef>()
+        val seenBlobs = mutableSetOf<String>()
+        val seenPaths = mutableSetOf<String>()
+
+        for (wire in row.images) {
+            val blob = wire.blob ?: continue
+            val blobId = "${blob.offset}:${blob.length}"
+            if (seenBlobs.add(blobId)) {
+                results.add(
+                    ChatImageRef(
+                        blobId = blobId,
+                        blobOffset = blob.offset,
+                        blobLength = blob.length,
+                    ),
+                )
+            }
+        }
+
+        for (ref in extractImagesFromText(text)) {
+            if (ref.blobId != null && !seenBlobs.add(ref.blobId)) continue
+            if (ref.localPath != null && !seenPaths.add(ref.localPath)) continue
+            results.add(ref)
+        }
+
+        return results
+    }
+
+    private fun extractToolImages(tool: ToolSummaryWire): List<ChatImageRef> {
+        val results = mutableListOf<ChatImageRef>()
+        val seenBlobs = mutableSetOf<String>()
+        val seenPaths = mutableSetOf<String>()
+
+        val trimmed = tool.summary.trim()
+        val jsonObj = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+        if (jsonObj != null) {
+            val kind = jsonObj.firstString("kind", "type")
+            val isImageKind = kind.equals("image", ignoreCase = true)
+            val blobId = jsonObj.firstString("blobId", "blob_id")
+            val filePath = jsonObj.firstString("filePath", "file_path", "Path", "TargetFile", "path")
+            val alt = jsonObj.firstString("alt", "description")
+
+            val validPath = filePath?.let { normalizeFileUrl(it) }
+                ?.takeIf { hasImageExtension(it) || isImageKind }
+            if (blobId != null || validPath != null) {
+                if (blobId != null) seenBlobs.add(blobId)
+                if (validPath != null) seenPaths.add(validPath)
+                results.add(ChatImageRef(blobId = blobId, localPath = validPath, alt = alt))
+            }
+
+            if (tool.blob != null && (isImageKind || validPath != null || tool.name.contains("image", ignoreCase = true))) {
+                val wireBlobId = "${tool.blob.offset}:${tool.blob.length}"
+                if (seenBlobs.add(wireBlobId)) {
+                    results.add(
+                        ChatImageRef(
+                            blobId = wireBlobId,
+                            localPath = validPath,
+                            alt = alt,
+                            blobOffset = tool.blob.offset,
+                            blobLength = tool.blob.length,
+                        ),
+                    )
+                }
+            }
+        } else if (tool.blob != null && tool.name.contains("image", ignoreCase = true)) {
+            val wireBlobId = "${tool.blob.offset}:${tool.blob.length}"
+            if (seenBlobs.add(wireBlobId)) {
+                results.add(
+                    ChatImageRef(
+                        blobId = wireBlobId,
+                        blobOffset = tool.blob.offset,
+                        blobLength = tool.blob.length,
+                    ),
+                )
+            }
+        }
+
+        for (ref in extractImagesFromText(trimmed)) {
+            if (ref.blobId != null && !seenBlobs.add(ref.blobId)) continue
+            if (ref.localPath != null && !seenPaths.add(ref.localPath)) continue
+            results.add(ref)
+        }
+
+        return results
+    }
+
+    private fun normalizeFileUrl(raw: String): String =
+        if (raw.startsWith("file://", ignoreCase = true)) {
+            raw.substring(7)
+        } else {
+            raw
+        }
+
+    private fun hasImageExtension(path: String): Boolean {
+        val clean = path.substringBefore('?').substringBefore('#')
+        val ext = clean.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+        return ext in IMAGE_EXTENSIONS
+    }
+
+    private fun JsonObject.firstString(vararg keys: String): String? {
+        for (key in keys) {
+            val value = this[key]?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (value != null) return value
+        }
+        return null
+    }
+
+    private fun JsonObject.firstRawString(vararg keys: String): String? {
+        for (key in keys) {
+            val value = this[key]?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+            if (value != null) return value
+        }
+        return null
     }
 
     private fun extractQuestionText(raw: String): String? {

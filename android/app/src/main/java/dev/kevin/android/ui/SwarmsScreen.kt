@@ -1,10 +1,8 @@
 package dev.kevin.android.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,9 +13,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -46,11 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,10 +55,6 @@ import dev.kevin.android.model.SwarmMember
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.SwarmSource
 import dev.kevin.android.ui.theme.KevinColors
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.hypot
-import kotlin.math.sin
 
 private enum class SwarmViewMode(val label: String) {
     HIVE("Hive"),
@@ -83,13 +73,25 @@ fun SwarmsScreen(
     onRefreshSelected: () -> Unit,
     onSelectSwarm: (String) -> Unit,
     onClearSelection: () -> Unit,
+    isSendingMessage: Boolean = false,
+    sendError: String? = null,
+    workerLogsByKey: Map<String, String> = emptyMap(),
+    loadingWorkerLogsKey: String? = null,
+    onSendMessage: (room: SwarmRoomSnapshot, text: String, targetAgent: String?) -> Unit = { _, _, _ -> },
+    onLoadWorkerLogs: (room: SwarmRoomSnapshot, agentName: String) -> Unit = { _, _ -> },
 ) {
     if (selectedSwarm != null) {
         SwarmDetailView(
             swarm = selectedSwarm,
             isRefreshing = isRefreshingDetail,
+            isSendingMessage = isSendingMessage,
+            sendError = sendError,
+            workerLogsByKey = workerLogsByKey,
+            loadingWorkerLogsKey = loadingWorkerLogsKey,
             onBack = onClearSelection,
             onRefresh = onRefreshSelected,
+            onSendMessage = { text, targetAgent -> onSendMessage(selectedSwarm, text, targetAgent) },
+            onLoadWorkerLogs = { agentName -> onLoadWorkerLogs(selectedSwarm, agentName) },
         )
         return
     }
@@ -247,21 +249,41 @@ private fun SwarmPill(text: String, color: Color) {
 private fun SwarmDetailView(
     swarm: SwarmRoomSnapshot,
     isRefreshing: Boolean,
+    isSendingMessage: Boolean,
+    sendError: String?,
+    workerLogsByKey: Map<String, String>,
+    loadingWorkerLogsKey: String?,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onSendMessage: (text: String, targetAgent: String?) -> Unit,
+    onLoadWorkerLogs: (agentName: String) -> Unit,
 ) {
     var mode by remember { mutableStateOf(SwarmViewMode.HIVE) }
     var inspectedMember by remember(swarm.brain) { mutableStateOf<SwarmMember?>(swarm.members.firstOrNull()) }
+    var sheetMember by remember(swarm.brain) { mutableStateOf<SwarmMember?>(null) }
+    var boardTargetAgent by remember(swarm.brain) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(swarm.brain, swarm.members) {
         val currentName = inspectedMember?.name
         inspectedMember = swarm.members.firstOrNull { it.name == currentName } ?: swarm.members.firstOrNull()
+        val sheetName = sheetMember?.name
+        if (sheetName != null) {
+            sheetMember = swarm.members.firstOrNull { it.name == sheetName } ?: sheetMember
+        }
+    }
+
+    LaunchedEffect(sheetMember?.name, swarm.brain) {
+        val target = sheetMember
+        if (target != null && swarm.isCliRoom) {
+            onLoadWorkerLogs(target.name)
+        }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(KevinColors.Background),
+            .background(KevinColors.Background)
+            .imePadding(),
     ) {
         Surface(
             color = KevinColors.Surface,
@@ -331,16 +353,22 @@ private fun SwarmDetailView(
                                     .padding(horizontal = 12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                HexagonHiveCanvas(
+                                LabeledHexagonHiveCanvas(
                                     members = swarm.members,
-                                    selectedName = inspectedMember?.name,
-                                    onSelectMember = { inspectedMember = it },
+                                    selectedMemberName = inspectedMember?.name,
+                                    onSelectMember = { member ->
+                                        inspectedMember = member
+                                        sheetMember = member
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .weight(1f),
                                 )
                                 inspectedMember?.let { m ->
-                                    SwarmMemberCard(member = m)
+                                    SwarmMemberCard(
+                                        member = m,
+                                        onClick = { sheetMember = m },
+                                    )
                                 }
                                 Spacer(Modifier.height(8.dp))
                             }
@@ -355,7 +383,13 @@ private fun SwarmDetailView(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         items(swarm.members, key = { it.name }) { member ->
-                            SwarmMemberCard(member = member)
+                            SwarmMemberCard(
+                                member = member,
+                                onClick = {
+                                    inspectedMember = member
+                                    sheetMember = member
+                                },
+                            )
                         }
                     }
                 }
@@ -385,6 +419,41 @@ private fun SwarmDetailView(
                 }
             }
         }
+
+        if (mode == SwarmViewMode.BOARD && swarm.isCliRoom) {
+            SwarmMessageComposer(
+                members = swarm.members,
+                isSending = isSendingMessage,
+                errorMessage = sendError,
+                initialTargetAgent = boardTargetAgent,
+                onSend = { text, targetAgent ->
+                    boardTargetAgent = null
+                    onSendMessage(text, targetAgent)
+                },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+        }
+    }
+
+    sheetMember?.let { member ->
+        val logKey = "${swarm.brain}|${member.name}"
+        SwarmWorkerInspectorSheet(
+            member = member,
+            isCliRoom = swarm.isCliRoom,
+            workerLogs = workerLogsByKey[logKey],
+            isLoadingLogs = loadingWorkerLogsKey == logKey,
+            recentPosts = swarm.visiblePosts,
+            onRefreshLogs = { onLoadWorkerLogs(member.name) },
+            onMentionInBoard = if (swarm.isCliRoom) {
+                { agentName ->
+                    boardTargetAgent = agentName
+                    mode = SwarmViewMode.BOARD
+                }
+            } else {
+                null
+            },
+            onDismiss = { sheetMember = null },
+        )
     }
 }
 
@@ -396,135 +465,20 @@ private fun memberStatusColor(member: SwarmMember): Color = when {
     else -> KevinColors.StatusReview
 }
 
-private data class HexLayoutNode(val member: SwarmMember, val center: Offset, val radius: Float)
-
 @Composable
-private fun HexagonHiveCanvas(
-    members: List<SwarmMember>,
-    selectedName: String?,
-    onSelectMember: (SwarmMember) -> Unit,
-    modifier: Modifier = Modifier,
+private fun SwarmMemberCard(
+    member: SwarmMember,
+    onClick: () -> Unit = {},
 ) {
-    var nodes by remember { mutableStateOf<List<HexLayoutNode>>(emptyList()) }
-
-    Surface(
-        color = KevinColors.CodeBackground,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, KevinColors.Border),
-        modifier = modifier,
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(members) {
-                        detectTapGestures { tap ->
-                            val hit = nodes.minByOrNull { hypot(it.center.x - tap.x, it.center.y - tap.y) }
-                            if (hit != null && hypot(hit.center.x - tap.x, hit.center.y - tap.y) <= hit.radius * 1.15f) {
-                                onSelectMember(hit.member)
-                            }
-                        }
-                    },
-            ) {
-                if (members.isEmpty()) return@Canvas
-                val cx = size.width / 2f
-                val cy = size.height / 2f
-                val hexRadius = (minOf(size.width, size.height) / (if (members.size <= 7) 6.2f else 8.2f)).coerceIn(30f, 72f)
-                val spacing = hexRadius * 1.92f
-
-                // Axial hex ring coordinates (center first, then ring 1, then ring 2)
-                val axialCoords = buildList {
-                    add(0 to 0)
-                    val dirs = listOf(1 to 0, 1 to -1, 0 to -1, -1 to 0, -1 to 1, 0 to 1)
-                    for (ring in 1..3) {
-                        var q = -ring
-                        var r = ring
-                        for ((dq, dr) in dirs) {
-                            repeat(ring) {
-                                add(q to r)
-                                q += dq
-                                r += dr
-                            }
-                        }
-                    }
-                }
-
-                val computed = mutableListOf<HexLayoutNode>()
-                val sqrt3 = 1.7320508f
-                members.forEachIndexed { idx, member ->
-                    val (q, r) = axialCoords.getOrElse(idx) { idx to 0 }
-                    val x = cx + spacing * (sqrt3 / 2f * q + sqrt3 / 2f * 0f + (q + r * 0.5f) * 1.0f) * 0.62f
-                    val y = cy + spacing * (r * 0.88f)
-                    computed.add(HexLayoutNode(member, Offset(x, y), hexRadius))
-                }
-                nodes = computed
-
-                for (node in computed) {
-                    val color = memberStatusColor(node.member)
-                    val isSelected = node.member.name == selectedName
-                    val path = Path().apply {
-                        for (i in 0 until 6) {
-                            val angle = (PI / 3.0 * i - PI / 6.0)
-                            val px = node.center.x + node.radius * cos(angle).toFloat()
-                            val py = node.center.y + node.radius * sin(angle).toFloat()
-                            if (i == 0) moveTo(px, py) else lineTo(px, py)
-                        }
-                        close()
-                    }
-                    drawPath(path, color = color.copy(alpha = if (isSelected) 0.32f else 0.16f))
-                    drawPath(
-                        path,
-                        color = if (isSelected) KevinColors.TextPrimary else color,
-                        style = Stroke(width = if (isSelected) 4f else 2.2f),
-                    )
-                    // Status core dot
-                    drawCircle(
-                        color = color,
-                        radius = node.radius * 0.16f,
-                        center = node.center,
-                    )
-                }
-            }
-
-            // Legend overlay
-            Row(
-                modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                LegendDot("Working", KevinColors.StatusWorking)
-                LegendDot("Waiting", KevinColors.StatusReview)
-                LegendDot("Stuck", KevinColors.StatusNeedsYou)
-                LegendDot("Error", KevinColors.StatusError)
-            }
-
-            if (members.isEmpty()) {
-                Text(
-                    text = "No active members yet — switch to Board or pull down to refresh.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = KevinColors.TextSecondary,
-                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun LegendDot(label: String, color: Color) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(color))
-        Text(label, style = MaterialTheme.typography.labelSmall, color = KevinColors.TextSecondary)
-    }
-}
-
-@Composable
-private fun SwarmMemberCard(member: SwarmMember) {
     val color = memberStatusColor(member)
     Surface(
         color = KevinColors.Surface,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, color.copy(alpha = 0.5f)),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),

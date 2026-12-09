@@ -21,6 +21,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -32,6 +33,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import java.io.BufferedReader
 import java.io.Closeable
 import java.io.InputStreamReader
@@ -497,6 +499,77 @@ class CmuxClient(
         }
     }
 
+    suspend fun createTerminal(
+        workspaceId: String? = null,
+        cwd: String? = null,
+        argv: List<String> = emptyList(),
+    ): Pair<String, String> {
+        val cleanWorkspace = workspaceId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCwd = cwd?.trim()?.takeIf { it.isNotEmpty() }
+        val res = sendCommand("create_terminal", timeoutMs = 15_000) {
+            if (cleanWorkspace != null) put("workspace_id", cleanWorkspace)
+            if (cleanCwd != null) put("cwd", cleanCwd)
+            if (argv.isNotEmpty()) {
+                putJsonArray("argv") { argv.forEach { add(it) } }
+            }
+        }
+        val createdWorkspaceId = res.strOrNull("workspace_id") ?: error("Missing workspace_id")
+        val createdSurfaceId = res.strOrNull("surface_id") ?: error("Missing surface_id")
+        return createdWorkspaceId to createdSurfaceId
+    }
+
+    suspend fun createWorkspace(
+        title: String? = null,
+        cwd: String? = null,
+        argv: List<String> = emptyList(),
+    ): Pair<String, String> {
+        val cleanTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanCwd = cwd?.trim()?.takeIf { it.isNotEmpty() }
+        val res = sendCommand("create_workspace", timeoutMs = 15_000) {
+            if (cleanTitle != null) put("title", cleanTitle)
+            if (cleanCwd != null) put("cwd", cleanCwd)
+            if (argv.isNotEmpty()) {
+                putJsonArray("argv") { argv.forEach { add(it) } }
+            }
+        }
+        val createdWorkspaceId = res.strOrNull("workspace_id") ?: error("Missing workspace_id")
+        val createdSurfaceId = res.strOrNull("surface_id") ?: error("Missing surface_id")
+        return createdWorkspaceId to createdSurfaceId
+    }
+
+    suspend fun closeSurface(surfaceId: String, force: Boolean = false) {
+        val att = attachments[surfaceId] ?: attach(surfaceId)
+        sendCommand("close") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+            put("force", force)
+        }
+        attachments.remove(surfaceId)
+        _grids.value = _grids.value - surfaceId
+    }
+
+    suspend fun closeWorkspace(workspaceId: String, force: Boolean = false) {
+        sendCommand("close") {
+            put("workspace_id", workspaceId)
+            put("force", force)
+        }
+        val workspaceSurfaceIds = _rawAgents.value
+            .filter { it.workspaceId == workspaceId }
+            .map { it.surfaceId }
+        if (workspaceSurfaceIds.isNotEmpty()) {
+            workspaceSurfaceIds.forEach { attachments.remove(it) }
+            _grids.value = _grids.value - workspaceSurfaceIds.toSet()
+        }
+    }
+
+    suspend fun stopAgent(surfaceId: String, agentSource: String?) {
+        val keys = stopKeysForAgent(agentSource)
+        keys.forEachIndexed { index, key ->
+            if (index > 0) delay(120)
+            sendKey(surfaceId, key)
+        }
+    }
+
     override fun close() {
         pingJob?.cancel()
         readerJob?.cancel()
@@ -508,6 +581,18 @@ class CmuxClient(
     }
 
     companion object {
+        fun stopKeysForAgent(agentSource: String?): List<String> {
+            val normalized = agentSource?.trim()?.lowercase().orEmpty()
+            return when {
+                normalized == "claude" ||
+                    normalized.startsWith("claude") ||
+                    normalized == "agy" ||
+                    normalized == "antigravity" ||
+                    normalized.startsWith("antigravity") -> listOf("escape", "escape")
+                else -> listOf("ctrl-c")
+            }
+        }
+
         private fun JsonObject.strOrNull(key: String): String? {
             val el = this[key] ?: return null
             if (el is JsonNull) return null

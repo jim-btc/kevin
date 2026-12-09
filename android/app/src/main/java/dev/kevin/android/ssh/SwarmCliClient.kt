@@ -83,6 +83,78 @@ object SwarmCliClient {
         return parseRoomDetail(room, res.stdout)
     }
 
+    suspend fun sendMessage(
+        ssh: SshSessionManager,
+        room: SwarmRoomSnapshot,
+        message: String,
+        targetAgent: String? = null,
+        fromName: String = "phone",
+    ): Result<Unit> = runCatching {
+        if (!ssh.isConnected) error("SSH session not connected")
+        val trimmedMessage = message.trim()
+        require(trimmedMessage.isNotEmpty()) { "Message cannot be empty" }
+        val cmd = buildSendMessageCommand(room, targetAgent, fromName)
+            ?: error("Room ID is missing")
+        val res = ssh.execOneShot(
+            command = cmd,
+            timeoutMs = 10_000,
+            stdinBytes = trimmedMessage.toByteArray(Charsets.UTF_8),
+        )
+        if (res.exitCode != 0) {
+            val detail = res.stderr.trim().ifBlank { res.stdout.trim() }
+            error(detail.ifBlank { "swarm send failed (exit ${res.exitCode})" })
+        }
+    }
+
+    suspend fun fetchWorkerLogs(
+        ssh: SshSessionManager,
+        room: SwarmRoomSnapshot,
+        agentName: String,
+        lines: Int = 80,
+    ): String {
+        if (!ssh.isConnected) return ""
+        val cmd = buildFetchWorkerLogsCommand(room, agentName, lines) ?: return ""
+        val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 8_000) }.getOrNull() ?: return ""
+        return res.stdout.trim()
+    }
+
+    fun buildSendMessageCommand(
+        room: SwarmRoomSnapshot,
+        targetAgent: String? = null,
+        fromName: String = "phone",
+    ): String? {
+        val roomId = room.roomId?.takeIf { it.isNotBlank() } ?: return null
+        val redisUrl = room.redisUrl?.takeIf { it.isNotBlank() } ?: "redis://127.0.0.1:6379/0"
+        val keyPrefix = room.keyPrefix?.takeIf { it.isNotBlank() } ?: "swarm"
+        val cleanFrom = fromName.trim().removePrefix("@").ifBlank { "phone" }
+        val cleanTarget = targetAgent?.trim()?.removePrefix("@")?.takeIf { it.isNotEmpty() }
+        val toFlag = if (cleanTarget != null) " --to=${shellQuote("@$cleanTarget")}" else ""
+        return """
+            export PATH="${'$'}PATH:${'$'}HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+            SWARM_BIN=${'$'}(command -v swarm 2>/dev/null || ([ -x "${'$'}HOME/.local/bin/swarm" ] && echo "${'$'}HOME/.local/bin/swarm"))
+            [ -z "${'$'}SWARM_BIN" ] && { echo "swarm CLI not found" >&2; exit 127; }
+            SWARM_REDIS_URL=${shellQuote(redisUrl)} SWARM_KEY_PREFIX=${shellQuote(keyPrefix)} "${'$'}SWARM_BIN" --room=${shellQuote(roomId)} send --from=${shellQuote(cleanFrom)}$toFlag -
+        """.trimIndent()
+    }
+
+    fun buildFetchWorkerLogsCommand(
+        room: SwarmRoomSnapshot,
+        agentName: String,
+        lines: Int = 80,
+    ): String? {
+        val roomId = room.roomId?.takeIf { it.isNotBlank() } ?: return null
+        val cleanAgent = agentName.trim().removePrefix("@").takeIf { it.isNotEmpty() } ?: return null
+        val redisUrl = room.redisUrl?.takeIf { it.isNotBlank() } ?: "redis://127.0.0.1:6379/0"
+        val keyPrefix = room.keyPrefix?.takeIf { it.isNotBlank() } ?: "swarm"
+        val boundedLines = lines.coerceIn(1, 500)
+        return """
+            export PATH="${'$'}PATH:${'$'}HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+            SWARM_BIN=${'$'}(command -v swarm 2>/dev/null || ([ -x "${'$'}HOME/.local/bin/swarm" ] && echo "${'$'}HOME/.local/bin/swarm"))
+            [ -z "${'$'}SWARM_BIN" ] && exit 0
+            SWARM_REDIS_URL=${shellQuote(redisUrl)} SWARM_KEY_PREFIX=${shellQuote(keyPrefix)} "${'$'}SWARM_BIN" --room=${shellQuote(roomId)} logs -n $boundedLines ${shellQuote(cleanAgent)} 2>&1
+        """.trimIndent()
+    }
+
     fun parseDiscoveredRooms(output: String): List<SwarmRoomSnapshot> {
         val rooms = mutableListOf<SwarmRoomSnapshot>()
         val headerRegex = Regex("""^===REDIS:(\S+)\s+PREFIX:(\S+)===$""")

@@ -1,5 +1,14 @@
 package dev.kevin.android.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -33,10 +42,14 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,10 +62,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -65,13 +80,20 @@ import androidx.compose.ui.unit.sp
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
+import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.ChatRowFilter
 import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.InteractiveQuestion
+import dev.kevin.android.model.InteractiveQuestionOption
 import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.ToolActivityEntry
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.ChatSessionState
 import dev.kevin.android.viewmodel.DetailSurface
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AgentDetailTopBar(
@@ -215,12 +237,73 @@ fun ChatScreen(
     onSubmitChoice: (PromptChoice) -> Unit,
     onRefreshPrompt: () -> Unit,
     onDismissPrompt: () -> Unit,
+    slashCommands: List<SlashCommandDisplayItem> = emptyList(),
+    pendingAttachmentName: String? = null,
+    pendingAttachmentRemotePath: String? = null,
+    isUploadingAttachment: Boolean = false,
+    attachmentError: String? = null,
+    answeredQuestionKeys: Set<String> = emptySet(),
+    chatImageBase64: Map<String, String> = emptyMap(),
+    loadingChatImages: Set<String> = emptySet(),
+    activeSwarm: SwarmRoomSnapshot? = null,
+    onStopAgent: () -> Unit = {},
+    onUploadAttachment: (fileName: String, bytes: ByteArray) -> Unit = { _, _ -> },
+    onClearAttachment: () -> Unit = {},
+    onAnswerInteractiveQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
+    onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenSwarm: (String) -> Unit = {},
+    onShowMessage: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
     val timelineItems = remember(chatState.rows) { ChatRowFilter.buildTimeline(chatState.rows) }
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
+    var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
+
+    val latestInteractiveKey = remember(timelineItems) {
+        timelineItems.lastOrNull {
+            it is ChatTimelineItem.AssistantMessage && it.interactiveQuestions.isNotEmpty()
+        }?.stableKey
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    val fileName = resolveDisplayFileName(context, uri)
+                    val bytes = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull()
+                    fileName to bytes
+                }
+                val (fileName, bytes) = resolved
+                if (bytes != null) {
+                    onUploadAttachment(fileName, bytes)
+                } else {
+                    onShowMessage("Unable to read selected image")
+                }
+            }
+        }
+    }
+
+    val speechLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrEmpty()) {
+                draft = if (draft.isBlank()) spoken else "${draft.trimEnd()} $spoken"
+            }
+        }
+    }
 
     // Auto-scroll to bottom only when opening a chat or when a newer turn arrives — never when loading older turns
     LaunchedEffect(chatState.surfaceId, newestSeq) {
@@ -244,6 +327,16 @@ fun ChatScreen(
             onSwitchSurface = onSwitchSurface,
             onJumpNext = onJumpNext,
         )
+
+        if (activeSwarm != null) {
+            ChatSwarmLiveBar(
+                swarmTitle = activeSwarm.displayTitle,
+                activeCount = activeSwarm.workingCount,
+                blockedCount = activeSwarm.stuckOrErrorCount,
+                totalCount = activeSwarm.memberCount,
+                onOpenSwarm = { onOpenSwarm(activeSwarm.brain) },
+            )
+        }
 
         KevinPullToRefreshBox(
             isRefreshing = chatState.isRefreshing,
@@ -312,9 +405,31 @@ fun ChatScreen(
 
                         items(timelineItems, key = { it.stableKey }) { item ->
                             when (item) {
-                                is ChatTimelineItem.UserMessage -> UserPromptRow(item = item)
-                                is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(item = item)
-                                is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(group = item)
+                                is ChatTimelineItem.UserMessage -> UserPromptRow(
+                                    item = item,
+                                    chatImageBase64 = chatImageBase64,
+                                    loadingChatImages = loadingChatImages,
+                                    onRequestLoadImage = onRequestLoadImage,
+                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                )
+                                is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
+                                    item = item,
+                                    surfaceId = chatState.surfaceId,
+                                    isLatestInteractive = item.stableKey == latestInteractiveKey,
+                                    answeredQuestionKeys = answeredQuestionKeys,
+                                    chatImageBase64 = chatImageBase64,
+                                    loadingChatImages = loadingChatImages,
+                                    onAnswerQuestion = onAnswerInteractiveQuestion,
+                                    onRequestLoadImage = onRequestLoadImage,
+                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                )
+                                is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
+                                    group = item,
+                                    chatImageBase64 = chatImageBase64,
+                                    loadingChatImages = loadingChatImages,
+                                    onRequestLoadImage = onRequestLoadImage,
+                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                )
                                 is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                             }
                         }
@@ -343,19 +458,75 @@ fun ChatScreen(
             }
         }
 
+        if (draft.startsWith("/") && !draft.contains(" ") && !draft.contains("\n")) {
+            SlashCommandSuggestionPopup(
+                query = draft,
+                commands = slashCommands,
+                onSelect = { cmd -> draft = "$cmd " },
+            )
+        }
+
+        if (pendingAttachmentName != null || isUploadingAttachment || !attachmentError.isNullOrBlank()) {
+            PendingAttachmentChip(
+                fileName = pendingAttachmentName ?: "attachment",
+                isUploading = isUploadingAttachment,
+                error = attachmentError,
+                onRemove = onClearAttachment,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+
         // Composer bar
         Surface(
             color = KevinColors.Surface,
             border = BorderStroke(1.dp, KevinColors.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val canSend = (draft.isNotBlank() || pendingAttachmentRemotePath != null) &&
+                !chatState.isSending &&
+                !isUploadingAttachment
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                IconButton(
+                    enabled = !isUploadingAttachment && !chatState.isSending,
+                    onClick = {
+                        imagePickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = "Attach image",
+                        tint = if (pendingAttachmentRemotePath != null) KevinColors.StatusWorking else KevinColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    enabled = !chatState.isSending,
+                    onClick = {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${agent?.displayName ?: "agent"}")
+                        }
+                        runCatching { speechLauncher.launch(intent) }
+                            .onFailure { onShowMessage("Voice input unavailable on this device") }
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = "Voice input",
+                        tint = KevinColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
@@ -364,6 +535,8 @@ fun ChatScreen(
                             text = "Message ${agent?.displayName ?: "agent"}…",
                             style = MaterialTheme.typography.bodyMedium,
                             color = KevinColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     maxLines = 4,
@@ -376,13 +549,31 @@ fun ChatScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f),
                 )
+                if (agent?.status == AgentStatus.WORKING) {
+                    IconButton(
+                        onClick = onStopAgent,
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = KevinColors.StatusError.copy(alpha = 0.18f),
+                            contentColor = KevinColors.StatusError,
+                        ),
+                        modifier = Modifier.size(38.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Stop agent",
+                            tint = KevinColors.StatusError,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
                 IconButton(
-                    enabled = draft.isNotBlank() && !chatState.isSending,
+                    enabled = canSend,
                     onClick = {
                         val toSend = draft
                         draft = ""
                         onSendMessage(toSend)
                     },
+                    modifier = Modifier.size(38.dp),
                 ) {
                     if (chatState.isSending) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -390,13 +581,33 @@ fun ChatScreen(
                         Icon(
                             Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send",
-                            tint = if (draft.isNotBlank()) KevinColors.Accent else KevinColors.TextMuted,
+                            tint = if (canSend) KevinColors.Accent else KevinColors.TextMuted,
                         )
                     }
                 }
             }
         }
     }
+
+    fullscreenImage?.let { (title, bytes) ->
+        FullScreenImageDialog(
+            imageBytes = bytes,
+            title = title,
+            onDismiss = { fullscreenImage = null },
+        )
+    }
+}
+
+private fun resolveDisplayFileName(context: Context, uri: Uri): String {
+    val queried = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }.getOrNull()
+    if (!queried.isNullOrBlank()) return queried
+    val lastSeg = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    return lastSeg ?: "image_${System.currentTimeMillis()}.jpg"
 }
 
 /**
@@ -404,7 +615,13 @@ fun ChatScreen(
  * and leading `❯` prompt — no nested card borders or noisy header chrome.
  */
 @Composable
-private fun UserPromptRow(item: ChatTimelineItem.UserMessage) {
+private fun UserPromptRow(
+    item: ChatTimelineItem.UserMessage,
+    chatImageBase64: Map<String, String> = emptyMap(),
+    loadingChatImages: Set<String> = emptySet(),
+    onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -434,15 +651,33 @@ private fun UserPromptRow(item: ChatTimelineItem.UserMessage) {
                 ),
                 color = KevinColors.Accent,
             )
-            SelectionContainer(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.text,
-                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                    color = KevinColors.TextPrimary,
-                    softWrap = true,
-                )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (item.text.isNotBlank()) {
+                    SelectionContainer {
+                        Text(
+                            text = item.text,
+                            style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                            color = KevinColors.TextPrimary,
+                            softWrap = true,
+                        )
+                    }
+                }
+                if (item.images.isNotEmpty()) {
+                    ChatImagesColumn(
+                        images = item.images,
+                        chatImageBase64 = chatImageBase64,
+                        loadingChatImages = loadingChatImages,
+                        onRequestLoadImage = onRequestLoadImage,
+                        onOpenFullscreen = onOpenFullscreen,
+                    )
+                }
             }
-            CompactCopyChip(textToCopy = item.text)
+            if (item.text.isNotBlank()) {
+                CompactCopyChip(textToCopy = item.text)
+            }
         }
     }
 }
@@ -452,12 +687,29 @@ private fun UserPromptRow(item: ChatTimelineItem.UserMessage) {
  * like CLI output with real Markdown typography, full text selection, and one-tap copy.
  */
 @Composable
-private fun AssistantOutputRow(item: ChatTimelineItem.AssistantMessage) {
+private fun AssistantOutputRow(
+    item: ChatTimelineItem.AssistantMessage,
+    surfaceId: String,
+    isLatestInteractive: Boolean,
+    answeredQuestionKeys: Set<String>,
+    chatImageBase64: Map<String, String> = emptyMap(),
+    loadingChatImages: Set<String> = emptySet(),
+    onAnswerQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
+    onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+) {
     val fullCopyText = remember(item.text, item.questions) {
         buildList {
             if (item.text.isNotBlank()) add(item.text)
             addAll(item.questions)
         }.joinToString("\n\n")
+    }
+    val answeredLabels = remember(answeredQuestionKeys, item.interactiveQuestions, surfaceId) {
+        item.interactiveQuestions.flatMap { q ->
+            q.options.filter { opt ->
+                "$surfaceId|${q.prompt}|${opt.label}" in answeredQuestionKeys
+            }.map { it.label }
+        }.toSet()
     }
     Column(
         modifier = Modifier
@@ -470,38 +722,57 @@ private fun AssistantOutputRow(item: ChatTimelineItem.AssistantMessage) {
                 if (item.text.isNotBlank()) {
                     MarkdownBlocks(text = item.text)
                 }
-                item.questions.forEach { q ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(KevinColors.StatusNeedsYou.copy(alpha = 0.08f))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
+                if (item.interactiveQuestions.isEmpty()) {
+                    item.questions.forEach { q ->
+                        Row(
                             modifier = Modifier
-                                .width(3.dp)
-                                .height(18.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(KevinColors.StatusNeedsYou),
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = "QUESTION",
-                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
-                                color = KevinColors.StatusNeedsYou,
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(KevinColors.StatusNeedsYou.copy(alpha = 0.08f))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(18.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(KevinColors.StatusNeedsYou),
                             )
-                            Text(
-                                text = q,
-                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                                color = KevinColors.TextPrimary,
-                                softWrap = true,
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "QUESTION",
+                                    style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                    color = KevinColors.StatusNeedsYou,
+                                )
+                                Text(
+                                    text = q,
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                    color = KevinColors.TextPrimary,
+                                    softWrap = true,
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+        if (item.interactiveQuestions.isNotEmpty()) {
+            AskUserQuestionCard(
+                questions = item.interactiveQuestions,
+                isLatest = isLatestInteractive,
+                answeredLabels = answeredLabels,
+                onSelectOption = onAnswerQuestion,
+            )
+        }
+        if (item.images.isNotEmpty()) {
+            ChatImagesColumn(
+                images = item.images,
+                chatImageBase64 = chatImageBase64,
+                loadingChatImages = loadingChatImages,
+                onRequestLoadImage = onRequestLoadImage,
+                onOpenFullscreen = onOpenFullscreen,
+            )
         }
         if (fullCopyText.isNotBlank()) {
             Row(
@@ -552,7 +823,13 @@ private fun ErrorOutputRow(item: ChatTimelineItem.ErrorMessage) {
  * Eliminates the walls of nested tool boxes while keeping full details one tap away.
  */
 @Composable
-private fun CollapsibleToolGroupRow(group: ChatTimelineItem.ToolGroup) {
+private fun CollapsibleToolGroupRow(
+    group: ChatTimelineItem.ToolGroup,
+    chatImageBase64: Map<String, String> = emptyMap(),
+    loadingChatImages: Set<String> = emptySet(),
+    onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+) {
     var expanded by remember(group.stableKey) { mutableStateOf(false) }
 
     Column(
@@ -606,7 +883,13 @@ private fun CollapsibleToolGroupRow(group: ChatTimelineItem.ToolGroup) {
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 group.entries.forEach { entry ->
-                    ToolActivityLine(entry = entry)
+                    ToolActivityLine(
+                        entry = entry,
+                        chatImageBase64 = chatImageBase64,
+                        loadingChatImages = loadingChatImages,
+                        onRequestLoadImage = onRequestLoadImage,
+                        onOpenFullscreen = onOpenFullscreen,
+                    )
                 }
             }
         }
@@ -614,7 +897,13 @@ private fun CollapsibleToolGroupRow(group: ChatTimelineItem.ToolGroup) {
 }
 
 @Composable
-private fun ToolActivityLine(entry: ToolActivityEntry) {
+private fun ToolActivityLine(
+    entry: ToolActivityEntry,
+    chatImageBase64: Map<String, String> = emptyMap(),
+    loadingChatImages: Set<String> = emptySet(),
+    onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+) {
     var showDetail by remember(entry) { mutableStateOf(false) }
     val hasExpandableDetail = !entry.detail.isNullOrBlank()
     val copyPayload = entry.detail?.takeIf { it.isNotBlank() } ?: entry.summary
@@ -626,7 +915,7 @@ private fun ToolActivityLine(entry: ToolActivityEntry) {
             .background(if (entry.isResult) KevinColors.CodeBackground else KevinColors.Surface.copy(alpha = 0.65f))
             .clickable(enabled = hasExpandableDetail) { showDetail = !showDetail }
             .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             verticalAlignment = Alignment.Top,
@@ -651,6 +940,21 @@ private fun ToolActivityLine(entry: ToolActivityEntry) {
                 CompactCopyChip(textToCopy = copyPayload)
             }
         }
+        if (entry.editDiff != null) {
+            InlineEditDiffCard(
+                diff = entry.editDiff,
+                modifier = Modifier.padding(end = 4.dp, top = 2.dp),
+            )
+        }
+        if (entry.images.isNotEmpty()) {
+            ChatImagesColumn(
+                images = entry.images,
+                chatImageBase64 = chatImageBase64,
+                loadingChatImages = loadingChatImages,
+                onRequestLoadImage = onRequestLoadImage,
+                onOpenFullscreen = onOpenFullscreen,
+            )
+        }
         if (showDetail && !entry.detail.isNullOrBlank()) {
             SelectionContainer {
                 Text(
@@ -666,6 +970,30 @@ private fun ToolActivityLine(entry: ToolActivityEntry) {
                         .padding(end = 4.dp),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ChatImagesColumn(
+    images: List<ChatImageRef>,
+    chatImageBase64: Map<String, String>,
+    loadingChatImages: Set<String>,
+    onRequestLoadImage: (ChatImageRef) -> Unit,
+    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        images.forEach { ref ->
+            val key = ref.cacheKey()
+            val title = ref.alt?.takeIf { it.isNotBlank() }
+                ?: ref.localPath?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            InlineChatImageThumbnail(
+                imageRef = ref,
+                base64Data = chatImageBase64[key],
+                isLoading = key in loadingChatImages,
+                onRequestLoad = { onRequestLoadImage(ref) },
+                onOpenFullscreen = { bytes -> onOpenFullscreen(title, bytes) },
+            )
         }
     }
 }

@@ -22,18 +22,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Difference
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -87,11 +95,47 @@ fun AgentsScreen(
     onEnrichPrompt: (String) -> Unit,
     onSubmitChoice: (String, PromptChoice) -> Unit,
     onDismissBlocked: (String) -> Unit,
+    pinnedSurfaceIds: Set<String> = emptySet(),
+    customTitles: Map<String, String> = emptyMap(),
+    isCreatingAgent: Boolean = false,
+    createAgentError: String? = null,
+    onClearCreateAgentError: () -> Unit = {},
+    onCreateNewAgent: (preset: AgentLaunchPreset, cwd: String, title: String?, workspaceId: String?) -> Unit = { _, _, _, _ -> },
+    onTogglePin: (String) -> Unit = {},
+    onRenameAgent: (String, String) -> Unit = { _, _ -> },
+    onResetAgentTitle: (String) -> Unit = {},
+    onStopAgent: (String) -> Unit = {},
+    onCloseAgent: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
     var showQuotaDetails by remember { mutableStateOf(false) }
     val collapsedGroups = remember { mutableStateMapOf<String, Boolean>() }
+    var pinnedCollapsed by remember { mutableStateOf(false) }
+    var showNewAgentSheet by remember { mutableStateOf(false) }
+    var wasCreating by remember { mutableStateOf(false) }
+    var renamingAgent by remember { mutableStateOf<AgentItem?>(null) }
+    var closingAgent by remember { mutableStateOf<AgentItem?>(null) }
+
+    LaunchedEffect(isCreatingAgent, createAgentError) {
+        if (wasCreating && !isCreatingAgent && createAgentError == null && showNewAgentSheet) {
+            showNewAgentSheet = false
+        }
+        wasCreating = isCreatingAgent
+    }
+
+    val pinnedAgents = remember(agents, pinnedSurfaceIds) {
+        agents.filter { it.surfaceId in pinnedSurfaceIds }
+    }
     val agentGroups = remember(agents) { groupAgentsForDisplay(agents) }
+    val recentCwds = remember(agents) {
+        agents.map { it.cwd.trim() }.filter { it.isNotEmpty() }.distinct()
+    }
+    val existingWorkspaces = remember(agents) {
+        agents.map {
+            val wsTitle = AgentItem.stripLeadingStatusGlyphs(it.workspaceTitle).ifBlank { it.displayName }
+            it.workspaceId to wsTitle
+        }.distinctBy { it.first }
+    }
 
     KevinPullToRefreshBox(
         isRefreshing = isRefreshing,
@@ -132,11 +176,29 @@ fun AgentsScreen(
                     }
 
                     if (connectionState is ConnectionState.Connected || connectionState is ConnectionState.Error) {
-                        RefreshHeaderButton(
-                            isRefreshing = isRefreshing,
-                            onClick = onRefresh,
-                            contentDescription = "Refresh agents",
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (connectionState is ConnectionState.Connected) {
+                                IconButton(
+                                    onClick = {
+                                        onClearCreateAgentError()
+                                        showNewAgentSheet = true
+                                    },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "New agent or terminal",
+                                        tint = KevinColors.Accent,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
+                            }
+                            RefreshHeaderButton(
+                                isRefreshing = isRefreshing,
+                                onClick = onRefresh,
+                                contentDescription = "Refresh agents",
+                            )
+                        }
                     }
                 }
             }
@@ -392,18 +454,100 @@ fun AgentsScreen(
                     }
                 }
             } else {
+                if (pinnedAgents.isNotEmpty()) {
+                    item(key = "group-__pinned__") {
+                        AgentGroupSection(
+                            group = AgentGroupBucket(
+                                key = "__pinned__",
+                                title = "Pinned",
+                                order = -1,
+                                defaultCollapsed = false,
+                                agents = pinnedAgents,
+                            ),
+                            isPinnedSection = true,
+                            isCollapsed = pinnedCollapsed,
+                            pinnedSurfaceIds = pinnedSurfaceIds,
+                            customTitles = customTitles,
+                            onToggleCollapse = { pinnedCollapsed = !pinnedCollapsed },
+                            onOpenAgent = onOpenAgent,
+                            onTogglePin = onTogglePin,
+                            onRequestRename = { renamingAgent = it },
+                            onStopAgent = onStopAgent,
+                            onRequestClose = { closingAgent = it },
+                        )
+                    }
+                }
                 items(agentGroups, key = { "group-${it.key}" }) { group ->
                     val hasUrgent = group.agents.any { it.status == AgentStatus.BLOCKED || it.status == AgentStatus.ERROR }
                     val isCollapsed = collapsedGroups[group.key] ?: (group.defaultCollapsed && !hasUrgent)
                     AgentGroupSection(
                         group = group,
+                        isPinnedSection = false,
                         isCollapsed = isCollapsed,
+                        pinnedSurfaceIds = pinnedSurfaceIds,
+                        customTitles = customTitles,
                         onToggleCollapse = { collapsedGroups[group.key] = !isCollapsed },
                         onOpenAgent = onOpenAgent,
+                        onTogglePin = onTogglePin,
+                        onRequestRename = { renamingAgent = it },
+                        onStopAgent = onStopAgent,
+                        onRequestClose = { closingAgent = it },
                     )
                 }
             }
         }
+    }
+
+    if (showNewAgentSheet) {
+        NewAgentSheetDialog(
+            recentCwds = recentCwds,
+            existingWorkspaces = existingWorkspaces,
+            isSubmitting = isCreatingAgent,
+            errorMessage = createAgentError,
+            onDismiss = {
+                if (!isCreatingAgent) {
+                    onClearCreateAgentError()
+                    showNewAgentSheet = false
+                }
+            },
+            onCreate = { preset, cwd, title, workspaceId ->
+                onCreateNewAgent(preset, cwd, title, workspaceId)
+            },
+        )
+    }
+
+    renamingAgent?.let { target ->
+        val currentTitle = customTitles[target.surfaceId]?.takeIf { it.isNotBlank() } ?: target.displayName
+        val hasCustom = target.surfaceId in customTitles
+        RenameAgentDialog(
+            currentTitle = currentTitle,
+            onDismiss = { renamingAgent = null },
+            onSave = { newTitle ->
+                onRenameAgent(target.surfaceId, newTitle)
+                renamingAgent = null
+            },
+            onResetDefault = if (hasCustom) {
+                {
+                    onResetAgentTitle(target.surfaceId)
+                    renamingAgent = null
+                }
+            } else {
+                null
+            },
+        )
+    }
+
+    closingAgent?.let { target ->
+        val title = customTitles[target.surfaceId]?.takeIf { it.isNotBlank() } ?: target.displayName
+        CloseAgentConfirmDialog(
+            agentTitle = title,
+            isWorking = target.status == AgentStatus.WORKING,
+            onDismiss = { closingAgent = null },
+            onConfirm = { force ->
+                onCloseAgent(target.surfaceId, force)
+                closingAgent = null
+            },
+        )
     }
 }
 
@@ -466,9 +610,16 @@ internal fun groupAgentsForDisplay(agents: List<AgentItem>): List<AgentGroupBuck
 @Composable
 private fun AgentGroupSection(
     group: AgentGroupBucket,
+    isPinnedSection: Boolean = false,
     isCollapsed: Boolean,
+    pinnedSurfaceIds: Set<String> = emptySet(),
+    customTitles: Map<String, String> = emptyMap(),
     onToggleCollapse: () -> Unit,
     onOpenAgent: (surfaceId: String, surface: DetailSurface) -> Unit,
+    onTogglePin: (String) -> Unit = {},
+    onRequestRename: (AgentItem) -> Unit = {},
+    onStopAgent: (String) -> Unit = {},
+    onRequestClose: (AgentItem) -> Unit = {},
 ) {
     val groupDotColor = when {
         group.agents.any { it.status == AgentStatus.BLOCKED } -> KevinColors.StatusNeedsYou
@@ -493,10 +644,18 @@ private fun AgentGroupSection(
                 tint = KevinColors.TextMuted,
                 modifier = Modifier.size(18.dp),
             )
+            if (isPinnedSection) {
+                Icon(
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = null,
+                    tint = KevinColors.Accent,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
             Text(
                 text = group.title,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = KevinColors.TextPrimary,
+                color = if (isPinnedSection) KevinColors.Accent else KevinColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -521,16 +680,27 @@ private fun AgentGroupSection(
             Surface(
                 color = KevinColors.Surface,
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, KevinColors.Border.copy(alpha = 0.7f)),
+                border = BorderStroke(
+                    1.dp,
+                    if (isPinnedSection) KevinColors.Accent.copy(alpha = 0.45f) else KevinColors.Border.copy(alpha = 0.7f),
+                ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column {
                     group.agents.forEachIndexed { idx, agent ->
+                        val isPinned = agent.surfaceId in pinnedSurfaceIds
+                        val displayTitle = customTitles[agent.surfaceId]?.takeIf { it.isNotBlank() } ?: agent.displayName
                         AgentRowItem(
                             agent = agent,
+                            displayTitle = displayTitle,
+                            isPinned = isPinned,
                             onClickChat = { onOpenAgent(agent.surfaceId, DetailSurface.CHAT) },
                             onClickTerminal = { onOpenAgent(agent.surfaceId, DetailSurface.TERMINAL) },
                             onClickDiffs = { onOpenAgent(agent.surfaceId, DetailSurface.DIFFS) },
+                            onTogglePin = { onTogglePin(agent.surfaceId) },
+                            onRename = { onRequestRename(agent) },
+                            onStop = { onStopAgent(agent.surfaceId) },
+                            onClose = { onRequestClose(agent) },
                         )
                         if (idx < group.agents.lastIndex) {
                             HorizontalDivider(
@@ -685,10 +855,18 @@ private fun QuotaHeadroomStrip(
 @Composable
 private fun AgentRowItem(
     agent: AgentItem,
+    displayTitle: String = agent.displayName,
+    isPinned: Boolean = false,
     onClickChat: () -> Unit,
     onClickTerminal: () -> Unit,
     onClickDiffs: () -> Unit,
+    onTogglePin: () -> Unit = {},
+    onRename: () -> Unit = {},
+    onStop: () -> Unit = {},
+    onClose: () -> Unit = {},
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -696,7 +874,7 @@ private fun AgentRowItem(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        // Line 1: status dot, display name, harness pill, unread dot, relative time
+        // Line 1: status dot, display name, pin badge, harness pill, unread dot, relative time
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -704,13 +882,21 @@ private fun AgentRowItem(
         ) {
             AgentStatusDot(agent.status)
             Text(
-                text = agent.displayName,
+                text = displayTitle,
                 style = MaterialTheme.typography.titleSmall,
                 color = KevinColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (isPinned) {
+                Icon(
+                    imageVector = Icons.Default.PushPin,
+                    contentDescription = "Pinned",
+                    tint = KevinColors.Accent,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
             if (!agent.agentSource.isNullOrBlank()) {
                 Text(
                     text = agent.agentSource,
@@ -733,17 +919,17 @@ private fun AgentRowItem(
             )
         }
 
-        // Line 2: workspace / cwd + quick surface icons
+        // Line 2: workspace / cwd + quick surface icons + overflow menu
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val loc = buildList {
                 val cleanWs = AgentItem.stripLeadingStatusGlyphs(agent.workspaceTitle)
-                if (cleanWs.isNotBlank() && cleanWs != agent.displayName && cleanWs != agent.groupName) {
+                if (cleanWs.isNotBlank() && cleanWs != displayTitle && cleanWs != agent.groupName) {
                     add(cleanWs)
                 }
-                if (!agent.repoName.isNullOrBlank() && agent.repoName != agent.groupName && agent.repoName != agent.displayName) {
+                if (!agent.repoName.isNullOrBlank() && agent.repoName != agent.groupName && agent.repoName != displayTitle) {
                     add(agent.repoName)
                 }
                 if (agent.shortCwd.isNotBlank()) add(agent.shortCwd)
@@ -790,6 +976,87 @@ private fun AgentRowItem(
                     tint = KevinColors.TextSecondary,
                     modifier = Modifier.size(16.dp),
                 )
+            }
+            Box {
+                IconButton(
+                    onClick = { menuExpanded = true },
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Agent actions",
+                        tint = KevinColors.TextSecondary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    containerColor = KevinColors.SurfaceElevated,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(if (isPinned) "Unpin" else "Pin", color = KevinColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.PushPin,
+                                contentDescription = null,
+                                tint = if (isPinned) KevinColors.Accent else KevinColors.TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onTogglePin()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Rename", color = KevinColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = null,
+                                tint = KevinColors.TextSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onRename()
+                        },
+                    )
+                    if (agent.status == AgentStatus.WORKING) {
+                        DropdownMenuItem(
+                            text = { Text("Stop Agent", color = KevinColors.StatusError) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = null,
+                                    tint = KevinColors.StatusError,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onStop()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Close Pane", color = KevinColors.StatusError) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                tint = KevinColors.StatusError,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onClose()
+                        },
+                    )
+                }
             }
         }
 
