@@ -1,0 +1,461 @@
+package dev.kevin.android.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.kevin.android.model.ActionQueueItem
+import dev.kevin.android.model.ActionQueueKind
+import dev.kevin.android.model.ChoiceStyle
+import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.ui.theme.KevinColors
+import dev.kevin.android.viewmodel.DetailSurface
+
+@Composable
+fun QueueScreen(
+    queue: List<ActionQueueItem>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onEnrichPrompt: (String) -> Unit,
+    onSubmitChoice: (String, PromptChoice) -> Unit,
+    onOpenAgent: (String, DetailSurface) -> Unit,
+    onDismissItem: (ActionQueueItem) -> Unit,
+    onMarkAllRead: () -> Unit,
+) {
+    KevinPullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(KevinColors.Background),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Action Queue",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = KevinColors.TextPrimary,
+                        )
+                        Text(
+                            text = "Blocked prompts first, then unread errors & finished turns",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (queue.any { it.kind != ActionQueueKind.BLOCKED }) {
+                            TextButton(onClick = onMarkAllRead) {
+                                Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Read All")
+                            }
+                        }
+                        RefreshHeaderButton(
+                            isRefreshing = isRefreshing,
+                            onClick = onRefresh,
+                            contentDescription = "Refresh queue",
+                        )
+                    }
+                }
+            }
+
+        if (queue.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = KevinColors.StatusWorking,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = "All caught up",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = KevinColors.TextPrimary,
+                        )
+                        Text(
+                            text = "No agents are blocked or waiting for review.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+                }
+            }
+        } else {
+            items(queue, key = { it.agent.surfaceId }) { item ->
+                if (item.kind == ActionQueueKind.BLOCKED) {
+                    LaunchedEffect(item.agent.surfaceId) {
+                        if (item.prompt == null && !item.isEnriching) {
+                            onEnrichPrompt(item.agent.surfaceId)
+                        }
+                    }
+                    NeedsYouInlineCard(
+                        item = item,
+                        onSubmitChoice = { choice -> onSubmitChoice(item.agent.surfaceId, choice) },
+                        onOpenChat = { onOpenAgent(item.agent.surfaceId, DetailSurface.CHAT) },
+                        onOpenTerminal = { onOpenAgent(item.agent.surfaceId, DetailSurface.TERMINAL) },
+                        onRefreshPrompt = { onEnrichPrompt(item.agent.surfaceId) },
+                        onDismiss = { onDismissItem(item) },
+                    )
+                } else {
+                    ReviewQueueCard(
+                        item = item,
+                        onOpenChat = { onOpenAgent(item.agent.surfaceId, DetailSurface.CHAT) },
+                        onOpenTerminal = { onOpenAgent(item.agent.surfaceId, DetailSurface.TERMINAL) },
+                        onDismiss = { onDismissItem(item) },
+                    )
+                }
+            }
+        }
+    }
+    }
+}
+
+@Composable
+fun NeedsYouInlineCard(
+    item: ActionQueueItem,
+    onSubmitChoice: (PromptChoice) -> Unit,
+    onOpenChat: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onRefreshPrompt: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+    showOpenChatButton: Boolean = true,
+) {
+    val prompt = item.prompt
+    Card(
+        colors = CardDefaults.cardColors(containerColor = KevinColors.SurfaceElevated),
+        border = BorderStroke(1.dp, KevinColors.StatusNeedsYou.copy(alpha = 0.65f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    color = KevinColors.StatusNeedsYou.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = "WAITING FOR INPUT",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = KevinColors.StatusNeedsYou,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+                Text(
+                    text = item.agent.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = KevinColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (onRefreshPrompt != null) {
+                    IconButton(onClick = onRefreshPrompt, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Refresh prompt",
+                            tint = KevinColors.TextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                if (onDismiss != null) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Dismiss",
+                            tint = KevinColors.TextSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            if (item.isEnriching && prompt == null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = KevinColors.StatusNeedsYou,
+                    )
+                    Text(
+                        text = "Reading live terminal prompt…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KevinColors.TextSecondary,
+                    )
+                }
+            } else if (prompt != null) {
+                Text(
+                    text = prompt.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = KevinColors.TextPrimary,
+                )
+                Surface(
+                    color = KevinColors.CodeBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = prompt.detailText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = if (prompt.isMonospacedDetail) FontFamily.Monospace else FontFamily.Default,
+                        ),
+                        color = KevinColors.TextPrimary,
+                        maxLines = 8,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+
+                if (prompt.choices.isNotEmpty() && prompt.requiresTerminalReason == null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        prompt.choices.take(4).forEach { choice ->
+                            ChoiceButton(choice = choice, onClick = { onSubmitChoice(choice) })
+                        }
+                    }
+                } else if (!prompt.requiresTerminalReason.isNullOrBlank()) {
+                    Text(
+                        text = prompt.requiresTerminalReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KevinColors.TextSecondary,
+                    )
+                }
+            } else if (!item.agent.summary?.text.isNullOrBlank()) {
+                Text(
+                    text = item.agent.summary!!.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = KevinColors.TextSecondary,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (showOpenChatButton) {
+                    OutlinedButton(
+                        onClick = onOpenChat,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(vertical = 6.dp),
+                    ) {
+                        Text("Open Chat", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenTerminal,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                ) {
+                    Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Terminal", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChoiceButton(
+    choice: PromptChoice,
+    onClick: () -> Unit,
+) {
+    val container = when (choice.style) {
+        ChoiceStyle.APPROVE -> KevinColors.StatusWorking
+        ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.StatusReview
+        ChoiceStyle.DECLINE -> KevinColors.StatusError.copy(alpha = 0.85f)
+        ChoiceStyle.OPTION -> KevinColors.SurfaceHighlight
+    }
+    val content = when (choice.style) {
+        ChoiceStyle.APPROVE -> KevinColors.Background
+        ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.Background
+        ChoiceStyle.DECLINE -> KevinColors.TextPrimary
+        ChoiceStyle.OPTION -> KevinColors.TextPrimary
+    }
+
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.buttonColors(containerColor = container, contentColor = content),
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${choice.key}. ${choice.label}",
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (choice.badge != null) {
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = KevinColors.Background.copy(alpha = 0.25f),
+                    shape = RoundedCornerShape(4.dp),
+                ) {
+                    Text(
+                        text = choice.badge,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewQueueCard(
+    item: ActionQueueItem,
+    onOpenChat: () -> Unit,
+    onOpenTerminal: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val accent = if (item.kind == ActionQueueKind.ERROR) KevinColors.StatusError else KevinColors.StatusReview
+    Card(
+        colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    color = accent.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text(
+                        text = item.kind.label.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    )
+                }
+                Text(
+                    text = item.agent.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = KevinColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = formatRelativeTime(item.sortTimestampMs),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = KevinColors.TextMuted,
+                )
+            }
+
+            item.agent.summary?.text?.takeIf { it.isNotBlank() }?.let { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = KevinColors.TextSecondary,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onOpenChat,
+                    colors = ButtonDefaults.buttonColors(containerColor = KevinColors.SurfaceHighlight),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(vertical = 6.dp),
+                ) {
+                    Text("Review Chat", style = MaterialTheme.typography.labelMedium, color = KevinColors.TextPrimary)
+                }
+                OutlinedButton(
+                    onClick = onOpenTerminal,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Term", style = MaterialTheme.typography.labelMedium)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = KevinColors.TextMuted)
+                }
+            }
+        }
+    }
+}

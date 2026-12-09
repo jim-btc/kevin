@@ -1,0 +1,844 @@
+package dev.kevin.android.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.kevin.android.model.ActionQueueItem
+import dev.kevin.android.model.AgentItem
+import dev.kevin.android.model.AgentStatus
+import dev.kevin.android.model.ChatRowFilter
+import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.model.ToolActivityEntry
+import dev.kevin.android.ui.theme.KevinColors
+import dev.kevin.android.viewmodel.ChatSessionState
+import dev.kevin.android.viewmodel.DetailSurface
+
+@Composable
+fun AgentDetailTopBar(
+    agent: AgentItem?,
+    surface: DetailSurface,
+    queueCount: Int,
+    onBack: () -> Unit,
+    onSwitchSurface: (DetailSurface) -> Unit,
+    onJumpNext: () -> Unit,
+) {
+    Surface(
+        color = KevinColors.Surface,
+        border = BorderStroke(1.dp, KevinColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = KevinColors.TextPrimary)
+            }
+
+            if (agent != null) {
+                AgentStatusDot(agent.status, sizeDp = 8)
+                Spacer(Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = agent.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = KevinColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = listOfNotNull(
+                            agent.groupName,
+                            agent.agentSource,
+                            agent.repoName?.takeIf { it != agent.groupName && it != agent.displayName },
+                        ).joinToString(" · ").ifBlank { agent.shortCwd },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = KevinColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+
+            if (queueCount > 0) {
+                Surface(
+                    onClick = onJumpNext,
+                    color = KevinColors.StatusNeedsYou.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, KevinColors.StatusNeedsYou.copy(alpha = 0.5f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "Next ($queueCount)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KevinColors.StatusNeedsYou,
+                        )
+                        Icon(
+                            Icons.Default.SkipNext,
+                            contentDescription = "Next queued agent",
+                            tint = KevinColors.StatusNeedsYou,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+            }
+
+            // Segmented Chat / Term / Diffs toggle
+            Surface(
+                color = KevinColors.SurfaceElevated,
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, KevinColors.Border),
+            ) {
+                Row(modifier = Modifier.padding(2.dp)) {
+                    SurfaceToggleChip(
+                        label = "Chat",
+                        selected = surface == DetailSurface.CHAT,
+                        onClick = { onSwitchSurface(DetailSurface.CHAT) },
+                    )
+                    SurfaceToggleChip(
+                        label = "Term",
+                        selected = surface == DetailSurface.TERMINAL,
+                        onClick = { onSwitchSurface(DetailSurface.TERMINAL) },
+                    )
+                    SurfaceToggleChip(
+                        label = "Diffs",
+                        selected = surface == DetailSurface.DIFFS,
+                        onClick = { onSwitchSurface(DetailSurface.DIFFS) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SurfaceToggleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) KevinColors.Accent else KevinColors.SurfaceElevated,
+        shape = RoundedCornerShape(6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) KevinColors.TextPrimary else KevinColors.TextSecondary,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+        )
+    }
+}
+
+@Composable
+fun ChatScreen(
+    agent: AgentItem?,
+    chatState: ChatSessionState,
+    blockedQueueItem: ActionQueueItem?,
+    queueCount: Int,
+    onBack: () -> Unit,
+    onSwitchSurface: (DetailSurface) -> Unit,
+    onJumpNext: () -> Unit,
+    onRefresh: () -> Unit,
+    onLoadOlder: () -> Unit,
+    onSendMessage: (String) -> Unit,
+    onSubmitChoice: (PromptChoice) -> Unit,
+    onRefreshPrompt: () -> Unit,
+    onDismissPrompt: () -> Unit,
+) {
+    val listState = rememberLazyListState()
+    var draft by remember { mutableStateOf("") }
+    val timelineItems = remember(chatState.rows) { ChatRowFilter.buildTimeline(chatState.rows) }
+    var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
+    val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
+
+    // Auto-scroll to bottom only when opening a chat or when a newer turn arrives — never when loading older turns
+    LaunchedEffect(chatState.surfaceId, newestSeq) {
+        if (timelineItems.isNotEmpty() && newestSeq > lastAutoScrolledSeq) {
+            lastAutoScrolledSeq = newestSeq
+            listState.animateScrollToItem(timelineItems.lastIndex)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(KevinColors.Background)
+            .imePadding(),
+    ) {
+        AgentDetailTopBar(
+            agent = agent,
+            surface = DetailSurface.CHAT,
+            queueCount = queueCount,
+            onBack = onBack,
+            onSwitchSurface = onSwitchSurface,
+            onJumpNext = onJumpNext,
+        )
+
+        KevinPullToRefreshBox(
+            isRefreshing = chatState.isRefreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) {
+            when {
+                chatState.isLoading && chatState.rows.isEmpty() -> {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(color = KevinColors.Accent)
+                        Text(
+                            text = "Loading transcript from kevind…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+                }
+
+                chatState.error != null && chatState.rows.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = chatState.error,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = KevinColors.TextSecondary,
+                            )
+                            OutlinedButton(onClick = { onSwitchSurface(DetailSurface.TERMINAL) }) {
+                                Text("Switch to Live Terminal")
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (chatState.hasMoreOlder) {
+                            item(key = "load-older") {
+                                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    TextButton(onClick = onLoadOlder, enabled = !chatState.isLoading) {
+                                        Text(
+                                            text = if (chatState.isLoading) "Loading…" else "Load earlier turns",
+                                            color = KevinColors.TextSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        items(timelineItems, key = { it.stableKey }) { item ->
+                            when (item) {
+                                is ChatTimelineItem.UserMessage -> UserPromptRow(item = item)
+                                is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(item = item)
+                                is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(group = item)
+                                is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only pin inline prompt card in Chat when there is an actual actionable prompt (not an idle terminal dump)
+        val hasActionablePrompt = blockedQueueItem != null &&
+            agent?.status == AgentStatus.BLOCKED &&
+            blockedQueueItem.prompt != null &&
+            !blockedQueueItem.prompt.isIdleTerminal &&
+            blockedQueueItem.prompt.choices.isNotEmpty()
+        if (hasActionablePrompt) {
+            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                NeedsYouInlineCard(
+                    item = blockedQueueItem!!,
+                    onSubmitChoice = onSubmitChoice,
+                    onOpenChat = {},
+                    onOpenTerminal = { onSwitchSurface(DetailSurface.TERMINAL) },
+                    onRefreshPrompt = onRefreshPrompt,
+                    onDismiss = onDismissPrompt,
+                    showOpenChatButton = false,
+                )
+            }
+        }
+
+        // Composer bar
+        Surface(
+            color = KevinColors.Surface,
+            border = BorderStroke(1.dp, KevinColors.Border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = {
+                        Text(
+                            text = "Message ${agent?.displayName ?: "agent"}…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = KevinColors.TextMuted,
+                        )
+                    },
+                    maxLines = 4,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = KevinColors.Accent,
+                        unfocusedBorderColor = KevinColors.Border,
+                        focusedContainerColor = KevinColors.Background,
+                        unfocusedContainerColor = KevinColors.Background,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    enabled = draft.isNotBlank() && !chatState.isSending,
+                    onClick = {
+                        val toSend = draft
+                        draft = ""
+                        onSendMessage(toSend)
+                    },
+                ) {
+                    if (chatState.isSending) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Send",
+                            tint = if (draft.isNotBlank()) KevinColors.Accent else KevinColors.TextMuted,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Clean CLI-style user input row: understated tinted surface with a crisp accent left bar
+ * and leading `❯` prompt — no nested card borders or noisy header chrome.
+ */
+@Composable
+private fun UserPromptRow(item: ChatTimelineItem.UserMessage) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(KevinColors.Surface)
+            .height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(3.dp)
+                .fillMaxHeight()
+                .background(KevinColors.Accent),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Text(
+                text = "❯",
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                ),
+                color = KevinColors.Accent,
+            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.text,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                    color = KevinColors.TextPrimary,
+                    softWrap = true,
+                )
+            }
+            CompactCopyChip(textToCopy = item.text)
+        }
+    }
+}
+
+/**
+ * Flat, full-width assistant output directly on the background canvas — reads cleanly
+ * like CLI output with real Markdown typography, full text selection, and one-tap copy.
+ */
+@Composable
+private fun AssistantOutputRow(item: ChatTimelineItem.AssistantMessage) {
+    val fullCopyText = remember(item.text, item.questions) {
+        buildList {
+            if (item.text.isNotBlank()) add(item.text)
+            addAll(item.questions)
+        }.joinToString("\n\n")
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (item.text.isNotBlank()) {
+                    MarkdownBlocks(text = item.text)
+                }
+                item.questions.forEach { q ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(KevinColors.StatusNeedsYou.copy(alpha = 0.08f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(18.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(KevinColors.StatusNeedsYou),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "QUESTION",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                color = KevinColors.StatusNeedsYou,
+                            )
+                            Text(
+                                text = q,
+                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                color = KevinColors.TextPrimary,
+                                softWrap = true,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (fullCopyText.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                CompactCopyChip(textToCopy = fullCopyText, label = "Copy")
+            }
+        }
+    }
+    HorizontalDivider(
+        color = KevinColors.Border.copy(alpha = 0.3f),
+        modifier = Modifier.padding(horizontal = 16.dp),
+    )
+}
+
+@Composable
+private fun ErrorOutputRow(item: ChatTimelineItem.ErrorMessage) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(KevinColors.StatusError.copy(alpha = 0.1f))
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = "!",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+            color = KevinColors.StatusError,
+        )
+        SelectionContainer(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.text,
+                style = MaterialTheme.typography.bodySmall,
+                color = KevinColors.StatusError,
+                softWrap = true,
+            )
+        }
+        CompactCopyChip(textToCopy = item.text)
+    }
+}
+
+/**
+ * Whisper-quiet, collapsed-by-default disclosure row for tool calls & tool outputs.
+ * Eliminates the walls of nested tool boxes while keeping full details one tap away.
+ */
+@Composable
+private fun CollapsibleToolGroupRow(group: ChatTimelineItem.ToolGroup) {
+    var expanded by remember(group.stableKey) { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 3.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "Collapse tool activity" else "Expand tool activity",
+                tint = KevinColors.TextMuted,
+                modifier = Modifier.size(16.dp),
+            )
+            Icon(
+                imageVector = Icons.Default.Build,
+                contentDescription = null,
+                tint = KevinColors.TextMuted,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(
+                text = group.collapsedLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = KevinColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (group.resultCount > 0 && group.callEntries.isNotEmpty()) {
+                Text(
+                    text = "${group.resultCount} out",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = KevinColors.TextMuted,
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, top = 2.dp, bottom = 6.dp, end = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                group.entries.forEach { entry ->
+                    ToolActivityLine(entry = entry)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolActivityLine(entry: ToolActivityEntry) {
+    var showDetail by remember(entry) { mutableStateOf(false) }
+    val hasExpandableDetail = !entry.detail.isNullOrBlank()
+    val copyPayload = entry.detail?.takeIf { it.isNotBlank() } ?: entry.summary
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (entry.isResult) KevinColors.CodeBackground else KevinColors.Surface.copy(alpha = 0.65f))
+            .clickable(enabled = hasExpandableDetail) { showDetail = !showDetail }
+            .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = entry.name,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (entry.isResult) KevinColors.TextMuted else KevinColors.StatusWorking,
+            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.summary,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = if (entry.isResult) KevinColors.TextSecondary else KevinColors.TextPrimary,
+                    maxLines = if (showDetail) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    softWrap = true,
+                )
+            }
+            if (copyPayload.isNotBlank()) {
+                CompactCopyChip(textToCopy = copyPayload)
+            }
+        }
+        if (showDetail && !entry.detail.isNullOrBlank()) {
+            SelectionContainer {
+                Text(
+                    text = entry.detail.take(4000),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        lineHeight = 16.sp,
+                    ),
+                    color = KevinColors.TextSecondary,
+                    softWrap = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+private data class TextSegment(val content: String, val isCode: Boolean, val lang: String = "")
+
+private fun parseFencedBlocks(input: String): List<TextSegment> {
+    val segments = mutableListOf<TextSegment>()
+    val lines = input.lines()
+    val buf = StringBuilder()
+    var inCode = false
+    var codeLang = ""
+
+    for (line in lines) {
+        if (line.trimStart().startsWith("```")) {
+            if (buf.isNotEmpty()) {
+                segments.add(TextSegment(buf.toString().trimEnd('\n'), isCode = inCode, lang = codeLang))
+                buf.clear()
+            }
+            if (!inCode) {
+                inCode = true
+                codeLang = line.trimStart().removePrefix("```").trim()
+            } else {
+                inCode = false
+                codeLang = ""
+            }
+        } else {
+            buf.append(line).append('\n')
+        }
+    }
+    if (buf.isNotEmpty()) {
+        segments.add(TextSegment(buf.toString().trimEnd('\n'), isCode = inCode, lang = codeLang))
+    }
+    return segments
+}
+
+private val INLINE_MD_TOKEN = Regex("""(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""")
+
+internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+    var cursor = 0
+    for (match in INLINE_MD_TOKEN.findAll(text)) {
+        if (match.range.first > cursor) {
+            append(text.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        val start = length
+        when {
+            token.startsWith("`") && token.endsWith("`") && token.length >= 2 -> {
+                append(token.substring(1, token.length - 1))
+                addStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = KevinColors.SurfaceHighlight,
+                        color = KevinColors.TextPrimary,
+                        fontSize = 13.sp,
+                    ),
+                    start,
+                    length,
+                )
+            }
+            token.startsWith("**") && token.endsWith("**") && token.length >= 4 -> {
+                append(token.substring(2, token.length - 2))
+                addStyle(
+                    SpanStyle(
+                        fontWeight = FontWeight.SemiBold,
+                        color = KevinColors.TextPrimary,
+                    ),
+                    start,
+                    length,
+                )
+            }
+            token.startsWith("*") && token.endsWith("*") && token.length >= 2 -> {
+                append(token.substring(1, token.length - 1))
+                addStyle(
+                    SpanStyle(fontStyle = FontStyle.Italic),
+                    start,
+                    length,
+                )
+            }
+            else -> append(token)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
+    }
+}
+
+@Composable
+private fun MarkdownBlocks(text: String) {
+    val segments = remember(text) { parseFencedBlocks(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        segments.forEach { seg ->
+            if (seg.isCode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(KevinColors.CodeBackground)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = seg.lang.ifBlank { "code" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KevinColors.TextMuted,
+                        )
+                        CompactCopyChip(textToCopy = seg.content, label = "Copy")
+                    }
+                    Text(
+                        text = remember(seg.content, seg.lang) {
+                            SyntaxHighlighter.highlight(seg.content, seg.lang)
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 18.sp,
+                        ),
+                        color = KevinColors.TextPrimary,
+                        softWrap = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else if (seg.content.isNotBlank()) {
+                val lines = remember(seg.content) { seg.content.lines() }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    lines.forEach { rawLine ->
+                        val trimmed = rawLine.trimStart()
+                        when {
+                            trimmed.isEmpty() -> Spacer(Modifier.height(4.dp))
+                            trimmed.startsWith("### ") -> Text(
+                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("### ")) },
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = KevinColors.TextPrimary,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                            trimmed.startsWith("## ") -> Text(
+                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("## ")) },
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = KevinColors.TextPrimary,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                            trimmed.startsWith("# ") -> Text(
+                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("# ")) },
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = KevinColors.TextPrimary,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                            trimmed.startsWith("- ") || trimmed.startsWith("* ") -> Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(start = 4.dp),
+                            ) {
+                                Text("•", color = KevinColors.TextSecondary, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = remember(trimmed) { parseInlineMarkdown(trimmed.drop(2)) },
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                    color = KevinColors.TextPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            else -> Text(
+                                text = remember(rawLine) { parseInlineMarkdown(rawLine) },
+                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                color = KevinColors.TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

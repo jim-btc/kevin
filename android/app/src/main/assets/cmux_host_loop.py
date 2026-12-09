@@ -1,0 +1,2465 @@
+import errno
+import fcntl
+import json
+import calendar
+import math
+import os
+import pwd
+import random
+import re
+import select
+import shlex
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+
+TIMING = {
+    "poll": 1.0 / 15,
+    "list": 1.0,
+    "renew": 1.0,
+    "heartbeat": 5.0,
+    "silence": 30.0,
+    "backoff": [0.5, 1.0, 2.0, 4.0, 8.0, 10.0],
+    "call": 5.0,
+    # A size renewed this recently is one cmux still knows, and a bare clear gives it back.
+    "fresh": 4.0,
+    "guard": [0.5, 1.0, 3.0, 10.0, 30.0],
+    "environments": 5.0,
+    # How long a launch file, which holds a terminal's environment, waits for that terminal's shell.
+    "launch": 120.0,
+    # How often the Helper's summaries are looked at, and how often a change to them alone is sent.
+    "summaries": 1.0,
+    "summary_gap": 2.0,
+    # How long to wait before asking cmux for its boot again, and how long it has to answer.
+    "boot_retry": 30.0,
+    "boot_call": 1.0,
+    # How often to re-walk git repository metadata for unchanged working directories.
+    "git_cache": 20.0,
+    "tree": 10.0,
+    "processes": 3.0,
+    "sweep": 60.0,
+    # How old the summaries file may be: the Helper keeps writing it while it runs.
+    "summary_age": 90.0,
+    # Raw wheel events, one SGR event a command, stay off until cmux is known not to queue them.
+    "raw_wheel": False,
+    # The least time between two wheel reservations on one surface, on any loop of this Mac.
+    "wheel_gap": 0.016,
+    # After a scroll or wheel the pane is replayed this often, for this long, and a boosted
+    # attachment sends a changed screen at most this often.
+    "boost_gap": 1.0 / 60,
+    "boost_for": 0.6,
+    "boost_emit": 0.02,
+}
+# What cmux answers when there is no longer a size to give back.
+GONE = ("not_found", "detached")
+# Commands that only give a size back. Doing one late harms nothing, and dropping one leaves
+# the Mac's pane small.
+RELEASES = ("detach", "clear_viewport")
+DEFAULT_SOCKET = "~/.local/state/cmux/cmux.sock"
+DEFAULT_STATE = "~/.cache/kevin-cmux"
+COMMAND_LIMIT = 4 * 1024 * 1024
+# Past this much unread output no further command is taken, so replies are never dropped.
+OUTPUT_LIMIT = 64 * 1024
+# The most one command scrolls. A unit moves a pane's own view three rows, the Mac's view with
+# it, or sends a program that reads the mouse three wheel events.
+SCROLL_LIMIT = 10
+# How many commands one turn of the loop takes before it polls.
+DISPATCH_TURN = 4
+# The modes in which a program reads the mouse. Without one, cmux turns a wheel into arrow keys on
+# an alternate screen, and moves the Mac's view on a normal one.
+MOUSE_MODES = (1000, 1002, 1003)
+# Every replay reads the rows a program is writing to, wherever the Mac has scrolled to, with as
+# much history above them as a plain replay gives.
+LIVE_SCREEN = {"anchor": "screen", "max_scrollback_rows": 240}
+INITIAL_SCROLLBACK_ROWS = 2000
+# What the Helper writes about each pane for the app to show beside its name.
+SUMMARY_LIMIT = 256 * 1024
+SUMMARY_KINDS = ("ask", "said", "prompt", "error")
+HELPER_STATUSES = ("blocked", "error", "working", "idle")
+AGY_SOURCES = ("agy", "antigravity")
+CMUX_WORKING_WORDS = (
+    "running", "waiting", "reading", "editing", "writing", "searching", "search", "grep",
+    "fetching", "web", "working",
+)
+SUMMARY_BYTES = 700
+SUMMARY_FORBIDDEN = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
+NAME = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
+IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
+SURFACE_VARIABLE = re.compile(
+    r"(?<!\S)CMUX_SURFACE_ID=([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})(?!\S)")
+EXIT_FLUSH_SECONDS = 1.0
+PS_COLUMNS = "pid=,pgid=,tpgid=,tty=,lstart=,comm="
+PS_ENVIRONMENTS = ("/bin/ps", "-axEww", "-o", "pid=,ppid=,tty=,command=")
+VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# One line that POSIX shells and fish read alike, so the login shell's PATH reaches the program.
+# The variable holds a file's path; the environment's values stay in the file.
+LAUNCH = "exec /bin/sh \"$KEVIN_LAUNCH\""
+# Others, csh among them, take no command beside their login flag.
+LOGIN_SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "fish")
+
+UUID = re.compile(r"[0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}\Z")
+
+# What the app calls a key, and what `surface.send_key` calls it.
+KEYS = {
+    "enter": "enter",
+    "escape": "escape",
+    "tab": "tab",
+    "space": "space",
+    "shift-tab": "shift+tab",
+    "shift-enter": "shift+enter",
+    "alt-enter": "alt+enter",
+    "backspace": "backspace",
+    "delete": "delete",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "home": "home",
+    "end": "end",
+    "page-up": "pageup",
+    "page-down": "pagedown",
+}
+# cmux presses a modified key only for these and the letters: no Home, End, Page or function keys.
+MODIFIABLE = (
+    "enter", "escape", "tab", "space", "backspace", "delete", "up", "down", "left", "right", "\\",
+) + tuple("abcdefghijklmnopqrstuvwxyz")
+MODIFIERS = {"ctrl", "shift", "alt"}
+# Typed as their bytes: cmux names no Ctrl-], and sends Ctrl-I and Ctrl-M as kitty sequences even
+# to a program that reads a legacy keyboard.
+TYPED_KEYS = {"ctrl-]": "\x1d", "ctrl-i": "\t", "ctrl-m": "\r"}
+
+# What this script does that an older one did not, named in the reply to `attach`. A reply to typed
+# input or a key names the screens out when it was sent (`after_seq`) only where `typed_fence` is here.
+FEATURES = ("typed_fence",)
+
+# cmux advances these for every capture, whether or not the screen changed.
+CAPTURE_COUNTERS = (
+    "render_revision",
+    "terminal_theme_revision",
+    "state_seq",
+    "applied_input_sequence",
+    "delta_base_render_revision",
+    "delta_base_history_rows",
+)
+
+GROUP_KEYS = ("id", "name", "is_collapsed", "is_pinned")
+WORKSPACE_KEYS = (
+    "id", "window_id", "title", "current_directory", "is_selected", "is_pinned", "group_id",
+    "has_unread", "unread_count", "preview", "preview_at", "last_activity_at",
+)
+TERMINAL_KEYS = (
+    "id", "title", "current_directory", "is_focused", "is_ready", "agent_source", "agent_state",
+)
+
+
+class Unavailable(Exception):
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+        self.detail = detail
+
+
+class Lost(Exception):
+    pass
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# Run after the profile, which can put other directories ahead of the wrappers cmux seeds into PATH
+# to follow its agents. Only a directory this user alone can write is trusted.
+SHIMS = r"""for _kevin_root in "$CMUX_CLAUDE_WRAPPER_SHIM_ROOT" "$CMUX_AGENT_COMMAND_SHIM_ROOT"; do
+  case $_kevin_root in /*) ;; *) continue ;; esac
+  [ -d "$_kevin_root" ] && [ ! -L "$_kevin_root" ] && [ -O "$_kevin_root" ] || continue
+  [ -z "$(/usr/bin/find "$_kevin_root" -prune \( -perm -020 -o -perm -002 \))" ] || continue
+  PATH="$_kevin_root:$PATH"
+done
+export PATH"""
+# cmux learns a pane's tty from its shell's prompt hooks, which a program started this way never runs.
+REPORT_TTY = r"""if [ -n "$CMUX_PANEL_ID" ] && [ -n "$CMUX_SOCKET_PATH" ] && _kevin_tty=$(/usr/bin/tty); then
+  printf 'report_tty %s --tab=%s --panel=%s\n' "${_kevin_tty##*/}" "$CMUX_TAB_ID" "$CMUX_PANEL_ID" |
+    /usr/bin/nc -U -w 1 "$CMUX_SOCKET_PATH" >/dev/null 2>&1 &
+fi"""
+
+
+def host_now():
+    """Seconds on a clock every process of this Mac shares and sleep does not stop."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+class State:
+    """What the loops of one Mac tell each other, in a directory only its user reads."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def prepare(self):
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+
+    def sweep(self, lifetime):
+        """Removes the launch files whose terminals never read them."""
+        try:
+            for name in os.listdir(self.directory):
+                path = os.path.join(self.directory, name)
+                if name.startswith("launch-") and os.stat(path).st_mtime < time.time() - lifetime:
+                    self.remove(path)
+        except OSError:
+            pass
+
+    def reserve_wheel(self, surface, gap):
+        """Takes the next wheel on `surface` for this loop, or refuses it. Under a lock that is never
+        waited for, the time of the last reservation is read and, if `gap` seconds have passed, this
+        one is written: so two loops of this Mac cannot both reserve inside the gap. The time is
+        written before the call that uses it, so an attempt whose answer is lost still counts. It
+        bounds when wheels are dispatched, not the order they reach cmux in. The file is one of a
+        few bytes a terminal and is never removed: removing it while another loop holds it open
+        would let a third loop lock a new file and bypass the stamp."""
+        path = os.path.join(self.directory, "wheel-" + surface)
+        try:
+            descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as error:
+            raise Failure("host_state", str(error))
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Failure("paced", "Another wheel is being reserved for this terminal")
+            now = host_now()
+            try:
+                last = float(os.read(descriptor, 64).decode("ascii", "replace") or "-1e9")
+            except (OSError, ValueError):
+                last = -1e9
+            # A time ahead of now is from before a restart of this Mac.
+            if 0 <= now - last < gap:
+                raise Failure("paced", "A wheel was sent to this terminal a moment ago")
+            try:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                os.ftruncate(descriptor, 0)
+                os.write(descriptor, repr(now).encode("ascii"))
+            except OSError as error:
+                raise Failure("host_state", str(error))
+        finally:
+            os.close(descriptor)
+
+    def create(self, text, prefix, suffix=""):
+        """A new 0600 file holding `text`."""
+        try:
+            descriptor, path = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=self.directory)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError as error:
+            raise Failure("host_state", str(error))
+        return path
+
+    def write(self, name, text):
+        path = self.create(text, "new-")
+        try:
+            os.replace(path, os.path.join(self.directory, name))
+        except OSError as error:
+            raise Failure("host_state", str(error))
+
+    def read(self, name):
+        try:
+            with open(os.path.join(self.directory, name), encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def remove(self, path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def discard(self, name):
+        self.remove(os.path.join(self.directory, name))
+
+    def names(self):
+        try:
+            return os.listdir(self.directory)
+        except OSError as error:
+            raise Failure("host_state", str(error))
+
+    def revoked(self, client, surface):
+        return self.read(revocation(client, surface)) is not None
+
+    def note_size(self, surface, participant):
+        """Kept until the size is known to be gone: only a viewer with one can be disconnected,
+        and any later exec can still ask cmux whether it was."""
+        self.write(size_record(surface, participant), "")
+
+    def forget_size(self, surface, participant):
+        self.discard(size_record(surface, participant))
+
+    def sizes(self, client, surface):
+        """The names this client may still size `surface` under."""
+        prefix = size_record(surface, participant_of(client, ""))
+        start = len(size_record(surface, ""))
+        # One client's name can begin another's, so what follows must be an attachment and no more.
+        return [
+            name[start:] for name in self.names()
+            if name.startswith(prefix) and IDENTIFIER.match(name[len(prefix):])]
+
+    def disconnected(self, client, surface, participant):
+        """The Mac disconnected a size this client made, which counts unless the user has
+        reopened the terminal since."""
+        if self.read(size_record(surface, participant)) is None:
+            return False
+        self.write(revocation(client, surface), "revoked")
+        self.forget_size(surface, participant)
+        return True
+
+    def reopen(self, client, surface):
+        for participant in self.sizes(client, surface):
+            self.forget_size(surface, participant)
+        self.discard(revocation(client, surface))
+
+
+def revocation(client, surface):
+    return "revoked-%s-%s" % (client, surface)
+
+
+def size_record(surface, participant):
+    return "sized-%s-%s" % (surface, participant)
+
+
+def connect_socket():
+    path = os.environ.get("CMUX_SOCKET_PATH") or os.path.expanduser(DEFAULT_SOCKET)
+    if os.stat(path).st_uid != os.getuid():
+        raise Unavailable("foreign_socket", "Another user owns " + path)
+    connection = socket.socket(socket.AF_UNIX)
+    connection.settimeout(TIMING["call"])
+    try:
+        connection.connect(path)
+    except OSError as error:
+        connection.close()
+        if error.errno is None:
+            raise OSError("%s: %s" % (error, path))
+        raise OSError(error.errno, error.strerror, path)
+    return connection, path
+
+
+def tty_name(value):
+    if not isinstance(value, str):
+        return None
+    name = value[5:] if value.startswith("/dev/") else value
+    return name if re.fullmatch(r"(?:tty[A-Za-z0-9]+|s[0-9]+|console)", name) else None
+
+
+def list_processes(ttys=None):
+    selection = ("-axo",)
+    if ttys is not None:
+        names = sorted(set(filter(None, map(tty_name, ttys))))
+        if not names:
+            return ""
+        selection = ("-t", ",".join(names), "-o")
+    completed = subprocess.run(
+        ("/bin/ps", *selection, PS_COLUMNS),
+        env=dict(os.environ, TZ="UTC", LC_ALL="C"), stdin=subprocess.DEVNULL,
+        capture_output=True, timeout=TIMING["call"], check=True)
+    return completed.stdout.decode("utf-8", "replace")
+
+
+def list_environments():
+    completed = subprocess.run(
+        PS_ENVIRONMENTS, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMING["call"], check=True)
+    return completed.stdout.decode("utf-8", "replace")
+
+
+def ttys_by_environment(table):
+    """The tty each surface's own processes are on: those with no ancestor inside the surface.
+
+    A multiplexer, `script` or a worker with a pty of its own hands the surface's id on to
+    processes on other ttys. Where two ttys still qualify, the surface gets neither.
+    """
+    processes = {}
+    for line in table.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            surfaces = frozenset(SURFACE_VARIABLE.findall(fields[3]))
+            processes[int(fields[0])] = (int(fields[1]), fields[2], surfaces)
+    found = {}
+    for parent, tty, surfaces in processes.values():
+        tty = tty_name(tty)
+        if not tty:
+            continue
+        # The whole line of parents: macOS withholds some programs' environments.
+        above, seen = parent, set()
+        while above in processes and above not in seen:
+            seen.add(above)
+            above, _, inherited = processes[above]
+            surfaces -= inherited
+        for surface in surfaces:
+            found.setdefault(surface, set()).add(tty)
+    return {surface: ttys.pop() for surface, ttys in found.items() if len(ttys) == 1}
+
+
+def helper_directory(environ, platform):
+    """Where the Host Helper keeps its files: Application Support on a Mac, whatever
+    `XDG_DATA_HOME` a login has."""
+    home = environ.get("HOME") or os.path.expanduser("~")
+    if platform == "darwin":
+        data = home + "/Library/Application Support"
+    else:
+        data = environ.get("XDG_DATA_HOME", "")
+        if not data.startswith("/"):
+            data = home + "/.local/share"
+    return data + "/kevin/host-helper"
+
+
+def sound_summary(entry):
+    """One pane's summary as the app takes it, or None. The text is another program's, so a
+    line of it is kept only when it is plain: one line, no control or direction characters."""
+    if not isinstance(entry, dict):
+        return None
+    kind, text, at = entry.get("k"), entry.get("text"), entry.get("at")
+    if kind not in SUMMARY_KINDS or not isinstance(text, str) or not text:
+        return None
+    try:
+        if len(text.encode("utf-8")) > SUMMARY_BYTES:
+            return None
+    except UnicodeEncodeError:
+        return None
+    if any(
+            unicodedata.category(each) in ("Cc", "Cs", "Zl", "Zp") or each in SUMMARY_FORBIDDEN
+            for each in text):
+        return None
+    # Whole milliseconds. Compared as they are: a huge one must not be turned into a float.
+    if type(at) is not int or not 0 <= at < 10 ** 14:
+        return None
+    return {"k": kind, "text": text, "at": at}
+
+
+def read_helper_panes(path, boot, parse_entry):
+    """What the Helper wrote about each pane of this cmux boot, and when it last kept the file. It
+    must be a file of this user that is no link, under its cap and of version 1, or nothing is
+    taken from it."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {}, None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > SUMMARY_LIMIT:
+            return {}, None
+        data = b""
+        while len(data) <= SUMMARY_LIMIT:
+            chunk = os.read(descriptor, SUMMARY_LIMIT + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return {}, None
+    finally:
+        os.close(descriptor)
+    if len(data) > SUMMARY_LIMIT:
+        return {}, None
+    try:
+        document = json.loads(data)
+    except (ValueError, RecursionError):
+        return {}, None
+    if not isinstance(document, dict) or type(document.get("v")) is not int or document["v"] != 1:
+        return {}, None
+    panes, wrote = document.get("panes"), document.get("wrote")
+    # Whole milliseconds, like each record's time, compared as integers.
+    if boot is None or document.get("boot") != boot or not isinstance(panes, dict):
+        return {}, None
+    if type(wrote) is not int or not 0 <= wrote < 10 ** 14:
+        return {}, None
+    found = {}
+    for surface, entry in panes.items():
+        if not isinstance(surface, str) or not UUID.match(surface) or not isinstance(entry, dict):
+            continue
+        parsed = parse_entry(entry)
+        if parsed is None:
+            continue
+        session = entry.get("session")
+        found[surface.upper()] = (parsed, session if isinstance(session, str) else None)
+    return found, wrote
+
+
+def read_summaries(path, boot):
+    return read_helper_panes(path, boot, sound_summary)
+
+
+def sound_status(entry):
+    status = entry.get("status")
+    return status if isinstance(status, str) and status in HELPER_STATUSES else None
+
+
+def read_statuses(path, boot):
+    return read_helper_panes(path, boot, sound_status)
+
+
+def is_agy_terminal(terminal):
+    source = terminal.get("agent_source")
+    if isinstance(source, str) and source.lower() in AGY_SOURCES:
+        return True
+    exe = terminal.get("foreground_executable")
+    return isinstance(exe, str) and os.path.basename(exe).lower() in AGY_SOURCES
+
+
+CMUX_ATTENTION_WORDS = (
+    "blocked", "awaiting approval", "waiting for input", "needs input",
+    "error", "failed", "rate limit", "auth error", "network error",
+)
+
+
+def is_cmux_working_state(state):
+    if not isinstance(state, str):
+        return False
+    words = [w for w in re.split(r"[^a-z]+", state.lower()) if w]
+    return bool(words) and words[0] in CMUX_WORKING_WORDS
+
+
+def is_cmux_attention_state(state):
+    if not isinstance(state, str):
+        return False
+    words = " ".join(w for w in re.split(r"[^a-z]+", state.lower()) if w)
+    if not words or is_cmux_working_state(state):
+        return False
+    return any(words == phrase or words.endswith(" " + phrase) for phrase in CMUX_ATTENTION_WORDS)
+
+
+def peek_boot(connect, timeout):
+    """The boot cmux reports to an event stream, or None. A stream with no `after_seq` replays
+    nothing, so its first line is the acknowledgement."""
+    try:
+        connection, _ = connect()
+    except (OSError, Unavailable):
+        return None
+    try:
+        request = {"id": "k-boot", "method": "events.stream",
+                   "params": {"names": ["kevin.boot"], "include_heartbeats": False}}
+        connection.settimeout(timeout)
+        connection.sendall(json.dumps(request).encode() + b"\n")
+        deadline = time.monotonic() + timeout
+        buffer = b""
+        while b"\n" not in buffer and len(buffer) < 65536:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            connection.settimeout(remaining)
+            data = connection.recv(65536)
+            if not data:
+                return None
+            buffer += data
+        frame = json.loads(buffer.split(b"\n", 1)[0])
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        connection.close()
+    boot = frame.get("boot_id") if isinstance(frame, dict) and frame.get("type") == "ack" else None
+    return boot if isinstance(boot, str) and 0 < len(boot) <= 128 else None
+
+
+AGENT_OUTPUT_PROGRAMS = frozenset({
+    "pi", "omp", "oh-my-pi", "oh_my_pi",
+    "agy", "antigravity",
+    "grok", "droid", "cursor", "cursor-agent",
+    "opencode", "amp", "devin", "gemini", "kiro", "kiro-cli",
+    "hermes", "hermes-agent",
+})
+
+
+def pane_output_at(terminal, born):
+    """A macOS PTY slave's mtime is its last output. Reading its input changes atime."""
+    source = terminal.get("agent_source")
+    program = source.lower() if isinstance(source, str) and source else os.path.basename(
+        terminal.get("foreground_executable") or "").lower()
+    tty = terminal.get("tty")
+    if (program not in AGENT_OUTPUT_PROGRAMS or not terminal["is_ready"]
+            or not born or not tty or not re.fullmatch(r"ttys[0-9]+", tty)):
+        return None
+    try:
+        info = os.lstat("/dev/" + tty)
+        # ps reports process birth to the second. Writes inside that second
+        # cannot be distinguished from the previous tenant's last write.
+        after_birth = calendar.timegm(time.strptime(born, "%a %b %d %H:%M:%S %Y")) + 1
+    except (OSError, ValueError, OverflowError):
+        return None
+    if info.st_uid == os.getuid() and stat.S_ISCHR(info.st_mode) and info.st_mtime_ns >= after_birth * 10**9:
+        return info.st_mtime_ns // 1_000_000
+    return None
+
+
+def summarized(inventory):
+    return {
+        terminal["id"] for workspace in inventory["workspaces"] for terminal in workspace["terminals"]
+        if "summary" in terminal}
+
+
+def without_summaries(inventory):
+    return dict(inventory, workspaces=[
+        dict(workspace, terminals=[{k: v for k, v in terminal.items() if k not in ("summary", "output_at_ms")}
+                                   for terminal in workspace["terminals"]])
+        for workspace in inventory["workspaces"]])
+
+
+def replay_of(surface, **sizing):
+    return dict(LIVE_SCREEN, surface_id=surface, **sizing)
+
+
+def restore(call, surface, participant, fresh=False, reset_policy=False):
+    """Gives a pane back the size cmux holds for `participant`, or held and let lapse.
+
+    Clearing a name cmux has forgotten changes nothing, so one not renewed lately is named
+    again first, at the size the pane has now: nothing moves if cmux already gave it back.
+    """
+    if reset_policy:
+        try:
+            call("terminal.size_counts.set", {
+                "surface_id": surface,
+                "participant_id": "mobile:" + participant,
+                "counts": None,
+            })
+        except Failure:
+            pass
+        try:
+            call("terminal.size_policy.set", {"surface_id": surface, "policy": {"mode": "smallest"}})
+        except Failure:
+            pass
+    if not fresh:
+        # Refused for a viewer the Mac disconnected, which must not be sized again.
+        call("mobile.terminal.viewport", {"surface_id": surface, "client_id": participant})
+        reply = call("mobile.terminal.replay", replay_of(surface))
+        grid = reply.get("render_grid") or reply
+        try:
+            call("mobile.terminal.replay", replay_of(
+                surface, client_id=participant,
+                viewport_columns=grid.get("columns") or 80, viewport_rows=grid.get("rows") or 24))
+        except Failure as error:
+            # Refused while the pane resizes, with the size taken all the same.
+            if error.code != "viewport_transition":
+                raise
+    call("mobile.terminal.viewport", {"surface_id": surface, "client_id": participant, "clear": True})
+
+
+def watch(lines, connect, timing, state, client):
+    """Finishes for a loop whose end of the pipe closed: gives back the sizes it still held and
+    removes the launch files nobody read.
+
+    Something has to outlive a loop that is killed or cannot reach cmux as it leaves.
+    """
+    held, policy_held, launched = set(), set(), {}
+    for line in lines:
+        entry = json.loads(line)
+        if "hold" in entry:
+            held.add(tuple(entry["hold"]))
+        elif "drop" in entry:
+            held.discard(tuple(entry["drop"]))
+        elif "hold_policy" in entry:
+            policy_held.add(tuple(entry["hold_policy"]))
+        elif "drop_policy" in entry:
+            policy_held.discard(tuple(entry["drop_policy"]))
+        else:
+            launched[entry["launch"]] = time.monotonic()
+    give_back_held(held, connect, timing, state, client, policy_held=policy_held)
+    for path, since in launched.items():
+        time.sleep(max(0.0, since + timing["launch"] - time.monotonic()))
+        state.remove(path)
+
+
+def give_back_held(held, connect, timing, state, client, policy_held=None):
+    policy_held = set(policy_held) if policy_held else set()
+    for delay in timing["guard"]:
+        if not held:
+            return
+        # Long enough for cmux to finish whatever the loop last asked of it.
+        time.sleep(delay)
+        try:
+            connection, _ = connect()
+        except (OSError, Unavailable):
+            continue
+        cmux = Cmux(connection, timing["call"])
+        for key in list(held):
+            try:
+                restore(cmux.call, *key, reset_policy=(key in policy_held))
+            except Failure as error:
+                if error.code not in GONE:
+                    continue
+                if error.code == "detached":
+                    try:
+                        state.disconnected(client, *key)
+                    except Failure:
+                        continue
+            except (Lost, Unavailable):
+                break
+            state.forget_size(*key)
+            held.discard(key)
+            policy_held.discard(key)
+        cmux.close()
+
+
+def foreground_by_tty(table):
+    """Each terminal's foreground group, named by its leader or its lowest surviving member."""
+    found = {}
+    for line in table.splitlines():
+        fields = line.split(None, 9)
+        if len(fields) != 10 or fields[1] != fields[2] or not fields[0].isdigit():
+            continue
+        pid, group, _, tty = fields[:4]
+        candidate = (pid != group, int(pid), fields[9], " ".join(fields[4:9]))
+        if tty not in found or candidate < found[tty]:
+            found[tty] = candidate
+    return {tty: (pid, command, born) for tty, (_, pid, command, born) in found.items()}
+
+
+def ttys_of(tree):
+    """The terminals whose shell has told cmux its tty."""
+    found = {}
+    for window in tree.get("windows") or []:
+        for workspace in window.get("workspaces") or []:
+            for pane in workspace.get("panes") or []:
+                for surface in pane.get("surfaces") or []:
+                    tty = tty_name(surface.get("tty"))
+                    if tty:
+                        found[surface.get("id")] = tty
+    return found
+
+
+class Cmux:
+    def __init__(self, connection, timeout):
+        self.connection = connection
+        self.timeout = timeout
+        self.buffer = b""
+        self.count = 0
+
+    def call(self, method, params):
+        self.count += 1
+        identifier = "k%d" % self.count
+        request = {"id": identifier, "method": method, "params": params}
+        data = json.dumps(request, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+        deadline = time.monotonic() + self.timeout
+        try:
+            self.connection.settimeout(self.timeout)
+            self.connection.sendall(data)
+        except OSError as error:
+            # A refusing cmux may have written why before it closed.
+            self._reply(identifier, deadline)
+            raise Lost(str(error))
+        return self._reply(identifier, deadline)
+
+    def _reply(self, identifier, deadline):
+        while True:
+            line = self._line(deadline)
+            if line.startswith(b"ERROR:"):
+                text = line.decode("utf-8", "replace")
+                reason = "auth_required" if "Authentication" in text else "refused"
+                raise Unavailable(reason, text)
+            try:
+                reply = json.loads(line)
+                if reply.get("id") != identifier:
+                    continue
+                if reply.get("ok") is True:
+                    return reply.get("result") or {}
+                error = reply.get("error") or {}
+                code = str(error.get("code") or "error")
+                message = str(error.get("message") or "")
+            except (ValueError, AttributeError) as error:
+                raise Lost("cmux sent an unreadable reply: %s" % error)
+            if code == "auth_required":
+                raise Unavailable(code, message)
+            raise Failure(code, message)
+
+    def _line(self, deadline):
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Lost("cmux did not answer in time")
+            try:
+                self.connection.settimeout(remaining)
+                data = self.connection.recv(65536)
+            except OSError as error:
+                raise Lost(str(error) or "cmux did not answer in time")
+            if not data:
+                raise Lost("cmux closed the connection")
+            self.buffer += data
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        return line
+
+    def close(self):
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+
+class Output:
+    """Standard output that never blocks, so a stalled SSH channel stops the polling instead."""
+
+    def __init__(self, descriptor):
+        self.descriptor = descriptor
+        self.buffer = bytearray()
+        self.broken = False
+        os.set_blocking(descriptor, False)
+
+    def emit(self, event):
+        line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        self.buffer += line.encode("utf-8", "replace") + b"\n"
+        self.flush()
+
+    def flush(self):
+        """Writes what the reader will take now, and says whether it took any."""
+        taken = False
+        while self.buffer and not self.broken:
+            try:
+                count = os.write(self.descriptor, self.buffer)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.broken = True
+                break
+            del self.buffer[:count]
+            taken = True
+        return taken
+
+    def drain(self, seconds):
+        deadline = time.monotonic() + seconds
+        while self.buffer and not self.broken and time.monotonic() < deadline:
+            select.select([], [self.descriptor], [], max(0.0, deadline - time.monotonic()))
+            self.flush()
+
+
+class Attachment:
+    """One viewer's hold on one terminal. Its identity is also the name it sizes the pane under."""
+
+    def __init__(self, surface, client):
+        self.surface = surface
+        self.identifier = uuid.uuid4().hex
+        self.participant = participant_of(client, self.identifier)
+        self.poll_at = 0.0
+        self.check_at = 0.0
+        self.painted = None
+        self.paint_revision = None
+        self.backfill = True
+        # How many screens this attachment has been sent.
+        self.screens = 0
+        # The size this viewer wants, and whether it is renewing it.
+        self.size = None
+        self.asserting = False
+        self.policy_set = False
+        self.size_changed_at = 0.0
+        self.renew_at = 0.0
+        self.last_alt_size = None
+        self.nudge_target = None
+        self.nudge_restore_at = None
+        self.nudge_deadline = 0.0
+        # Polled faster until then, and a changed screen held back until `emit_at` is sent then.
+        self.boost_until = 0.0
+        self.emitted_at = -math.inf
+        # A settle's screen is sent whatever else says.
+        self.forced = False
+        # Wire delta caches (reset per attachment).
+        self.wire_theme = None
+        self.wire_modes = None
+        self.wire_scrollback = None
+        self.wire_meta = None
+        self.wire_rows = None
+
+
+def participant_of(client, identifier):
+    return "kevin-%s-%s" % (client, identifier)
+
+
+def cmux_key(name):
+    """cmux's name for a key, such as `ctrl-shift-up`, or None when it cannot press it."""
+    if name in KEYS:
+        return KEYS[name]
+    *held, key = name.split("-")
+    if held and key in MODIFIABLE and len(set(held)) == len(held) and set(held) <= MODIFIERS:
+        return "+".join(held + [key])
+    return None
+
+
+def uuid_of(command, key):
+    value = command.get(key)
+    if not isinstance(value, str) or not UUID.match(value):
+        raise Failure("invalid", key + " must be a UUID")
+    return value
+
+
+def identifier_of(command):
+    value = command.get("attachment")
+    if not isinstance(value, str) or not IDENTIFIER.match(value):
+        raise Failure("invalid", "attachment must name an attachment")
+    return value
+
+
+def text_of(value):
+    return isinstance(value, str) and "\0" not in value
+
+
+def launch_of(command, state, for_workspace=False):
+    """The `surface.create` or `workspace.create` fields that start a terminal with its program,
+    in one request, and the file that carries them, if any."""
+    cwd = command.get("cwd")
+    arguments = command.get("argv", [])
+    environment = command.get("env", {})
+    if cwd is not None and not (text_of(cwd) and cwd):
+        raise Failure("invalid", "cwd must be a path")
+    if not isinstance(arguments, list) or not all(map(text_of, arguments)):
+        raise Failure("invalid", "argv must be a list of strings")
+    if not isinstance(environment, dict) or not all(
+            VARIABLE.match(name) and text_of(value) for name, value in environment.items()):
+        raise Failure("invalid", "env must map variable names to strings")
+    if for_workspace:
+        fields = {"focus": False, "eager_load_terminal": True}
+        if cwd is not None:
+            fields["cwd"] = cwd
+    else:
+        fields = {} if cwd is None else {"working_directory": cwd}
+    if not arguments and not environment:
+        return fields, None
+    shell = pwd.getpwuid(os.getuid()).pw_shell or "/bin/zsh"
+    starter = shell if os.path.basename(shell) in LOGIN_SHELLS else "/bin/zsh"
+    script = ["unset KEVIN_LAUNCH", 'rm -f -- "$0"']
+    script += ["export %s=%s" % (name, shlex.quote(value)) for name, value in sorted(environment.items())]
+    script += [SHIMS, REPORT_TTY]
+    script.append("exec " + " ".join(map(shlex.quote, arguments or [shell, "-l"])))
+    path = state.create("\n".join(script) + "\n", "launch-", ".sh")
+    if for_workspace:
+        # cmux's `workspace.create` ignores `startup_environment`; pass the launch file directly.
+        fields["initial_command"] = "%s -lic %s" % (
+            shlex.quote(starter), shlex.quote("exec /bin/sh " + shlex.quote(path)))
+    else:
+        fields["initial_command"] = "%s -lic %s" % (shlex.quote(starter), shlex.quote(LAUNCH))
+        fields["startup_environment"] = {"KEVIN_LAUNCH": path}
+    return fields, path
+
+
+def resolve_git_repo(cwd):
+    """Walk up from cwd to find the enclosing git checkout or linked worktree."""
+    if not cwd:
+        return None
+    expanded = os.path.expanduser(cwd)
+    if not os.path.isabs(expanded):
+        return None
+    cur = os.path.abspath(expanded)
+    for _ in range(64):
+        dotgit = os.path.join(cur, ".git")
+        try:
+            st = os.lstat(dotgit)
+        except OSError:
+            st = None
+        if st is not None:
+            if stat.S_ISDIR(st.st_mode):
+                return {
+                    "repo_name": os.path.basename(cur) or cur,
+                    "repo_root": cur,
+                    "checkout_path": cur,
+                    "is_linked_worktree": False,
+                }
+            if stat.S_ISREG(st.st_mode):
+                return parse_gitdir_file(dotgit, cur)
+            return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def parse_gitdir_file(dotgit_path, checkout_path):
+    try:
+        with open(dotgit_path, "rb") as handle:
+            raw = handle.read(4096)
+    except OSError:
+        return None
+    lines = raw.splitlines()
+    first = lines[0].decode("utf-8", errors="replace").strip() if lines else ""
+    if not first.lower().startswith("gitdir:"):
+        return None
+    target = first[len("gitdir:"):].strip()
+    if not target:
+        return None
+    if not os.path.isabs(target):
+        target = os.path.normpath(os.path.join(checkout_path, target))
+    else:
+        target = os.path.normpath(target)
+    repo_root = None
+    is_worktree = False
+    try:
+        with open(os.path.join(target, "commondir"), "rb") as handle:
+            rel = handle.read(4096).decode("utf-8", errors="replace").strip()
+        if rel:
+            common_git = rel if os.path.isabs(rel) else os.path.normpath(os.path.join(target, rel))
+            if os.path.basename(common_git) == ".git":
+                repo_root = os.path.dirname(common_git)
+                is_worktree = repo_root != checkout_path
+    except OSError:
+        pass
+    if repo_root is None:
+        marker = os.sep + ".git" + os.sep + "worktrees" + os.sep
+        if marker in target:
+            repo_root = target.split(marker, 1)[0] or "/"
+            is_worktree = True
+        else:
+            repo_root = checkout_path
+    return {
+        "repo_name": os.path.basename(repo_root) or repo_root,
+        "repo_root": repo_root,
+        "checkout_path": checkout_path,
+        "is_linked_worktree": is_worktree,
+    }
+
+
+def pick(value, keys):
+    return {key: value.get(key) for key in keys}
+
+
+def inventory_of(listing):
+    return {
+        "groups": [pick(group, GROUP_KEYS) for group in listing.get("groups") or []],
+        "workspaces": [
+            dict(
+                pick(workspace, WORKSPACE_KEYS),
+                terminals=[pick(terminal, TERMINAL_KEYS) for terminal in workspace.get("terminals") or []])
+            for workspace in listing.get("workspaces") or []
+        ],
+    }
+
+
+def surfaces_of(inventory):
+    return {
+        terminal["id"]: workspace["id"]
+        for workspace in inventory["workspaces"]
+        for terminal in workspace["terminals"]
+    }
+
+
+class Loop:
+    def __init__(
+            self, connect, processes, environments, client, timing, output, state, first_generation,
+            helper_dir=None):
+        self.connector = connect
+        self.helper_dir = helper_dir
+        self.boot = None
+        self.boot_retry_at = -math.inf
+        self.summaries = {}
+        self.summaries_stamp = None
+        self.summaries_checked_at = -math.inf
+        self.summaries_wrote = None
+        # Per terminal: its foreground process and the line it had then, and whether it has since
+        # changed under that line.
+        self.occupants = {}
+        self.statuses = {}
+        self.statuses_stamp = None
+        self.statuses_checked_at = -math.inf
+        self.statuses_wrote = None
+        self.status_occupants = {}
+        self.git_repos = {}
+        self.summary_sent_at = -math.inf
+        self.missing_ttys = {}
+        self.process_ttys = set()
+        self.processes = processes or self.read_active_processes
+        self.environments = environments
+        self.environment_ttys = {}
+        self.environments_at = 0.0
+        # The sizes cmux may still apply, as (surface, participant): when last renewed, and the
+        # pipe to the process that gives them back should this one not.
+        self.held = {}
+        self.policy_held = set()
+        self.guard = None
+        self.client = client
+        self.timing = timing
+        self.output = output
+        self.state = state
+        self.execution = uuid.uuid4().hex
+        self.marker_at = 0.0
+        self.sweep_at = time.monotonic() + timing["sweep"]
+        self.cmux = None
+        # Unlike any other exec's, so a command meant for one never matches another.
+        self.generation = random.getrandbits(40) if first_generation is None else first_generation
+        self.attached = {}
+        self.listed = {}
+        self.inventory = None
+        self.list_at = 0.0
+        self.retry_at = 0.0
+        self.failures = 0
+        self.reported = None
+        self.heard_at = time.monotonic()
+        self.alive_at = self.heard_at + timing["heartbeat"]
+        self.pending = b""
+        self.stopping = False
+        self.deadline = 0.0
+        self.commands = {
+            "refresh": self.refresh_requested,
+            "attach": self.attach,
+            "detach": self.detach,
+            "input": self.input,
+            "key": self.key,
+            "settle": self.settle,
+            "scroll": self.scroll,
+            "click": self.click,
+            "wheel": self.wheel,
+            "viewport": self.viewport,
+            "clear_viewport": self.clear_viewport,
+            "create_terminal": self.create_terminal,
+            "create_workspace": self.create_workspace,
+            "close": self.close_target,
+        }
+
+    def claim_execution(self):
+        """Makes this the one exec of its client that may act."""
+        self.state.prepare()
+        self.state.sweep(self.timing["launch"])
+        self.state.write("exec-" + self.client, self.execution)
+
+    def superseded(self):
+        return self.state.read("exec-" + self.client) not in (None, self.execution)
+
+    def emit(self, kind, **fields):
+        self.output.emit(dict(t=kind, **fields))
+
+    def event(self, kind, **fields):
+        self.emit(kind, gen=self.generation, **fields)
+
+    def connect(self):
+        cmux = None
+        try:
+            connection, path = self.connector()
+            cmux = Cmux(connection, self.timing["call"])
+            listing = cmux.call("mobile.workspace.list", {})
+        except Unavailable as error:
+            self.unavailable(error.reason, error.detail, cmux)
+        except OSError as error:
+            stopped = error.errno in (errno.ENOENT, errno.ECONNREFUSED)
+            self.unavailable("not_running" if stopped else "socket_error", str(error), cmux)
+        except (Lost, Failure) as error:
+            self.unavailable("socket_error", str(error), cmux)
+        else:
+            self.cmux = cmux
+            self.generation += 1
+            self.failures = 0
+            self.reported = None
+            self.inventory = None
+            self.tree_ttys, self.tree_at = {}, 0.0
+            self.front, self.processes_at = {}, 0.0
+            self.environment_ttys.clear()
+            self.missing_ttys.clear()
+            self.environments_at = 0.0
+            self.boot, self.boot_retry_at = None, -math.inf
+            self.summaries, self.summaries_stamp, self.summaries_checked_at = {}, None, -math.inf
+            self.summaries_wrote, self.occupants = None, {}
+            self.statuses, self.statuses_stamp, self.statuses_checked_at = {}, None, -math.inf
+            self.statuses_wrote, self.status_occupants = None, {}
+            self.event("connected", socket=path, now=host_now())
+            self.publish(listing)
+            # What an earlier link left sized.
+            self.give_back_all(except_attached=True)
+
+    def unavailable(self, reason, detail, cmux):
+        if cmux:
+            cmux.close()
+        if (reason, detail) != self.reported:
+            self.reported = (reason, detail)
+            self.emit("unavailable", reason=reason, detail=detail)
+        self.back_off()
+
+    def back_off(self):
+        delays = self.timing["backoff"]
+        self.retry_at = time.monotonic() + delays[min(self.failures, len(delays) - 1)]
+        self.failures += 1
+
+    def disconnect(self):
+        for surface in list(self.attached):
+            self.drop(surface, "disconnected")
+        self.cmux.close()
+        self.cmux = None
+        self.listed = {}
+        self.back_off()
+
+    def require_cmux(self):
+        if self.cmux is None:
+            raise Failure("disconnected", "cmux is not connected")
+
+    def call(self, method, params):
+        self.require_cmux()
+        try:
+            return self.cmux.call(method, params)
+        except Unavailable as error:
+            self.disconnect()
+            self.unavailable(error.reason, error.detail, None)
+            raise Failure("disconnected", error.detail)
+        except Lost as error:
+            self.disconnect()
+            raise Failure("unknown_delivery", str(error))
+
+    def drop(self, surface, reason):
+        attachment = self.attached.pop(surface, None)
+        if attachment:
+            # cmux dropped the size with the pane.
+            if reason == "closed":
+                self.unhold((surface, attachment.participant))
+            self.event("detached", surface_id=surface, attachment=attachment.identifier, reason=reason)
+        return attachment
+
+    def revoke(self, surface, participant):
+        """Ends this client's hold on a terminal the Mac disconnected it from."""
+        if self.superseded():
+            # The user may have reopened since. The record stays for the loop that replaced
+            # this one, which asks cmux about it.
+            self.stopping = True
+            self.drop(surface, "revoked")
+            return
+        try:
+            self.state.write(revocation(self.client, surface), "revoked")
+        except Failure:
+            pass  # The size's record stays, so the next attach asks cmux again.
+        else:
+            self.unhold((surface, participant))
+        attachment = self.drop(surface, "revoked")
+        if attachment and attachment.participant != participant:
+            self.release(attachment)
+
+    def disconnected_size(self, surface, participant):
+        """cmux said `detached` of a size, which a reopen since then makes old news."""
+        if self.state.read(size_record(surface, participant)) is None:
+            self.unhold((surface, participant))
+        else:
+            self.revoke(surface, participant)
+
+    def environment_ttys_for(self, missing, claimed):
+        """cmux learns a tty from a shell's prompt; the pane's processes show it sooner.
+
+        This is an inference from their environments, and `claimed` ttys are another surface's.
+        """
+        unresolved = [surface for surface in missing if surface not in self.environment_ttys]
+        if unresolved and time.monotonic() >= self.environments_at:
+            self.environments_at = time.monotonic() + self.timing["environments"]
+            try:
+                found = ttys_by_environment(self.environments())
+            except (OSError, subprocess.SubprocessError):
+                found = {}
+            self.environment_ttys.update(
+                (surface, found[surface]) for surface in unresolved
+                if surface in found and found[surface] not in self.missing_ttys)
+        guesses = {s: self.environment_ttys[s] for s in missing if s in self.environment_ttys}
+        return {
+            surface: tty for surface, tty in guesses.items()
+            if tty not in claimed and list(guesses.values()).count(tty) == 1}
+
+    def read_active_processes(self):
+        try:
+            return list_processes(self.process_ttys)
+        except subprocess.CalledProcessError:
+            # Darwin refuses the entire -t list if one PTY closed since discovery.
+            # The unscoped snapshot still contains the processes on surviving PTYs.
+            table = list_processes()
+            missing = self.process_ttys.copy()
+            for line in table.splitlines():
+                fields = line.split(None, 4)
+                if len(fields) >= 4:
+                    missing.discard(fields[3])
+            if missing:
+                retry_at = time.monotonic() + self.timing["tree"]
+                self.missing_ttys.update((tty, retry_at) for tty in missing)
+                self.tree_ttys = {s: tty for s, tty in self.tree_ttys.items() if tty not in missing}
+                self.environment_ttys = {s: tty for s, tty in self.environment_ttys.items() if tty not in missing}
+                self.tree_at = self.environments_at = 0.0
+            return table
+
+    def foregrounds(self, surfaces, started):
+        now = time.monotonic()
+        if (surfaces.keys() != self.listed.keys() or now >= self.tree_at
+                or any(s not in self.tree_ttys and s not in self.environment_ttys for s in started)):
+            try:
+                self.tree_ttys = ttys_of(self.call("system.tree", {"all_windows": True}))
+            except Failure:
+                if self.cmux is None:
+                    return {}
+                self.tree_ttys = {}
+            self.tree_at = now + self.timing["tree"]
+        self.missing_ttys = {tty: until for tty, until in self.missing_ttys.items() if now < until}
+        ttys = {s: tty for s, tty in self.tree_ttys.items() if s in surfaces and tty not in self.missing_ttys}
+        self.environment_ttys = {s: tty for s, tty in self.environment_ttys.items() if s in surfaces}
+        missing = [s for s in started if s not in ttys]
+        ttys.update(self.environment_ttys_for(missing, set(ttys.values())))
+        active = set(ttys.values())
+        if active != self.process_ttys or now >= self.processes_at:
+            self.process_ttys = active
+            self.processes_at = now + self.timing["processes"]
+            try:
+                self.front = foreground_by_tty(self.processes()) if active else {}
+            except (OSError, subprocess.SubprocessError):
+                self.front = {}
+        return {surface: (tty,) + self.front.get(tty, (None, None, None)) for surface, tty in ttys.items()
+                if self.tree_ttys.get(surface) == tty or self.environment_ttys.get(surface) == tty}
+
+    def current_boot(self):
+        """cmux's boot, asked once a connection, and again only now and then after a refusal."""
+        if self.boot is None and time.monotonic() >= self.boot_retry_at:
+            self.boot = peek_boot(self.connector, self.timing["boot_call"])
+            if self.boot is None:
+                self.boot_retry_at = time.monotonic() + self.timing["boot_retry"]
+        return self.boot
+
+    def refresh_helper_file(self, filename, reader, items_attr, stamp_attr, checked_attr, wrote_attr):
+        """Reads a Helper file when changed, at most once per `summaries` interval."""
+        if self.helper_dir is None or time.monotonic() < getattr(self, checked_attr) + self.timing["summaries"]:
+            return
+        setattr(self, checked_attr, time.monotonic())
+        path = os.path.join(self.helper_dir, "cmux", filename)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            setattr(self, items_attr, {})
+            setattr(self, stamp_attr, None)
+            return
+        boot = self.current_boot()
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size, boot)
+        if boot is None:
+            setattr(self, items_attr, {})
+            setattr(self, stamp_attr, None)
+        elif stamp != getattr(self, stamp_attr):
+            (items, wrote) = reader(path, boot)
+            setattr(self, items_attr, items)
+            setattr(self, wrote_attr, wrote)
+            setattr(self, stamp_attr, stamp)
+        wrote = getattr(self, wrote_attr)
+        if wrote is None or not -5000 <= int(time.time() * 1000) - wrote <= int(
+                self.timing["summary_age"] * 1000):
+            setattr(self, items_attr, {})
+
+    def refresh_summaries(self):
+        """Reads the Helper's summaries and statuses when changed, at most once a second."""
+        self.refresh_helper_file(
+            "summaries.json", read_summaries, "summaries", "summaries_stamp",
+            "summaries_checked_at", "summaries_wrote")
+        self.refresh_helper_file(
+            "statuses.json", read_statuses, "statuses", "statuses_stamp",
+            "statuses_checked_at", "statuses_wrote")
+
+    def occupied_from(self, table, occupants, terminal, stamp_of):
+        key = terminal["id"].upper()
+        found = table.get(key)
+        if found is None:
+            occupants.pop(key, None)
+            return None
+        value, session = found
+        content = stamp_of(value, session)
+        pid = terminal.get("foreground_pid")
+        held = occupants.get(key)
+        if held is None or held[1] != content:
+            held = (pid, content, False)
+        elif pid is not None and held[0] is None:
+            held = (pid, content, held[2])
+        elif pid is not None and pid != held[0]:
+            held = (pid, content, True)
+        occupants[key] = held
+        return None if held[2] else value
+
+    def occupied(self, terminal):
+        """The line for a terminal, unless another program has taken over its pane since the Helper
+        wrote it: the Helper learns of that a moment later, and until its words change the old
+        line is not about the new program."""
+        return self.occupied_from(self.summaries, self.occupants, terminal, lambda value, session: (session, value["at"]))
+
+    def occupied_status(self, terminal):
+        return self.occupied_from(self.statuses, self.status_occupants, terminal, lambda value, session: (session, value))
+
+    def git_repo_for(self, cwd):
+        if not cwd:
+            return None
+        now = time.monotonic()
+        cached = self.git_repos.get(cwd)
+        if cached and now < cached[0]:
+            return cached[1]
+        path = os.path.expanduser(cwd)
+        info = resolve_git_repo(path) if os.path.isabs(path) and os.path.isdir(path) else None
+        if len(self.git_repos) >= 256:
+            self.git_repos.clear()
+        self.git_repos[cwd] = (now + self.timing["git_cache"], info)
+        return info
+
+    def publish(self, listing):
+        inventory = inventory_of(listing)
+        started = [t["id"] for w in inventory["workspaces"] for t in w["terminals"] if t["is_ready"]]
+        found = self.foregrounds(surfaces_of(inventory), started)
+        if self.cmux is None:
+            return
+        self.refresh_summaries()
+        for workspace in inventory["workspaces"]:
+            workspace_dir = workspace.get("current_directory")
+            for terminal in workspace["terminals"]:
+                tty, pid, command, born = found.get(terminal["id"], (None, None, None, None))
+                terminal.update(tty=tty, foreground_pid=pid, foreground_executable=command)
+                repo_info = self.git_repo_for(terminal.get("current_directory") or workspace_dir)
+                if repo_info is not None:
+                    terminal.update(repo_info)
+                summary = self.occupied(terminal)
+                if summary is not None:
+                    terminal["summary"] = summary
+                else:
+                    output_at = pane_output_at(terminal, born)
+                    if output_at is not None:
+                        terminal["output_at_ms"] = output_at
+                helper_status = self.occupied_status(terminal)
+                if helper_status in ("blocked", "error"):
+                    terminal["agent_state"] = helper_status
+                elif (helper_status == "working"
+                      and not is_cmux_working_state(terminal.get("agent_state"))
+                      and not is_cmux_attention_state(terminal.get("agent_state"))):
+                    terminal["agent_state"] = "working"
+                elif (helper_status == "idle" and is_agy_terminal(terminal)
+                      and is_cmux_working_state(terminal.get("agent_state"))):
+                    terminal["agent_state"] = "idle"
+                elif summary is not None and summary.get("k") == "ask" and terminal.get("agent_state") not in (
+                        "blocked", "error", "failed"):
+                    terminal["agent_state"] = "blocked"
+        self.list_at = time.monotonic() + self.timing["list"]
+        self.listed = surfaces_of(inventory)
+        if inventory != self.inventory:
+            # A summary changing alone is not worth a screenful of rows more than once in a while.
+            only_summaries = self.inventory is not None and without_summaries(inventory) == without_summaries(
+                self.inventory)
+            # What was gained or is no longer to be shown goes at once.
+            summary_changed = self.inventory is not None and summarized(self.inventory) != summarized(inventory)
+            if not only_summaries or summary_changed or time.monotonic() >= self.summary_sent_at + self.timing["summary_gap"]:
+                if only_summaries:
+                    self.summary_sent_at = time.monotonic()
+                previous = self.inventory
+                self.inventory = inventory
+                wheel = bool(self.timing["raw_wheel"])
+                if (previous is not None
+                        and len(inventory["workspaces"]) > 1
+                        and inventory["groups"] == previous["groups"]):
+                    prev_by_id = {w["id"]: w for w in previous["workspaces"]}
+                    changed_ws = [w for w in inventory["workspaces"] if prev_by_id.get(w["id"]) != w]
+                    if 0 < len(changed_ws) * 2 <= len(inventory["workspaces"]):
+                        self.event(
+                            "inventory",
+                            wheel=wheel, attach_viewport=True,
+                            delta=True,
+                            workspace_ids=[w["id"] for w in inventory["workspaces"]],
+                            workspaces=changed_ws,
+                        )
+                    else:
+                        self.event("inventory", wheel=wheel, attach_viewport=True, **inventory)
+                else:
+                    self.event("inventory", wheel=wheel, attach_viewport=True, **inventory)
+        for surface in [s for s in self.attached if s not in self.listed]:
+            self.drop(surface, "closed")
+
+    def refresh_requested(self, command):
+        listing = self.inquire("mobile.workspace.list", {})
+        self.inventory = None
+        self.tree_at = self.processes_at = 0.0
+        self.publish(listing)
+        self.require_cmux()
+        return {}
+
+    def refresh(self):
+        self.list_at = time.monotonic() + self.timing["list"]
+        try:
+            listing = self.call("mobile.workspace.list", {})
+        except Failure:
+            return
+        self.publish(listing)
+
+    def inquire(self, method, params):
+        """A request that changes nothing, so that losing it means nothing was done."""
+        try:
+            return self.call(method, params)
+        except Failure as error:
+            if error.code == "unknown_delivery":
+                raise Failure("disconnected", error.message)
+            raise
+
+    def ask(self, surface, participant):
+        """Asks cmux whether the Mac disconnected this viewer, by a request that changes nothing.
+
+        The control socket refuses a disconnected viewer here and on a clear only: its input,
+        keys and replays go through, so this runs before each of them.
+        """
+        self.inquire("mobile.terminal.viewport", {"surface_id": surface, "client_id": participant})
+
+    def authorize(self, attachment):
+        surface = attachment.surface
+        try:
+            self.ask(surface, attachment.participant)
+        except Failure as error:
+            if error.code == "detached":
+                self.revoke(surface, attachment.participant)
+                raise Failure("revoked", error.message)
+            if error.code == "not_found":
+                self.drop(surface, "closed")
+            raise
+
+    def yield_if_claimed(self, attachment):
+        if attachment.asserting and self.state.read("claim-" + attachment.surface) != attachment.participant:
+            attachment.asserting = False
+            attachment.nudge_target = None
+            attachment.nudge_restore_at = None
+            attachment.nudge_deadline = 0.0
+            self.event(
+                "viewport", surface_id=attachment.surface, attachment=attachment.identifier, active=False,
+                reason="taken_over")
+            self.release(attachment)
+
+    def poll(self, surface):
+        attachment = self.attached[surface]
+        now = time.monotonic()
+        boosted = now < attachment.boost_until
+        attachment.poll_at = now + (self.timing["boost_gap"] if boosted else self.timing["poll"])
+        checked = now >= attachment.check_at
+        if checked:
+            if self.superseded():
+                self.stopping = True
+                return
+            attachment.check_at = now + self.timing["renew"]
+            try:
+                self.authorize(attachment)
+            except Failure:
+                return
+            # While cmux answered, this loop may have been replaced or told to stop, and the
+            # size taken by another.
+            if self.superseded() or self.leaving():
+                self.stopping = True
+                return
+            self.yield_if_claimed(attachment)
+            if self.attached.get(surface) is not attachment:
+                return
+        if attachment.asserting and attachment.nudge_target is not None:
+            if (attachment.nudge_restore_at is not None and now >= attachment.nudge_restore_at) or now >= attachment.nudge_deadline:
+                attachment.size = attachment.nudge_target
+                attachment.nudge_target = None
+                attachment.nudge_restore_at = None
+                attachment.nudge_deadline = 0.0
+                attachment.size_changed_at = now
+                attachment.renew_at = 0.0
+                attachment.forced = True
+                attachment.boost_until = max(attachment.boost_until, now + max(self.timing["boost_for"], 1.2))
+            else:
+                attachment.poll_at = min(attachment.poll_at, now + 0.05)
+        params = replay_of(surface)
+        first = attachment.screens == 0
+        if first:
+            params["max_scrollback_rows"] = 0
+        elif attachment.backfill:
+            params["max_scrollback_rows"] = INITIAL_SCROLLBACK_ROWS
+        if attachment.asserting and now >= attachment.renew_at and not checked:
+            if self.superseded():
+                self.stopping = True
+                return
+            self.yield_if_claimed(attachment)
+            if self.attached.get(surface) is not attachment:
+                return
+        if attachment.asserting and now >= attachment.renew_at:
+            # Also after a refusal: cmux can refuse while it resizes, and plain replays must keep painting.
+            attachment.renew_at = now + self.timing["renew"]
+            try:
+                self.hold(attachment)
+            except Failure:
+                pass  # A size that cannot be recorded is not set.
+            else:
+                columns, rows = attachment.size
+                params.update(client_id=attachment.participant, viewport_columns=columns, viewport_rows=rows)
+                if attachment.policy_set:
+                    params["counts_override"] = True
+        try:
+            result = self.call("mobile.terminal.replay", params)
+        except Failure as error:
+            if error.code == "not_found":
+                self.drop(surface, "closed")
+            elif error.code == "viewport_transition" and attachment.asserting:
+                # Keep plain replays painting between retries (cmux can keep refusing
+                # sized replays during a transition), while retrying sizing briskly.
+                attachment.poll_at = now + 0.04
+                attachment.renew_at = now + 0.18
+                attachment.boost_until = max(attachment.boost_until, now + self.timing["boost_for"])
+            return
+        grid = result.get("render_grid")
+        if attachment.asserting and attachment.size is not None and isinstance(grid, dict):
+            if (attachment.nudge_target is not None
+                    and attachment.nudge_restore_at is None
+                    and grid.get("columns") == attachment.size[0]
+                    and grid.get("rows") == attachment.size[1]):
+                attachment.nudge_restore_at = now + 0.42
+                attachment.poll_at = min(attachment.poll_at, now + 0.05)
+            self.promote_mobile_size_policy(surface, attachment, result, grid, now)
+        if self.attached.get(surface) is not attachment or self.leaving():
+            return
+        if self.paint(surface, attachment, grid, params["max_scrollback_rows"]):
+            if first:
+                # Yield to command input and drain the viewport before asking for history.
+                attachment.poll_at = 0.0
+            else:
+                attachment.backfill = False
+
+    def promote_mobile_size_policy(self, surface, attachment, result, grid, now):
+        """When cmux's default `smallest` policy clamps the pane to a smaller Mac split
+        (for example, 103x33 on MacBook vs 103x54 on an unfolded foldable), temporarily
+        prioritize this mobile participant so the pane fills the phone's full grid.
+        Restored to `smallest` on clear_viewport/detach/guard exit, and automatically falls
+        back to the Mac participant if the mobile participant expires."""
+        want_cols, want_rows = attachment.size
+        got_cols, got_rows = grid.get("columns"), grid.get("rows")
+        if got_cols == want_cols and got_rows == want_rows:
+            return
+        # cmux's MobileViewportApplyGovernor stages back-to-back resizes (such as
+        # rotation + split-view sidebar toggle) for 400 ms before applying them.
+        # Keep polling briskly and re-asserting briefly so the resized grid lands
+        # as soon as the governor flushes rather than waiting for the 1 s renew tick.
+        if now - attachment.size_changed_at < 3.0:
+            attachment.boost_until = max(attachment.boost_until, now + 0.3)
+            attachment.poll_at = min(attachment.poll_at, now + 0.05)
+            attachment.renew_at = min(attachment.renew_at, now + 0.25)
+        size_state = result.get("size_state")
+        if not isinstance(size_state, dict):
+            return
+        participants = size_state.get("participants")
+        if not isinstance(participants, list):
+            return
+        target_id = "mobile:" + attachment.participant
+        priority_key = None
+        mobile_counts = True
+        for participant in participants:
+            if isinstance(participant, dict) and participant.get("id") == target_id:
+                priority_key = participant.get("priority_key") or participant.get("id")
+                mobile_counts = participant.get("counts") is not False
+                break
+        if not priority_key:
+            return
+        policy = size_state.get("policy") or {}
+        has_priority = policy.get("mode") == "priority" and (policy.get("priority") or [None])[0] == priority_key
+        if has_priority and mobile_counts:
+            return
+        if self.superseded() or self.leaving():
+            self.stopping = True
+            return
+        self.yield_if_claimed(attachment)
+        if not attachment.asserting:
+            return
+        if not mobile_counts or not has_priority:
+            try:
+                self.call("terminal.size_counts.set", {
+                    "surface_id": surface,
+                    "participant_id": target_id,
+                    "counts": True,
+                })
+            except Failure:
+                pass
+        if not has_priority:
+            try:
+                self.call("terminal.size_policy.set", {
+                    "surface_id": surface,
+                    "policy": {"mode": "priority", "priority": [priority_key]},
+                })
+            except Failure:
+                return
+        key = (attachment.surface, attachment.participant)
+        attachment.policy_set = True
+        self.policy_held.add(key)
+        self.tell_guard({"hold_policy": list(key)})
+        attachment.boost_until = max(attachment.boost_until, now + self.timing["boost_for"])
+        attachment.forced = True
+        attachment.poll_at = min(attachment.poll_at, now + 0.04)
+        attachment.renew_at = min(attachment.renew_at, now + 0.04)
+
+    def paint(self, surface, attachment, grid, scrollback_limit):
+        if not isinstance(grid, dict):
+            return
+        # A cmux that did not take the anchor says nothing of it: its rows may be scrolled back.
+        grid = dict(grid, anchor=grid.get("anchor") or "viewport")
+        revision = tuple(grid.get(k) for k in ("render_revision", "terminal_theme_revision", "state_seq"))
+        if None not in revision:
+            # The same capture can return a different slice for the backfill request.
+            revision += (grid.get("render_epoch"), grid.get("scrollback_rows"), grid.get("columns"), grid.get("rows"))
+            if not attachment.forced and revision == attachment.paint_revision:
+                return True
+        else:
+            revision = None
+        if (grid.get("active_screen") == "alternate"
+                and isinstance(grid.get("columns"), int)
+                and isinstance(grid.get("rows"), int)):
+            attachment.last_alt_size = (grid["columns"], grid["rows"])
+        else:
+            attachment.last_alt_size = None
+        content = {key: value for key, value in grid.items() if key not in CAPTURE_COUNTERS}
+        if attachment.forced or content != attachment.painted:
+            now = time.monotonic()
+            if (not attachment.forced and not attachment.backfill and now < attachment.boost_until
+                    and now < attachment.emitted_at + self.timing["boost_emit"]):
+                # Not marked as painted: the next poll sends it, and the last change is never lost.
+                attachment.poll_at = min(attachment.poll_at, attachment.emitted_at + self.timing["boost_emit"])
+                return
+            was_forced = attachment.forced
+            attachment.forced = False
+            attachment.emitted_at = now
+            attachment.painted = content
+            attachment.screens += 1
+            wire_grid = self.compact_wire_grid(attachment, grid, forced=was_forced)
+            wire_grid["max_scrollback_rows"] = scrollback_limit
+            self.event(
+                "grid", surface_id=surface, attachment=attachment.identifier, seq=attachment.screens, grid=wire_grid)
+        attachment.paint_revision = revision
+        return True
+
+    def compact_wire_grid(self, attachment, grid, forced=False):
+        """Strip unused fields and delta-encode unchanged theme, modes, scrollback, and screen rows."""
+        out = {k: v for k, v in grid.items() if k not in CAPTURE_COUNTERS and k != "terminal_config_theme"}
+        raw_styles = out.get("styles") or []
+        style_by_id = {
+            s.get("id", 0): {k: v for k, v in s.items() if k != "id"}
+            for s in raw_styles if isinstance(s, dict)
+        }
+
+        theme_sig = (out.get("terminal_theme"), out.get("terminal_foreground"),
+                     out.get("terminal_background"), out.get("terminal_cursor_color"))
+        if attachment.wire_theme is not None and theme_sig == attachment.wire_theme:
+            out.pop("terminal_theme", None)
+            out.pop("terminal_foreground", None)
+            out.pop("terminal_background", None)
+            out.pop("terminal_cursor_color", None)
+            out["theme_unchanged"] = True
+        else:
+            attachment.wire_theme = theme_sig
+
+        modes_sig = out.get("modes") or []
+        if attachment.wire_modes is not None and modes_sig == attachment.wire_modes:
+            out.pop("modes", None)
+            out["modes_unchanged"] = True
+        else:
+            attachment.wire_modes = modes_sig
+
+        sb_raw = out.get("scrollback_spans") or []
+        sb_meta = (out.get("scrollback_rows"), out.get("history_rows"), out.get("row_space_revision"),
+                   out.get("columns"), out.get("render_epoch"), out.get("active_screen"))
+        previous = attachment.wire_scrollback
+        # At the history limit the row count can stay constant while the oldest line falls off.
+        # Compare native span lists and the styles they use; style IDs belong to this replay only.
+        if (previous is not None and sb_meta == previous[0] and sb_raw == previous[1]
+                and all(style_by_id.get(i) == style for i, style in previous[2].items())):
+            out.pop("scrollback_spans", None)
+            out["scrollback_unchanged"] = True
+        else:
+            sb_styles = {sp.get("style_id", 0) for sp in sb_raw if isinstance(sp, dict)}
+            attachment.wire_scrollback = (sb_meta, sb_raw, {i: style_by_id.get(i) for i in sb_styles})
+
+        row_spans_raw = out.get("row_spans") or []
+        cur_rows_raw = {}
+        cur_rows_norm = {}
+        for sp in row_spans_raw:
+            if not isinstance(sp, dict):
+                continue
+            r = sp.get("row")
+            if isinstance(r, int):
+                cur_rows_raw.setdefault(r, []).append(sp)
+                cur_rows_norm.setdefault(r, []).append(
+                    (sp.get("column"), sp.get("text"), sp.get("cell_width"),
+                     style_by_id.get(sp.get("style_id", 0)))
+                )
+        meta = (
+            out.get("columns"), out.get("rows"), out.get("active_screen"),
+            out.get("anchor"), out.get("render_epoch"), out.get("full", True),
+        )
+        rows_count = meta[1]
+        used_style_ids = None
+        if (not forced
+                and attachment.wire_meta == meta
+                and attachment.wire_rows is not None
+                and isinstance(rows_count, int)
+                and rows_count > 0):
+            dirty = [r for r in range(rows_count) if cur_rows_norm.get(r) != attachment.wire_rows.get(r)]
+            if len(dirty) * 5 < rows_count * 3:
+                dirty_spans = [sp for r in dirty for sp in cur_rows_raw.get(r, ())]
+                out["row_spans"] = dirty_spans
+                out["row_spans_delta"] = True
+                out["dirty_rows"] = dirty
+                used_style_ids = {sp.get("style_id", 0) for sp in dirty_spans}
+                if not out.get("scrollback_unchanged"):
+                    used_style_ids.update(sp.get("style_id", 0) for sp in sb_raw if isinstance(sp, dict))
+        elif out.get("scrollback_unchanged"):
+            used_style_ids = {sp.get("style_id", 0) for sp in row_spans_raw if isinstance(sp, dict)}
+
+        if used_style_ids is not None:
+            out["styles"] = [
+                s for s in raw_styles
+                if isinstance(s, dict) and s.get("id", 0) in used_style_ids
+            ]
+
+        attachment.wire_meta = meta
+        attachment.wire_rows = cur_rows_norm
+        return out
+
+    def hold(self, attachment):
+        """Notes a size before cmux is told of it, here and with the watcher."""
+        key = (attachment.surface, attachment.participant)
+        if self.state.read(size_record(*key)) is None:
+            self.state.note_size(*key)
+        self.held[key] = time.monotonic()
+        self.tell_guard({"hold": list(key)})
+
+    def unhold(self, key):
+        """Forgets a size that is known to be gone."""
+        self.state.forget_size(*key)
+        if key in self.policy_held:
+            self.policy_held.discard(key)
+            if self.guard is not None:
+                self.tell_guard({"drop_policy": list(key)})
+        if self.held.pop(key, None) is not None and self.guard is not None:
+            self.tell_guard({"drop": list(key)})
+
+    def tell_guard(self, entry):
+        entries = [entry]
+        if self.guard is None:
+            self.guard = self.start_guard()
+            # A new watcher is told everything held so far.
+            entries = (
+                [{"hold": list(key)} for key in self.held]
+                + [{"hold_policy": list(key)} for key in self.policy_held]
+                + ([entry] if "launch" in entry else [])
+            )
+        if self.guard is None:
+            return
+        try:
+            for each in entries:
+                os.write(self.guard, json.dumps(each).encode() + b"\n")
+        except OSError:
+            os.close(self.guard)
+            self.guard = None
+
+    def start_guard(self):
+        """A process in a session of its own, with none of this exec's pipes, that waits for
+        this one to go. Without it only the next connection could restore a pane."""
+        try:
+            readable, writable = os.pipe()
+            child = os.fork()
+        except OSError:
+            return None
+        if child:
+            os.close(readable)
+            return writable
+        try:
+            os.close(writable)
+            os.setsid()
+            for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                signal.signal(number, signal.SIG_DFL)
+            nothing = os.open(os.devnull, os.O_RDWR)
+            for descriptor in (0, 1, 2):
+                os.dup2(nothing, descriptor)
+            if self.cmux:
+                self.cmux.close()
+            with os.fdopen(readable, encoding="utf-8") as lines:
+                watch(lines, self.connector, self.timing, self.state, self.client)
+        finally:
+            os._exit(0)
+
+    def fresh(self, key):
+        """Whether cmux still knows the name, so that a bare clear restores the pane."""
+        return key in self.held and time.monotonic() - self.held[key] < self.timing["fresh"]
+
+    def give_back(self, key):
+        try:
+            restore(self.call, key[0], key[1], self.fresh(key), reset_policy=(key in self.policy_held))
+        except Failure as error:
+            if error.code == "detached":
+                self.disconnected_size(*key)
+                return
+            if error.code != "not_found":
+                return
+        self.unhold(key)
+
+    def give_back_all(self, except_attached=False):
+        current = {(a.surface, a.participant) for a in self.attached.values()} if except_attached else set()
+        for key in list(self.held):
+            if key in self.held and key not in current and self.cmux is not None:
+                self.give_back(key)
+
+    def release(self, attachment):
+        """Gives back the size this viewer may hold."""
+        key = (attachment.surface, attachment.participant)
+        if key in self.held and self.cmux is not None:
+            self.give_back(key)
+
+    def leave(self):
+        self.give_back_all()
+        if self.guard is not None:
+            # The watcher takes what is left from here.
+            os.close(self.guard)
+            self.guard = None
+        self.state.sweep(self.timing["launch"])
+
+    def close_link(self):
+        if self.cmux is not None:
+            self.cmux.close()
+
+    def attachment(self, command):
+        surface = uuid_of(command, "surface_id")
+        identifier = identifier_of(command)
+        attachment = self.attached.get(surface)
+        if attachment is None or attachment.identifier != identifier:
+            raise Failure("not_attached", "The terminal is not attached")
+        return attachment
+
+    def refuse_a_disconnected_client(self, surface):
+        """A disconnect nothing has heard of yet shows when cmux is asked about each size
+        this client may still have there."""
+        for participant in self.state.sizes(self.client, surface):
+            try:
+                self.ask(surface, participant)
+            except Failure as error:
+                if error.code != "detached":
+                    raise
+                self.disconnected_size(surface, participant)
+            else:
+                if (surface, participant) not in self.held:
+                    # An earlier exec left it, and this is the moment someone looks.
+                    self.give_back((surface, participant))
+        if self.state.revoked(self.client, surface):
+            raise Failure("revoked", "This device was disconnected from the terminal on the Mac")
+
+    def attach(self, command):
+        surface = uuid_of(command, "surface_id")
+        if surface not in self.listed:
+            raise Failure("not_found", "Terminal surface not found")
+        take = command.get("take") is True
+        if take or "columns" in command or "rows" in command:
+            self.viewport_dimensions(command)
+        if surface in self.attached:
+            self.release(self.attached[surface])
+        self.require_cmux()
+        # Before anything is forgiven: a loop replaced meanwhile speaks for nobody.
+        self.still_wanted()
+        # A new attachment is a new name to cmux, so only the user may undo a disconnect.
+        if command.get("reopen") is True:
+            self.state.reopen(self.client, surface)
+        else:
+            self.refuse_a_disconnected_client(surface)
+        # Either may have lost cmux while it gave a size back.
+        self.require_cmux()
+        self.still_wanted()
+        attachment = self.attached[surface] = Attachment(surface, self.client)
+        reply = {"surface_id": surface, "attachment": attachment.identifier, "features": list(FEATURES)}
+        if take:
+            try:
+                self.viewport(dict(command, attachment=attachment.identifier))
+            except Failure:
+                self.attached.pop(surface, None)
+                raise
+            reply["viewport_applied"] = True
+        return reply
+
+    def detach(self, command):
+        attachment = self.attachment(command)
+        self.release(attachment)
+        self.attached.pop(attachment.surface, None)
+        # False leaves the app to clear the size again later.
+        released = (attachment.surface, attachment.participant) not in self.held
+        return {"surface_id": attachment.surface, "released": released}
+
+    def send(self, attachment, method, params, check=None, reserve=None, fence=False, boost=False):
+        self.authorize(attachment)
+        if check:
+            check()
+        self.still_wanted()
+        if reserve:
+            reserve()
+            self.still_wanted()
+        screens = attachment.screens
+        try:
+            result = self.call(method, params)
+        except Failure as error:
+            if error.code == "not_found":
+                self.drop(attachment.surface, "closed")
+            raise
+        reply = {"surface_id": attachment.surface}
+        # Input answers `queued`; a paste says so in `delivery`.
+        queued = bool(result.get("queued") or result.get("delivery") == "queued")
+        if queued:
+            reply["queued"] = True
+        if fence:
+            # Only a screen sent after this many can show the command.
+            reply.update(delivery="queued" if queued else "sent", after_seq=screens)
+        if boost:
+            self.boost(attachment)
+        else:
+            attachment.poll_at = 0.0
+        return reply
+
+    def boost(self, attachment):
+        """Asks for the screen at once, once, and then often for a while, on this attachment only."""
+        now = time.monotonic()
+        boosted = now < attachment.boost_until
+        for other in self.attached.values():
+            if other is not attachment:
+                other.boost_until = 0.0
+        attachment.boost_until = now + self.timing["boost_for"]
+        if not boosted:
+            attachment.poll_at = 0.0
+
+    def input(self, command):
+        attachment = self.attachment(command)
+        text = command.get("text")
+        if not isinstance(text, str) or not text:
+            raise Failure("invalid", "text must be a non-empty string")
+        params = {"surface_id": attachment.surface, "client_id": attachment.participant, "text": text}
+        if command.get("paste") is True:
+            return self.send(attachment, "mobile.terminal.paste", dict(params, submit_key="none"), fence=True)
+        return self.send(attachment, "mobile.terminal.input", params, fence=True)
+
+    def key(self, command):
+        attachment = self.attachment(command)
+        name = command.get("key")
+        if not isinstance(name, str):
+            raise Failure("invalid", "Unknown key")
+        if name in TYPED_KEYS:
+            params = {"surface_id": attachment.surface, "client_id": attachment.participant, "text": TYPED_KEYS[name]}
+            return self.send(attachment, "mobile.terminal.input", params, fence=True)
+        pressed = cmux_key(name)
+        if pressed is None:
+            raise Failure("invalid", "Unknown key")
+        return self.send(attachment, "surface.send_key", {"surface_id": attachment.surface, "key": pressed}, fence=True)
+
+    def scroll(self, command):
+        attachment = self.attachment(command)
+        lines, column, row = (command.get(key) for key in ("lines", "column", "row"))
+        if type(lines) is not int or lines == 0 or any(type(cell) is not int or cell < 0 for cell in (column, row)):
+            raise Failure("invalid", "lines must be a whole number other than 0, at a cell of the pane")
+        # Positive is toward older.
+        lines = max(-SCROLL_LIMIT, min(SCROLL_LIMIT, lines))
+        params = {"surface_id": attachment.surface, "delta_lines": lines, "col": column, "row": row}
+        return self.send(
+            attachment, "mobile.terminal.scroll", params, lambda: self.require_mouse(attachment.surface),
+            fence=True, boost=True)
+
+    def click(self, command):
+        attachment = self.attachment(command)
+        column, row = command.get("column"), command.get("row")
+        if any(type(cell) is not int or cell < 0 for cell in (column, row)):
+            raise Failure("invalid", "column and row must be a cell of the pane, counted from 0")
+        params = {"surface_id": attachment.surface, "col": column, "row": row}
+        return self.send(
+            attachment, "mobile.terminal.mouse", params, lambda: self.require_mouse(attachment.surface, False),
+            fence=True)
+
+    def require_mouse(self, surface, alternate_only=True):
+        """Asks the pane as it is now: the app's last screen may be older than the program's modes."""
+        grid = self.inquire("mobile.terminal.replay", replay_of(surface, max_scrollback_rows=0)).get("render_grid") or {}
+        if (alternate_only and grid.get("active_screen") != "alternate") or not any(
+                mode.get("code") in MOUSE_MODES and mode.get("on") and not mode.get("ansi")
+                for mode in grid.get("modes") or []):
+            raise Failure("no_mouse", "No program is reading the mouse")
+
+    def wheel(self, command):
+        """One SGR wheel event at one cell. The pane is asked in this command's own turn, after the
+        viewer is checked, and the event goes only to a program that reads the mouse in SGR."""
+        attachment = self.attachment(command)
+        direction, column, row = (command.get(key) for key in ("direction", "column", "row"))
+        if direction not in ("up", "down") or any(type(cell) is not int or cell < 0 for cell in (column, row)):
+            raise Failure("invalid", "direction is up or down, and column and row are a cell of the pane")
+        if not self.timing["raw_wheel"]:
+            raise Failure("unavailable", "Wheel events are not enabled on this Mac")
+        surface = attachment.surface
+        text = "\x1b[<%d;%d;%dM" % (64 if direction == "up" else 65, column + 1, row + 1)
+        params = {"surface_id": surface, "client_id": attachment.participant, "text": text}
+        return self.send(
+            attachment, "mobile.terminal.input", params, lambda: self.require_sgr_mouse(surface, column, row),
+            lambda: self.state.reserve_wheel(surface, self.timing["wheel_gap"]), fence=True, boost=True)
+
+    def require_sgr_mouse(self, surface, column, row):
+        """What the pane is now: an alternate screen, named by the anchor cmux echoed, whose program
+        reads the mouse and in SGR, with the cell inside it. `no_sgr` is the refusal a legacy scroll
+        may stand in for; anything else the gesture stops on."""
+        grid = self.inquire("mobile.terminal.replay", replay_of(surface, max_scrollback_rows=0)).get("render_grid") or {}
+        modes = {
+            mode.get("code") for mode in grid.get("modes") or [] if mode.get("on") and not mode.get("ansi")}
+        if grid.get("anchor") != "screen" or grid.get("active_screen") != "alternate" or not (
+                modes & set(MOUSE_MODES)):
+            raise Failure("no_mouse", "No program is reading the mouse")
+        columns, rows = grid.get("columns"), grid.get("rows")
+        if type(columns) is not int or type(rows) is not int or not (0 <= column < columns and 0 <= row < rows):
+            raise Failure("invalid", "The cell is outside the pane as it is now")
+        if 1006 not in modes:
+            raise Failure("no_sgr", "The program does not read the mouse in SGR")
+
+    def settle(self, command):
+        """A receipt: every command before it has been answered, and the attachment stands.
+        The screen follows, changed or not, and the reply names its number."""
+        attachment = self.attachment(command)
+        self.authorize(attachment)
+        self.still_wanted()
+        attachment.painted = None
+        attachment.forced = True
+        attachment.poll_at = 0.0
+        return {"surface_id": attachment.surface, "seq": attachment.screens + 1}
+
+    def require_owner(self, attachment):
+        self.yield_if_claimed(attachment)
+        if not attachment.asserting:
+            raise Failure("not_owner", "This viewer does not hold the terminal's size")
+
+    def viewport_dimensions(self, command):
+        columns, rows = command.get("columns"), command.get("rows")
+        if type(columns) is not int or type(rows) is not int or columns <= 0 or rows <= 0:
+            raise Failure("invalid", "columns and rows must be positive integers")
+        return (min(max(columns, 20), 300), min(max(rows, 5), 120))
+
+    def viewport(self, command):
+        attachment = self.attachment(command)
+        target = self.viewport_dimensions(command)
+        take = command.get("take") is True
+        if not take:
+            self.require_owner(attachment)
+        self.authorize(attachment)
+        self.still_wanted()
+        if take:
+            # The viewer who took last holds the pane's size, on this loop and every other.
+            self.state.write("claim-" + attachment.surface, attachment.participant)
+            attachment.asserting = True
+        else:
+            # Another may have taken it while cmux answered.
+            self.require_owner(attachment)
+        now = time.monotonic()
+        if attachment.nudge_target == target and now < attachment.nudge_deadline:
+            attachment.poll_at = 0.0
+            attachment.boost_until = max(attachment.boost_until, now + max(self.timing["boost_for"], 1.2))
+            return {"surface_id": attachment.surface}
+        attachment.nudge_target = None
+        attachment.nudge_restore_at = None
+        attachment.nudge_deadline = 0.0
+        # Differential alternate-screen TUIs (such as agy) can skip redrawing newly revealed
+        # rows on a vertical-only resize where columns stay identical (e.g. dismissing the
+        # phone keyboard). Briefly nudging columns by -1 forces a full-screen TUI repaint
+        # immediately, then restores the exact requested column width once cmux's 400 ms
+        # viewport governor window clears.
+        prev_alt = attachment.last_alt_size
+        if (prev_alt is not None
+                and prev_alt[0] == target[0]
+                and target[1] > prev_alt[1]
+                and target[0] > 20):
+            attachment.size = (target[0] - 1, target[1])
+            attachment.nudge_target = target
+            attachment.nudge_deadline = now + 1.0
+        else:
+            attachment.size = target
+        attachment.size_changed_at = now
+        attachment.renew_at = attachment.poll_at = 0.0
+        attachment.forced = True
+        attachment.boost_until = max(attachment.boost_until, now + max(self.timing["boost_for"], 1.2))
+        return {"surface_id": attachment.surface}
+
+    def clear_viewport(self, command):
+        """Releases one attachment's size, which may be one an earlier exec made."""
+        surface = uuid_of(command, "surface_id")
+        identifier = identifier_of(command)
+        attachment = self.attached.get(surface)
+        if attachment and attachment.identifier == identifier:
+            attachment.size = None
+            attachment.asserting = False
+            attachment.policy_set = False
+            attachment.nudge_target = None
+            attachment.nudge_restore_at = None
+            attachment.nudge_deadline = 0.0
+        key = (surface, participant_of(self.client, identifier))
+        if key not in self.held and self.state.read(size_record(*key)) is None:
+            return {"surface_id": surface}  # Known to be gone, and naming it would size it anew.
+        try:
+            restore(self.call, key[0], key[1], self.fresh(key), reset_policy=(key in self.policy_held))
+        except Failure as error:
+            if error.code == "detached":
+                # The disconnect dropped the size, so it is as clear as was asked.
+                self.disconnected_size(*key)
+                return {"surface_id": surface}
+            if error.code == "not_found":
+                self.unhold(key)
+            raise
+        self.unhold(key)
+        return {"surface_id": surface}
+
+    def create_terminal(self, command):
+        workspace = None if command.get("workspace_id") is None else uuid_of(command, "workspace_id")
+        params, launch = launch_of(command, self.state)
+        if workspace:
+            params["workspace_id"] = workspace
+        if launch:
+            self.tell_guard({"launch": launch})
+        try:
+            result = self.call("surface.create", params)
+        except Failure as error:
+            if launch and error.code != "unknown_delivery":
+                self.state.remove(launch)
+            raise
+        surface, workspace = result.get("surface_id"), result.get("workspace_id")
+        if not surface or not workspace:
+            if launch:
+                self.state.remove(launch)
+            raise Failure("error", "cmux did not name the terminal it created")
+        # Attachable before the next list; also reset process/tree timers so
+        # the new surface's foreground agent is discovered on the next tick.
+        self.listed[surface] = workspace
+        self.list_at = 0.0
+        self.tree_at = 0.0
+        self.environments_at = 0.0
+        self.processes_at = 0.0
+        if launch:
+            try:
+                # Reading a terminal starts one the Mac has not shown, while its launch file waits.
+                self.call("mobile.terminal.replay", replay_of(surface))
+            except Failure:
+                pass
+        return {"surface_id": surface, "workspace_id": workspace}
+
+    def create_workspace(self, command):
+        title = command.get("title")
+        if title is not None and not (text_of(title) and title):
+            raise Failure("invalid", "title must be a non-empty string")
+        params, launch = launch_of(command, self.state, for_workspace=True)
+        if title is not None:
+            params["title"] = title
+        if launch:
+            self.tell_guard({"launch": launch})
+        try:
+            result = self.call("workspace.create", params)
+        except Failure as error:
+            if launch and error.code != "unknown_delivery":
+                self.state.remove(launch)
+            raise
+        workspace, surface = result.get("workspace_id"), result.get("surface_id")
+        if not workspace or not surface:
+            if launch:
+                self.state.remove(launch)
+            raise Failure("error", "cmux did not name the workspace and terminal it created")
+        self.listed[surface] = workspace
+        self.list_at = 0.0
+        self.tree_at = 0.0
+        self.environments_at = 0.0
+        self.processes_at = 0.0
+        if launch:
+            try:
+                self.call("mobile.terminal.replay", replay_of(surface))
+            except Failure:
+                pass
+        return {"surface_id": surface, "workspace_id": workspace}
+
+    def close_target(self, command):
+        force = command.get("force") is True
+        if command.get("surface_id") is None:
+            workspace = uuid_of(command, "workspace_id")
+            self.call("workspace.close", {"workspace_id": workspace, "force": force})
+            self.list_at = 0.0
+            return {"workspace_id": workspace}
+        attachment = self.attachment(command)
+        surface = attachment.surface
+        self.authorize(attachment)
+        self.still_wanted()
+        workspace = self.listed.get(surface)
+        if workspace is None:
+            raise Failure("not_found", "Terminal surface not found")
+        self.call("surface.close", {"surface_id": surface, "workspace_id": workspace, "force": force})
+        self.drop(surface, "closed")
+        self.list_at = 0.0
+        return {"surface_id": surface}
+
+    def admit(self, command):
+        self.require_cmux()
+        if command.get("gen") != self.generation:
+            raise Failure("stale", "The command was for an earlier cmux connection")
+        self.require_current()
+        deadline = command.get("deadline")
+        if type(deadline) not in (int, float):
+            raise Failure("invalid", "deadline must be a time on the Host's clock")
+        self.deadline = deadline
+        if command.get("cmd") not in RELEASES:
+            self.still_wanted()
+
+    def require_current(self):
+        if self.superseded():
+            self.stopping = True
+            raise Failure("superseded", "A newer connection replaced this one")
+
+    def leaving(self):
+        """Whether this loop is on its way out: told to stop, or with nobody left to answer."""
+        return self.stopping or self.output.broken
+
+    def still_wanted(self):
+        """Asked before anything is done, and again after any wait. A newer loop may have started,
+        this one may be leaving, and past the deadline the app may have told the user it failed."""
+        self.require_current()
+        if self.state.read("exec-" + self.client) != self.execution:
+            # A marker that cannot be read is no leave to act.
+            raise Failure("host_state", "Could not tell whether a newer connection replaced this one")
+        if self.leaving():
+            raise Failure("disconnected", "This connection is closing")
+        if host_now() > self.deadline:
+            raise Failure("expired", "The command came too late and was not carried out")
+
+    def handle(self, line):
+        try:
+            command = json.loads(line)
+            name = command.get("cmd")
+            identifier = command.get("id")
+        except (ValueError, AttributeError):
+            return
+        if identifier is None:
+            if name == "ping":
+                self.alive_at = time.monotonic() + self.timing["heartbeat"]
+                self.emit("alive", now=host_now())
+            return
+        try:
+            self.admit(command)
+            run = self.commands.get(name) if isinstance(name, str) else None
+            if run is None:
+                raise Failure("invalid", "Unknown command")
+            reply = run(command)
+        except Failure as error:
+            failure = {"code": error.code, "message": error.message}
+            self.emit("result", id=identifier, ok=False, now=host_now(), error=failure)
+        else:
+            self.emit("result", id=identifier, ok=True, now=host_now(), **reply)
+
+    def take_input(self, descriptor):
+        """Reads what has arrived meanwhile, if anything, without waiting: a command that came in
+        during another's call is served before the next poll."""
+        if self.backlogged() or b"\n" in self.pending:
+            return
+        try:
+            readable, _, _ = select.select([descriptor], [], [], 0)
+        except (OSError, ValueError):
+            return
+        if readable:
+            self.read(descriptor, again=False)
+
+    def read(self, descriptor, again=True):
+        try:
+            data = os.read(descriptor, 65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self.stopping = True
+            return
+        self.heard_at = time.monotonic()
+        self.pending += data
+        self.dispatch()
+        if b"\n" not in self.pending and len(self.pending) > COMMAND_LIMIT:
+            self.stopping = True
+        if again:
+            self.take_input(descriptor)
+
+    def backlogged(self):
+        return len(self.output.buffer) >= OUTPUT_LIMIT
+
+    def dispatch(self):
+        """Up to a few commands, in the order they came, so that polls get their turn."""
+        for _ in range(DISPATCH_TURN):
+            if b"\n" not in self.pending or self.leaving() or self.backlogged():
+                return
+            line, self.pending = self.pending.split(b"\n", 1)
+            self.handle(line)
+
+    def work(self):
+        """Does what is due and returns when the next thing is."""
+        if time.monotonic() >= self.marker_at:
+            self.marker_at = time.monotonic() + self.timing["renew"]
+            if self.superseded():
+                self.stopping = True
+                return None
+        if time.monotonic() >= self.sweep_at:
+            self.sweep_at = time.monotonic() + self.timing["sweep"]
+            self.state.sweep(self.timing["launch"])
+        if self.cmux is None and time.monotonic() >= self.retry_at:
+            self.connect()
+        if self.output.buffer:
+            return None
+        if self.cmux is not None and time.monotonic() >= self.list_at:
+            self.refresh()
+        # One poll a turn, the most overdue first: what was said to this loop waits for no more
+        # than one.
+        now = time.monotonic()
+        overdue = [item for item in self.attached.values() if now >= item.poll_at]
+        if overdue:
+            self.poll(min(overdue, key=lambda item: item.poll_at).surface)
+        if time.monotonic() >= self.alive_at:
+            # Whatever else was written: screens carry no time, and the app times commands by ours.
+            self.alive_at = time.monotonic() + self.timing["heartbeat"]
+            self.emit("alive", now=host_now())
+        due = [self.alive_at]
+        due.append(self.retry_at if self.cmux is None else self.list_at)
+        due.extend(attachment.poll_at for attachment in self.attached.values())
+        return min(due)
+
+    def run(self, descriptor):
+        os.set_blocking(descriptor, False)
+        try:
+            while not self.stopping and not self.output.broken:
+                due = self.work()
+                self.dispatch()
+                self.take_input(descriptor)
+                now = time.monotonic()
+                if now >= self.heard_at + self.timing["silence"]:
+                    return
+                wait = 1.0 if due is None else min(max(due - now, 0.0), 1.0)
+                wait = min(wait, max(self.heard_at + self.timing["silence"] - now, 0.0))
+                writers = [self.output.descriptor] if self.output.buffer else []
+                # With replies unread, or commands still waiting, nothing more is taken in.
+                waiting = b"\n" in self.pending
+                if waiting and not self.backlogged():
+                    wait = 0.0
+                readers = [] if waiting or self.backlogged() else [descriptor]
+                readable, writable, _ = select.select(readers, writers, [], wait)
+                if writable:
+                    held_back = self.backlogged()
+                    if self.output.flush() and held_back:
+                        # Nothing is read meanwhile, so output being taken is the sign of life.
+                        self.heard_at = time.monotonic()
+                if readable and not self.stopping:
+                    self.read(descriptor)
+        finally:
+            self.leave()
+            self.close_link()
+            self.output.drain(EXIT_FLUSH_SECONDS)
+
+
+def probe(loop):
+    loop.connect()
+    loop.close_link()
+    loop.output.drain(EXIT_FLUSH_SECONDS)
+
+
+def main(
+        argv, connect=None, timing=None, processes=None, environments=None, state_dir=None, first_generation=None,
+        helper_dir=None):
+    mode, client = argv[0], argv[1]
+    if not NAME.match(client):
+        return 2
+    output = Output(sys.stdout.fileno())
+    loop = Loop(
+        connect or connect_socket, processes, environments or list_environments, client,
+        dict(TIMING, **(timing or {})), output, State(state_dir or os.path.expanduser(DEFAULT_STATE)),
+        first_generation, helper_dir or helper_directory(os.environ, sys.platform))
+    if mode == "probe":
+        probe(loop)
+        return 0
+    try:
+        loop.claim_execution()
+    except (OSError, Failure) as error:
+        loop.emit("unavailable", reason="socket_error", detail="Host state: %s" % error)
+        output.drain(EXIT_FLUSH_SECONDS)
+        return 0
+
+    def stop(number, frame):
+        loop.stopping = True
+
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, stop)
+    loop.run(sys.stdin.fileno())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

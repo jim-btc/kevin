@@ -1,0 +1,521 @@
+package dev.kevin.android.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class AuthType {
+    PRIVATE_KEY,
+    PASSWORD,
+}
+
+@Serializable
+data class HostProfile(
+    val id: String,
+    val name: String,
+    val host: String,
+    val port: Int = 22,
+    val username: String,
+    val authType: AuthType = AuthType.PRIVATE_KEY,
+    val password: String = "",
+    val privateKey: String = "",
+    val passphrase: String = "",
+    val helperSocketPath: String = "",
+)
+
+sealed interface ConnectionState {
+    data object Disconnected : ConnectionState
+    data class Connecting(val stage: String = "Connecting over SSH…") : ConnectionState
+    data class Connected(
+        val hostName: String,
+        val cmuxConnected: Boolean,
+        val kevindConnected: Boolean,
+        val cmuxWarning: String? = null,
+    ) : ConnectionState
+    data class Error(val message: String) : ConnectionState
+}
+
+enum class AgentStatus(val label: String) {
+    BLOCKED("Needs You"),
+    ERROR("Error"),
+    WORKING("Working"),
+    DONE("Done"),
+    IDLE("Idle"),
+    UNKNOWN("Shell");
+
+    companion object {
+        private val WORKING_PREFIXES = listOf(
+            "running", "waiting", "reading", "editing", "writing",
+            "searching", "search", "grep", "fetching", "web", "working",
+        )
+
+        fun resolve(
+            agentState: String?,
+            helperStatus: String? = null,
+            summaryKind: String? = null,
+            hasAgentSource: Boolean = false,
+        ): AgentStatus {
+            // Helper statuses.json ("blocked" / "error") take precedence
+            when (helperStatus?.lowercase()) {
+                "blocked" -> return BLOCKED
+                "error" -> return ERROR
+            }
+            // summaries.json k=="ask" promotes non-error status to blocked
+            if (summaryKind?.lowercase() == "ask") {
+                return BLOCKED
+            }
+            val raw = agentState?.trim()?.lowercase().orEmpty()
+            if (raw.isNotEmpty()) {
+                when {
+                    raw == "blocked" ||
+                        raw.contains("awaiting approval") ||
+                        raw.contains("waiting for input") ||
+                        raw.contains("needs input") -> return BLOCKED
+
+                    raw == "error" ||
+                        raw == "failed" ||
+                        raw.contains(" error") ||
+                        raw.contains("rate limit") ||
+                        raw.contains("auth error") ||
+                        raw.contains("network error") -> return ERROR
+
+                    raw == "done" || raw == "completed" -> return DONE
+
+                    WORKING_PREFIXES.any { raw == it || raw.startsWith("$it ") } -> return WORKING
+
+                    raw == "idle" -> return IDLE
+                }
+            }
+            return when (helperStatus?.lowercase()) {
+                "working" -> WORKING
+                "idle" -> IDLE
+                else -> if (hasAgentSource) IDLE else UNKNOWN
+            }
+        }
+    }
+}
+
+data class AgentSummary(
+    val kind: String, // "ask" | "said" | "prompt" | "error"
+    val text: String,
+    val atMs: Long,
+)
+
+data class CmuxWorkspaceGroup(
+    val id: String,
+    val name: String,
+    val isCollapsed: Boolean = false,
+    val isPinned: Boolean = false,
+)
+
+data class AgentItem(
+    val hostId: String,
+    val hostName: String,
+    val workspaceId: String,
+    val workspaceTitle: String,
+    val groupId: String? = null,
+    val groupName: String? = null,
+    val groupOrder: Int = Int.MAX_VALUE,
+    val groupCollapsedByDefault: Boolean = false,
+    val isPinned: Boolean = false,
+    val surfaceId: String,
+    val title: String,
+    val cwd: String,
+    val repoName: String?,
+    val agentSource: String?, // claude, codex, agy, omp, opencode, etc.
+    val status: AgentStatus,
+    val summary: AgentSummary?,
+    val isUnread: Boolean,
+    val waitingSinceMs: Long,
+    val lastActivityMs: Long,
+    val sessionId: String? = null,
+    val transcriptPath: String? = null,
+    val tty: String? = null,
+    val foregroundPid: Int? = null,
+    val rawAgentState: String? = null,
+) {
+    /** Wire agentId format used by kevind unread sync: "<hostUUID-lowercase>:<paneID>" */
+    val wireAgentId: String
+        get() = "${hostId.lowercase()}:$surfaceId"
+
+    val displayName: String
+        get() {
+            val cleanTitle = stripLeadingStatusGlyphs(title)
+            val cleanWs = stripLeadingStatusGlyphs(workspaceTitle)
+            val titleIsGeneric = cleanTitle.isBlank() || isGenericProgramTitle(cleanTitle, agentSource)
+            val wsIsGeneric = cleanWs.isBlank() || isGenericProgramTitle(cleanWs, agentSource)
+            return when {
+                !titleIsGeneric -> cleanTitle
+                !wsIsGeneric -> cleanWs
+                !repoName.isNullOrBlank() -> repoName
+                cleanWs.isNotBlank() -> cleanWs
+                cleanTitle.isNotBlank() -> cleanTitle
+                else -> surfaceId.take(8)
+            }
+        }
+
+    val shortCwd: String
+        get() {
+            if (cwd.isBlank()) return ""
+            val homeRegex = Regex("^/(Users|home)/[^/]+")
+            return cwd.replaceFirst(homeRegex, "~")
+        }
+
+    companion object {
+        private val GENERIC_TITLES = setOf(
+            "agy", "antigravity", "antigravity-cli",
+            "claude", "claude code", "claude_code", "claude-code",
+            "codex", "omp", "pi", "opencode", "droid", "gemini",
+            "zsh", "bash", "fish", "sh", "tcsh", "dash", "login",
+            "tmux", "screen", "node", "python", "python3", "vim", "nvim", "terminal",
+        )
+
+        private val SPARK_GLYPHS = setOf('\u2722', '\u2731', '\u2733', '\u2736', '\u273B', '\u273D')
+
+        fun stripLeadingStatusGlyphs(raw: String): String {
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                val code = ch.code
+                val isStatus = ch.isWhitespace() ||
+                    code in 0x2800..0x28FF ||
+                    code in 0x25D0..0x25D3 ||
+                    code in 0x25CB..0x25CF ||
+                    ch in SPARK_GLYPHS
+                if (!isStatus) break
+                i++
+            }
+            return raw.substring(i).trim()
+        }
+
+        fun isGenericProgramTitle(cleanedTitle: String, agentSource: String?): Boolean {
+            val lower = cleanedTitle.trim().lowercase()
+            if (lower.isEmpty()) return true
+            if (lower in GENERIC_TITLES) return true
+            val src = agentSource?.trim()?.lowercase()
+            if (!src.isNullOrBlank() && lower == src) return true
+            return false
+        }
+    }
+}
+
+enum class ActionQueueKind(val tier: Int, val label: String) {
+    BLOCKED(0, "Waiting for Input"),
+    ERROR(1, "Error"),
+    DONE(2, "Ready to Review"),
+}
+
+enum class ChoiceStyle {
+    APPROVE,
+    APPROVE_PERSISTENT,
+    DECLINE,
+    OPTION,
+}
+
+data class PromptChoice(
+    val id: String,
+    val label: String,
+    val key: String, // e.g., "1", "2", "3", "enter", "escape"
+    val style: ChoiceStyle,
+    val badge: String? = null,
+)
+
+data class PromptSnapshot(
+    val title: String,
+    val detailText: String,
+    val isMonospacedDetail: Boolean,
+    val choices: List<PromptChoice>,
+    val fingerprint: String,
+    val requiresTerminalReason: String? = null,
+    val isIdleTerminal: Boolean = false,
+)
+
+data class ActionQueueItem(
+    val agent: AgentItem,
+    val kind: ActionQueueKind,
+    val waitingSinceMs: Long,
+    val sortTimestampMs: Long,
+    val prompt: PromptSnapshot? = null,
+    val isEnriching: Boolean = false,
+)
+
+/**
+ * Exact Kevin Action Queue eligibility and priority sorting:
+ * - Tier 0: BLOCKED (always included even if read), oldest waitingSince first
+ * - Tier 1: ERROR + unread, newest activity first
+ * - Tier 2: DONE or IDLE + unread, newest activity first
+ * - Tie-breakers: hostName ASC, hostId ASC, surfaceId ASC
+ */
+object ActionQueueEngine {
+    fun buildQueue(
+        agents: List<AgentItem>,
+        promptsBySurface: Map<String, PromptSnapshot> = emptyMap(),
+        enrichingSurfaces: Set<String> = emptySet(),
+    ): List<ActionQueueItem> {
+        val items = agents.mapNotNull { agent ->
+            val kind = when {
+                agent.status == AgentStatus.BLOCKED -> ActionQueueKind.BLOCKED
+                agent.status == AgentStatus.ERROR && agent.isUnread -> ActionQueueKind.ERROR
+                (agent.status == AgentStatus.DONE || agent.status == AgentStatus.IDLE) && agent.isUnread -> ActionQueueKind.DONE
+                else -> null
+            } ?: return@mapNotNull null
+
+            val sortTs = maxOf(agent.lastActivityMs, agent.waitingSinceMs)
+            ActionQueueItem(
+                agent = agent,
+                kind = kind,
+                waitingSinceMs = agent.waitingSinceMs,
+                sortTimestampMs = sortTs,
+                prompt = promptsBySurface[agent.surfaceId],
+                isEnriching = agent.surfaceId in enrichingSurfaces,
+            )
+        }
+
+        return items.sortedWith(
+            Comparator { a, b ->
+                if (a.kind.tier != b.kind.tier) {
+                    return@Comparator a.kind.tier.compareTo(b.kind.tier)
+                }
+                val timeCmp = if (a.kind == ActionQueueKind.BLOCKED) {
+                    a.waitingSinceMs.compareTo(b.waitingSinceMs) // oldest blocked first
+                } else {
+                    b.sortTimestampMs.compareTo(a.sortTimestampMs) // newest error/done first
+                }
+                if (timeCmp != 0) return@Comparator timeCmp
+                val hostNameCmp = a.agent.hostName.compareTo(b.agent.hostName, ignoreCase = true)
+                if (hostNameCmp != 0) return@Comparator hostNameCmp
+                val hostIdCmp = a.agent.hostId.compareTo(b.agent.hostId)
+                if (hostIdCmp != 0) return@Comparator hostIdCmp
+                a.agent.surfaceId.compareTo(b.agent.surfaceId)
+            }
+        )
+    }
+}
+
+// --- kevind Transcript & Unread Wire Models ---
+
+@Serializable
+data class BlobRef(
+    val offset: Long = 0,
+    val length: Int = 0,
+    val bytes: Int = 0,
+)
+
+@Serializable
+data class ToolSummaryWire(
+    val name: String = "",
+    val summary: String = "",
+    val blob: BlobRef? = null,
+)
+
+@Serializable
+data class ImageRefWire(
+    val blob: BlobRef? = null,
+)
+
+@Serializable
+data class ProjectedTranscriptRow(
+    val seq: Int = 0,
+    val byteOff: Long = 0,
+    val byteLen: Int = 0,
+    val type: String = "",
+    val role: String = "assistant",
+    val ts: String? = null,
+    val text: String = "",
+    val tools: List<ToolSummaryWire> = emptyList(),
+    val images: List<ImageRefWire> = emptyList(),
+)
+
+@Serializable
+data class ProjectedTailResponse(
+    val path: String = "",
+    val fileSize: Long = 0,
+    val totalRows: Int = 0,
+    val nextSeq: Int = 0,
+    val rows: List<ProjectedTranscriptRow> = emptyList(),
+)
+
+@Serializable
+data class ProjectedPageResponse(
+    val path: String = "",
+    val fileSize: Long = 0,
+    val totalRows: Int = 0,
+    val before: Int = 0,
+    val hasMore: Boolean = false,
+    val rows: List<ProjectedTranscriptRow> = emptyList(),
+)
+
+@Serializable
+data class ProjectedSinceResponse(
+    val path: String = "",
+    val fileSize: Long = 0,
+    val totalRows: Int = 0,
+    val nextSeq: Int = 0,
+    val reset: Boolean = false,
+    val rows: List<ProjectedTranscriptRow> = emptyList(),
+)
+
+@Serializable
+data class WatermarkRow(
+    val agentId: String = "",
+    val unread: Boolean = false,
+    val status: String? = null,
+    val readAt: Long = 0,
+    val updatedAt: Long = 0,
+    val seq: Int = 0,
+)
+
+@Serializable
+data class HelperSummaryPane(
+    val session: String? = null,
+    val pid: Int? = null,
+    val k: String = "",
+    val text: String = "",
+    val at: Long = 0,
+)
+
+@Serializable
+data class HelperStatusPane(
+    val status: String = "",
+    val pid: Int? = null,
+    val session: String? = null,
+)
+
+@Serializable
+data class HelperSummariesFile(
+    val v: Int = 1,
+    val boot: String? = null,
+    val wrote: Long = 0,
+    val panes: Map<String, HelperSummaryPane> = emptyMap(),
+)
+
+@Serializable
+data class HelperStatusesFile(
+    val v: Int = 1,
+    val boot: String? = null,
+    val wrote: Long = 0,
+    val panes: Map<String, HelperStatusPane> = emptyMap(),
+)
+
+// --- cmux Render Grid Models (cmux.render-grid.v1) ---
+
+@Serializable
+data class CmuxCursor(
+    val row: Int = 0,
+    val column: Int = 0,
+    val visible: Boolean = true,
+    val style: String = "block",
+    val blinking: Boolean = false,
+)
+
+@Serializable
+data class CmuxMode(
+    val code: Int = 0,
+    val ansi: Boolean = false,
+    val on: Boolean = false,
+)
+
+@Serializable
+data class CmuxStyle(
+    val id: Int = 0,
+    val foreground: String? = null,
+    @SerialName("foreground_source") val foregroundSource: String? = null,
+    @SerialName("foreground_palette_index") val foregroundPaletteIndex: Int? = null,
+    val background: String? = null,
+    @SerialName("background_source") val backgroundSource: String? = null,
+    @SerialName("background_palette_index") val backgroundPaletteIndex: Int? = null,
+    val bold: Boolean = false,
+    val faint: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val inverse: Boolean = false,
+    val strikethrough: Boolean = false,
+)
+
+@Serializable
+data class CmuxSpan(
+    val row: Int = 0,
+    val column: Int = 0,
+    val text: String = "",
+    @SerialName("style_id") val styleId: Int = 0,
+    @SerialName("cell_width") val cellWidth: Int = 0,
+)
+
+@Serializable
+data class CmuxTerminalTheme(
+    val foreground: String? = null,
+    val background: String? = null,
+    val cursor: String? = null,
+    val palette: List<String> = emptyList(),
+)
+
+@Serializable
+data class CmuxGrid(
+    val format: String = "cmux.render-grid.v1",
+    @SerialName("surface_id") val surfaceId: String = "",
+    val anchor: String = "screen",
+    val columns: Int = 80,
+    val rows: Int = 24,
+    val full: Boolean = true,
+    @SerialName("active_screen") val activeScreen: String = "primary",
+    val cursor: CmuxCursor? = null,
+    val modes: List<CmuxMode> = emptyList(),
+    @SerialName("modes_unchanged") val modesUnchanged: Boolean = false,
+    val styles: List<CmuxStyle> = emptyList(),
+    @SerialName("row_spans") val rowSpans: List<CmuxSpan> = emptyList(),
+    @SerialName("row_spans_delta") val rowSpansDelta: Boolean = false,
+    @SerialName("dirty_rows") val dirtyRows: List<Int> = emptyList(),
+    @SerialName("scrollback_rows") val scrollbackRows: Int = 0,
+    @SerialName("scrollback_spans") val scrollbackSpans: List<CmuxSpan> = emptyList(),
+    @SerialName("scrollback_unchanged") val scrollbackUnchanged: Boolean = false,
+    @SerialName("terminal_theme") val terminalTheme: CmuxTerminalTheme? = null,
+    @SerialName("theme_unchanged") val themeUnchanged: Boolean = false,
+) {
+    fun hasBracketedPaste(): Boolean =
+        modes.any { it.code == 2004 && !it.ansi && it.on }
+
+    fun mergeWith(previous: CmuxGrid?): CmuxGrid {
+        if (previous == null) return this
+        val mergedModes = if (modesUnchanged) previous.modes else modes
+        val mergedTheme = if (themeUnchanged) previous.terminalTheme else terminalTheme
+        val mergedScrollback = if (scrollbackUnchanged) previous.scrollbackSpans else scrollbackSpans
+        val mergedScrollbackRows = if (scrollbackUnchanged) previous.scrollbackRows else scrollbackRows
+        val mergedSpans = if (rowSpansDelta) {
+            val dirtySet = dirtyRows.toSet()
+            val kept = previous.rowSpans.filterNot { it.row in dirtySet }
+            (kept + rowSpans).sortedWith(compareBy<CmuxSpan> { it.row }.thenBy { it.column })
+        } else {
+            rowSpans
+        }
+        val mergedStyles = if (styles.isEmpty() && previous.styles.isNotEmpty()) previous.styles else styles
+        return copy(
+            modes = mergedModes,
+            terminalTheme = mergedTheme,
+            scrollbackSpans = mergedScrollback,
+            scrollbackRows = mergedScrollbackRows,
+            rowSpans = mergedSpans,
+            styles = mergedStyles,
+            rowSpansDelta = false,
+            dirtyRows = emptyList(),
+        )
+    }
+
+    /** Reconstructs plain text lines of the visible screen for prompt detection and fingerprinting. */
+    fun extractScreenLines(): List<String> {
+        val byRow = rowSpans.groupBy { it.row }
+        return (0 until rows).map { r ->
+            val spans = byRow[r]?.sortedBy { it.column } ?: return@map ""
+            val sb = StringBuilder()
+            var col = 0
+            for (span in spans) {
+                if (span.column > col) {
+                    repeat(span.column - col) { sb.append(' ') }
+                    col = span.column
+                }
+                sb.append(span.text)
+                col += maxOf(span.cellWidth, span.text.length)
+            }
+            sb.toString().trimEnd()
+        }
+    }
+}

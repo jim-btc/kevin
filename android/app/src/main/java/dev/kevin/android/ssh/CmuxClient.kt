@@ -1,0 +1,546 @@
+package dev.kevin.android.ssh
+
+import dev.kevin.android.model.AgentItem
+import dev.kevin.android.model.AgentStatus
+import dev.kevin.android.model.AgentSummary
+import dev.kevin.android.model.CmuxGrid
+import dev.kevin.android.model.CmuxWorkspaceGroup
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+import java.io.BufferedReader
+import java.io.Closeable
+import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+sealed interface CmuxConnectionStatus {
+    data object Disconnected : CmuxConnectionStatus
+    data object Connecting : CmuxConnectionStatus
+    data class Connected(val generation: Long, val socketPath: String) : CmuxConnectionStatus
+    data class Unavailable(val reason: String, val detail: String) : CmuxConnectionStatus
+}
+
+/**
+ * Runs Kevin's exact `cmux_host_loop.py` over a single SSH `/bin/sh -s` exec channel
+ * and speaks its NDJSON command/event protocol.
+ */
+class CmuxClient(
+    private val scope: CoroutineScope,
+    private val ssh: SshSessionManager,
+    private val hostId: String,
+    private val hostName: String,
+    private val clientId: String,
+    private val hostLoopPythonSource: String,
+) : Closeable {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
+    private val writeMutex = Mutex()
+    private val attachMutex = Mutex()
+    private val nextCmdId = AtomicInteger(1)
+    private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
+
+    @Volatile
+    private var execStream: ExecStream? = null
+
+    @Volatile
+    private var currentGen: Long = 0L
+
+    @Volatile
+    private var hostClockOffsetSec: Double = 0.0
+
+    private val attachments = ConcurrentHashMap<String, String>() // surfaceId -> attachmentId
+    private val workspacesById = LinkedHashMap<String, JsonObject>()
+    private var workspaceOrder = listOf<String>()
+    private val groupsById = LinkedHashMap<String, CmuxWorkspaceGroup>()
+    private var groupOrder = listOf<String>()
+
+    private var readerJob: Job? = null
+    private var pingJob: Job? = null
+
+    private val _status = MutableStateFlow<CmuxConnectionStatus>(CmuxConnectionStatus.Disconnected)
+    val status: StateFlow<CmuxConnectionStatus> = _status
+
+    private val _rawAgents = MutableStateFlow<List<AgentItem>>(emptyList())
+    val rawAgents: StateFlow<List<AgentItem>> = _rawAgents
+
+    private val _grids = MutableStateFlow<Map<String, CmuxGrid>>(emptyMap())
+    val grids: StateFlow<Map<String, CmuxGrid>> = _grids
+
+    suspend fun start() {
+        close()
+        _status.value = CmuxConnectionStatus.Connecting
+        val stream = ssh.openExecStream("/bin/sh -s")
+        execStream = stream
+
+        val bootstrap = buildBootstrapScript(clientId, hostLoopPythonSource)
+        writeMutex.withLock {
+            stream.output.write(bootstrap.toByteArray(Charsets.UTF_8))
+            stream.output.flush()
+        }
+
+        readerJob = scope.launch(Dispatchers.IO) {
+            readLoop(stream)
+        }
+        pingJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(5_000)
+                runCatching { writeLine("""{"cmd":"ping"}""") }
+            }
+        }
+    }
+
+    private suspend fun readLoop(stream: ExecStream) {
+        val reader = BufferedReader(InputStreamReader(stream.input, Charsets.UTF_8), 65536)
+        try {
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isBlank() || !line.startsWith("{")) continue
+                handleEventLine(line)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            val err = IllegalStateException("cmux host loop closed")
+            pending.values.forEach { it.completeExceptionally(err) }
+            pending.clear()
+            attachments.clear()
+            if (_status.value !is CmuxConnectionStatus.Unavailable) {
+                _status.value = CmuxConnectionStatus.Disconnected
+            }
+        }
+    }
+
+    private fun handleEventLine(line: String) {
+        val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return
+        obj["now"]?.jsonPrimitive?.doubleOrNull?.let { hostNow ->
+            val localMono = System.nanoTime() / 1_000_000_000.0
+            hostClockOffsetSec = hostNow - localMono
+        }
+
+        when (obj["t"]?.jsonPrimitive?.content) {
+            "connected" -> {
+                val gen = obj["gen"]?.jsonPrimitive?.longOrNull ?: 1L
+                val sock = obj["socket"]?.jsonPrimitive?.content.orEmpty()
+                currentGen = gen
+                attachments.clear()
+                _status.value = CmuxConnectionStatus.Connected(gen, sock)
+            }
+
+            "unavailable" -> {
+                val reason = obj["reason"]?.jsonPrimitive?.content ?: "unavailable"
+                val detail = obj["detail"]?.jsonPrimitive?.content ?: "cmux is not running on this Mac"
+                _status.value = CmuxConnectionStatus.Unavailable(reason, detail)
+            }
+
+            "inventory" -> {
+                handleInventory(obj)
+            }
+
+            "grid" -> {
+                val surfaceId = obj["surface_id"]?.jsonPrimitive?.content ?: return
+                val gridElem = obj["grid"] ?: return
+                runCatching { json.decodeFromJsonElement<CmuxGrid>(gridElem) }.onSuccess { incoming ->
+                    val currentMap = _grids.value
+                    val merged = incoming.mergeWith(currentMap[surfaceId])
+                    _grids.value = currentMap + (surfaceId to merged)
+                }
+            }
+
+            "detached" -> {
+                val surfaceId = obj["surface_id"]?.jsonPrimitive?.content ?: return
+                attachments.remove(surfaceId)
+            }
+
+            "result" -> {
+                val id = obj["id"]?.jsonPrimitive?.intOrNull ?: return
+                val deferred = pending.remove(id) ?: return
+                val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                if (ok) {
+                    deferred.complete(obj)
+                } else {
+                    val errMsg = obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                        ?: "cmux command failed"
+                    deferred.completeExceptionally(IllegalStateException(errMsg))
+                }
+            }
+        }
+    }
+
+    private fun handleInventory(obj: JsonObject) {
+        val isDelta = obj["delta"]?.jsonPrimitive?.booleanOrNull == true
+        val wsArray = obj["workspaces"]?.jsonArray ?: JsonArray(emptyList())
+        val groupsArray = obj["groups"]?.jsonArray
+
+        synchronized(workspacesById) {
+            if (groupsArray != null) {
+                groupsById.clear()
+                val gOrder = mutableListOf<String>()
+                for (gElem in groupsArray) {
+                    val g = gElem.jsonObject
+                    val gid = g.strOrNull("id") ?: continue
+                    val gName = g.strOrNull("name").orEmpty()
+                    val gCollapsed = g["is_collapsed"]?.jsonPrimitive?.booleanOrNull == true
+                    val gPinned = g["is_pinned"]?.jsonPrimitive?.booleanOrNull == true
+                    groupsById[gid] = CmuxWorkspaceGroup(gid, gName, gCollapsed, gPinned)
+                    gOrder.add(gid)
+                }
+                groupOrder = gOrder
+            }
+
+            if (!isDelta) {
+                workspacesById.clear()
+                val order = mutableListOf<String>()
+                for (elem in wsArray) {
+                    val ws = elem.jsonObject
+                    val id = ws["id"]?.jsonPrimitive?.content ?: continue
+                    workspacesById[id] = ws
+                    order.add(id)
+                }
+                workspaceOrder = order
+            } else {
+                val ids = obj["workspace_ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.content }
+                for (elem in wsArray) {
+                    val ws = elem.jsonObject
+                    val id = ws["id"]?.jsonPrimitive?.content ?: continue
+                    workspacesById[id] = ws
+                }
+                if (ids != null) {
+                    workspaceOrder = ids
+                    workspacesById.keys.retainAll(ids.toSet())
+                }
+            }
+
+            val parsed = mutableListOf<AgentItem>()
+            for (wsId in workspaceOrder) {
+                val ws = workspacesById[wsId] ?: continue
+                val wsTitle = ws.strOrNull("title").orEmpty()
+                val wsCwd = ws.strOrNull("current_directory").orEmpty()
+                val wsUnread = ws["has_unread"]?.jsonPrimitive?.booleanOrNull == true
+                val wsPinned = ws["is_pinned"]?.jsonPrimitive?.booleanOrNull == true
+                val wsGroupId = ws.strOrNull("group_id")
+                val wsGroup = wsGroupId?.let { groupsById[it] }
+                val wsGroupOrder = wsGroupId?.let { gid ->
+                    val idx = groupOrder.indexOf(gid)
+                    if (idx >= 0) idx else Int.MAX_VALUE - 1
+                } ?: Int.MAX_VALUE
+                val wsLastActivityMs = ((ws["last_activity_at"]?.jsonPrimitive?.doubleOrNull ?: 0.0) * 1000.0).toLong()
+                val terminals = ws["terminals"]?.jsonArray ?: continue
+
+                for (tElem in terminals) {
+                    val t = tElem.jsonObject
+                    val surfaceId = t.strOrNull("id") ?: continue
+                    val title = t.strOrNull("title").orEmpty()
+                    val cwd = t.strOrNull("current_directory") ?: wsCwd
+                    val repoName = t.strOrNull("repo_name")
+                    val agentSource = t.strOrNull("agent_source")
+                    val agentState = t.strOrNull("agent_state")
+                    val tty = t.strOrNull("tty")
+                    val fgPid = t["foreground_pid"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.intOrNull
+                    val outputAtMs = t["output_at_ms"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.longOrNull ?: 0L
+
+                    val sumObj = t["summary"] as? JsonObject
+                    val summary = sumObj?.let { s ->
+                        val text = s.strOrNull("text").orEmpty()
+                        val k = s.strOrNull("k").orEmpty()
+                        val at = s["at"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.longOrNull ?: outputAtMs
+                        if (text.isNotEmpty() || k.isNotEmpty()) AgentSummary(k, text, at) else null
+                    }
+
+                    val status = AgentStatus.resolve(
+                        agentState = agentState,
+                        summaryKind = summary?.kind,
+                        hasAgentSource = !agentSource.isNullOrBlank(),
+                    )
+                    val lastActivity = maxOf(summary?.atMs ?: 0L, outputAtMs, wsLastActivityMs)
+
+                    parsed.add(
+                        AgentItem(
+                            hostId = hostId,
+                            hostName = hostName,
+                            workspaceId = wsId,
+                            workspaceTitle = wsTitle,
+                            groupId = wsGroupId,
+                            groupName = wsGroup?.name?.takeIf { it.isNotBlank() },
+                            groupOrder = wsGroupOrder,
+                            groupCollapsedByDefault = wsGroup?.isCollapsed == true,
+                            isPinned = wsPinned || (wsGroup?.isPinned == true),
+                            surfaceId = surfaceId,
+                            title = title,
+                            cwd = cwd,
+                            repoName = repoName,
+                            agentSource = agentSource,
+                            status = status,
+                            summary = summary,
+                            isUnread = wsUnread,
+                            waitingSinceMs = summary?.atMs ?: lastActivity,
+                            lastActivityMs = lastActivity,
+                            tty = tty,
+                            foregroundPid = fgPid,
+                            rawAgentState = agentState,
+                        )
+                    )
+                }
+            }
+            _rawAgents.value = parsed
+        }
+    }
+
+    private fun hostDeadline(secondsAhead: Double = 9.5): Double {
+        val localMono = System.nanoTime() / 1_000_000_000.0
+        return localMono + hostClockOffsetSec + secondsAhead
+    }
+
+    private suspend fun writeLine(jsonLine: String) {
+        val stream = execStream ?: error("cmux loop not running")
+        writeMutex.withLock {
+            stream.output.write((jsonLine + "\n").toByteArray(Charsets.UTF_8))
+            stream.output.flush()
+        }
+    }
+
+    private suspend fun sendCommand(
+        cmd: String,
+        timeoutMs: Long = 10_000,
+        builder: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit = {},
+    ): JsonObject {
+        val gen = currentGen
+        if (gen <= 0L) error("cmux not connected yet")
+        val id = nextCmdId.getAndIncrement()
+        val deferred = CompletableDeferred<JsonObject>()
+        pending[id] = deferred
+
+        val payload = buildJsonObject {
+            put("id", id)
+            put("gen", gen)
+            put("cmd", cmd)
+            put("deadline", hostDeadline(timeoutMs / 1000.0 * 0.95))
+            builder()
+        }
+        writeLine(payload.toString())
+        return try {
+            withTimeout(timeoutMs) { deferred.await() }
+        } catch (t: Throwable) {
+            pending.remove(id)
+            throw t
+        }
+    }
+
+    suspend fun attach(surfaceId: String, cols: Int? = null, rows: Int? = null, takeViewport: Boolean = false): String =
+        attachMutex.withLock {
+            attachments[surfaceId]?.let { existing ->
+                if (cols != null && rows != null) {
+                    runCatching { resizeViewportInternal(surfaceId, existing, cols, rows, takeViewport) }
+                }
+                return@withLock existing
+            }
+            val res = sendCommand("attach") {
+                put("surface_id", surfaceId)
+                if (cols != null && rows != null) {
+                    put("columns", cols.coerceIn(20, 300))
+                    put("rows", rows.coerceIn(5, 120))
+                    put("take", takeViewport)
+                }
+            }
+            val attachment = res["attachment"]?.jsonPrimitive?.content ?: error("Missing attachment ID")
+            attachments[surfaceId] = attachment
+            attachment
+        }
+
+    private suspend fun resizeViewportInternal(surfaceId: String, att: String, cols: Int, rows: Int, take: Boolean) {
+        sendCommand("viewport") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+            put("columns", cols.coerceIn(20, 300))
+            put("rows", rows.coerceIn(5, 120))
+            put("take", take)
+        }
+    }
+
+    suspend fun detach(surfaceId: String) {
+        val att = attachments.remove(surfaceId) ?: return
+        runCatching {
+            sendCommand("detach") {
+                put("surface_id", surfaceId)
+                put("attachment", att)
+            }
+        }
+    }
+
+    suspend fun refreshInventory() {
+        runCatching { sendCommand("refresh") }
+    }
+
+    suspend fun resizeViewport(surfaceId: String, cols: Int, rows: Int, take: Boolean = true) {
+        val att = attachments[surfaceId] ?: attach(surfaceId, cols, rows, take)
+        resizeViewportInternal(surfaceId, att, cols, rows, take)
+    }
+
+    suspend fun clearViewport(surfaceId: String) {
+        val att = attachments[surfaceId] ?: return
+        runCatching {
+            sendCommand("clear_viewport") {
+                put("surface_id", surfaceId)
+                put("attachment", att)
+            }
+        }
+    }
+
+    suspend fun sendInput(surfaceId: String, text: String, paste: Boolean = false) {
+        val att = attachments[surfaceId] ?: attach(surfaceId)
+        sendCommand("input") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+            put("text", text)
+            if (paste) put("paste", true)
+        }
+    }
+
+    suspend fun sendKey(surfaceId: String, key: String) {
+        val att = attachments[surfaceId] ?: attach(surfaceId)
+        sendCommand("key") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+            put("key", key)
+        }
+    }
+
+    suspend fun scroll(surfaceId: String, lines: Int, col: Int = 0, row: Int = 0) {
+        val att = attachments[surfaceId] ?: attach(surfaceId)
+        sendCommand("scroll") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+            put("lines", lines.coerceIn(-10, 10))
+            put("column", col)
+            put("row", row)
+        }
+    }
+
+    suspend fun settle(surfaceId: String) {
+        val att = attachments[surfaceId] ?: attach(surfaceId)
+        sendCommand("settle") {
+            put("surface_id", surfaceId)
+            put("attachment", att)
+        }
+    }
+
+    suspend fun readLiveGrid(surfaceId: String): CmuxGrid? {
+        attach(surfaceId)
+        runCatching { settle(surfaceId) }
+        repeat(15) {
+            _grids.value[surfaceId]?.let { return it }
+            delay(100)
+        }
+        return _grids.value[surfaceId]
+    }
+
+    /**
+     * Sends a chat message cleanly via bracketed paste + settle + Enter
+     * (matching Kevin iOS `CmuxChatTyping`).
+     */
+    suspend fun sendChatMessage(surfaceId: String, message: String) {
+        val trimmed = message.trim()
+        if (trimmed.isEmpty()) return
+        val grid = readLiveGrid(surfaceId)
+        val usePaste = grid?.hasBracketedPaste() == true
+        sendInput(surfaceId, trimmed, paste = usePaste)
+        delay(120)
+        sendKey(surfaceId, "enter")
+    }
+
+    /**
+     * Re-reads the live screen and verifies the fingerprint before sending a prompt choice key,
+     * ensuring we never send blind keystrokes if a prompt changed or dismissed.
+     */
+    suspend fun submitVerifiedChoice(surfaceId: String, expectedFingerprint: String, keyToSend: String): Result<Unit> {
+        return runCatching {
+            val freshGrid = readLiveGrid(surfaceId) ?: error("Unable to read live terminal screen")
+            val freshPrompt = PromptParser.parse(freshGrid)
+            if (freshPrompt.fingerprint != expectedFingerprint) {
+                error("Screen changed — refreshed prompt before sending keys")
+            }
+            if (keyToSend.length == 1 && (keyToSend[0].isDigit() || keyToSend[0].isLetter())) {
+                sendInput(surfaceId, keyToSend, paste = false)
+                if (keyToSend.equals("y", true) || keyToSend.equals("n", true)) {
+                    delay(80)
+                    sendKey(surfaceId, "enter")
+                }
+            } else {
+                sendKey(surfaceId, keyToSend)
+            }
+        }
+    }
+
+    override fun close() {
+        pingJob?.cancel()
+        readerJob?.cancel()
+        attachments.clear()
+        runCatching { execStream?.close() }
+        execStream = null
+        currentGen = 0L
+        _status.value = CmuxConnectionStatus.Disconnected
+    }
+
+    companion object {
+        private fun JsonObject.strOrNull(key: String): String? {
+            val el = this[key] ?: return null
+            if (el is JsonNull) return null
+            return el.jsonPrimitive.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+        }
+
+        private fun shellQuote(value: String): String =
+            "'" + value.replace("'", "'\\''") + "'"
+
+        fun buildBootstrapScript(clientId: String, pythonProgram: String): String {
+            val sysPy = shellQuote("/usr/bin/python3")
+            val others = listOf("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
+                .joinToString(" ") { shellQuote(it) }
+            return buildString {
+                append("{\n")
+                append("p=\n")
+                append("if /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x $sysPy ]; then\n")
+                append("p=$sysPy\n")
+                append("else\n")
+                append("for c in $others; do\n")
+                append("if [ -x \"\$c\" ]; then p=\$c; break; fi\n")
+                append("done\n")
+                append("fi\n")
+                append("if [ -z \"\$p\" ]; then\n")
+                append("printf '%s\\n' '{\"t\":\"unavailable\",\"reason\":\"python_missing\"}'\n")
+                append("exit 0\n")
+                append("fi\n")
+                append("exec \"\$p\" -I -u -c ")
+                append(shellQuote(pythonProgram))
+                append(" loop ")
+                append(shellQuote(clientId))
+                append("\n}\n")
+            }
+        }
+    }
+}

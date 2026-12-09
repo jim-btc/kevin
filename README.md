@@ -4,15 +4,19 @@
 
 # Kevin
 
-**Your Mac's coding agents, run from an iPhone, iPhone Duo, or iPad over SSH - straight into `cmux`, zero relay servers, zero `herdr` required.**
+**Your Mac's coding agents, run from an Android (Pixel), iPhone, iPhone Duo, or iPad over SSH - straight into `cmux`, zero relay servers, zero `herdr` required.**
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-6F42C1?style=flat-square)](LICENSE)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF?logo=kotlin&logoColor=white&style=flat-square)](android/README.md)
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=black&style=flat-square)](android/README.md)
 [![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white&style=flat-square)](https://www.swift.org)
 [![iOS](https://img.shields.io/badge/iOS-18%2B-000000?logo=apple&logoColor=white&style=flat-square)](https://developer.apple.com/ios/)
 
 </div>
 
 ---
+
+> **Android Fork (`jim-btc/kevin`):** This fork adds a native Kotlin + Jetpack Compose Android client in [`android/`](android/README.md) built for Pixel devices, speaking the same direct SSH + `cmux` + `kevind` WebSocket protocol alongside the upstream iOS app and Mac host helper (`plugin/helper`). See [`android/README.md`](android/README.md) to build and sideload the APK.
 
 If you run five or ten coding agents at once on a Mac, walking away from your desk usually means coming back to three blocked permission prompts and an hour of wasted time. **Kevin** is a native iOS control room that connects straight to your Mac over SSH into `cmux` (plus `tmux`, `rex`, `herdr-core`, and `herdr`) so you can approve prompts, review diffs, read 4,000-turn transcripts at 60 fps, and steer multi-agent swarms from your pocket.
 

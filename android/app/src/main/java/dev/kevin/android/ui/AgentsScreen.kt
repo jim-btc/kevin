@@ -1,0 +1,825 @@
+package dev.kevin.android.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Difference
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.kevin.android.model.ActionQueueItem
+import dev.kevin.android.model.ActionQueueKind
+import dev.kevin.android.model.AgentItem
+import dev.kevin.android.model.AgentStatus
+import dev.kevin.android.model.AuthType
+import dev.kevin.android.model.ConnectionState
+import dev.kevin.android.model.HostProfile
+import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.ssh.ProviderQuota
+import dev.kevin.android.ui.theme.KevinColors
+import dev.kevin.android.viewmodel.DetailSurface
+
+@Composable
+fun AgentsScreen(
+    connectionState: ConnectionState,
+    hosts: List<HostProfile>,
+    lastHostId: String?,
+    activeHost: HostProfile?,
+    agents: List<AgentItem>,
+    queue: List<ActionQueueItem>,
+    quotas: List<ProviderQuota>,
+    isLoadingQuotas: Boolean,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onRefreshQuotas: () -> Unit,
+    onConnectHost: (HostProfile) -> Unit,
+    onGoToHosts: () -> Unit,
+    onOpenAgent: (surfaceId: String, surface: DetailSurface) -> Unit,
+    onEnrichPrompt: (String) -> Unit,
+    onSubmitChoice: (String, PromptChoice) -> Unit,
+    onDismissBlocked: (String) -> Unit,
+) {
+    val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
+    var showQuotaDetails by remember { mutableStateOf(false) }
+    val collapsedGroups = remember { mutableStateMapOf<String, Boolean>() }
+    val agentGroups = remember(agents) { groupAgentsForDisplay(agents) }
+
+    KevinPullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRefresh,
+        enabled = connectionState is ConnectionState.Connected || connectionState is ConnectionState.Error,
+        modifier = Modifier
+            .fillMaxSize()
+            .background(KevinColors.Background),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "Agents",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = KevinColors.TextPrimary,
+                        )
+                        val subtitle = when (connectionState) {
+                            is ConnectionState.Connected -> "${connectionState.hostName} · ${agents.size} active panes"
+                            is ConnectionState.Connecting -> connectionState.stage
+                            is ConnectionState.Error -> "Connection error · pull to retry"
+                            is ConnectionState.Disconnected -> "Not connected"
+                        }
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+
+                    if (connectionState is ConnectionState.Connected || connectionState is ConnectionState.Error) {
+                        RefreshHeaderButton(
+                            isRefreshing = isRefreshing,
+                            onClick = onRefresh,
+                            contentDescription = "Refresh agents",
+                        )
+                    }
+                }
+            }
+
+        if (connectionState !is ConnectionState.Connected) {
+            if (connectionState is ConnectionState.Connecting) {
+                item {
+                    Surface(
+                        color = KevinColors.SurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, KevinColors.Border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = KevinColors.Accent,
+                            )
+                            Text(
+                                text = connectionState.stage,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = KevinColors.TextPrimary,
+                            )
+                        }
+                    }
+                }
+            } else if (connectionState is ConnectionState.Error) {
+                item {
+                    Surface(
+                        color = KevinColors.StatusError.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, KevinColors.StatusError.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = connectionState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.StatusError,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                }
+            }
+
+            if (hosts.isNotEmpty()) {
+                val orderedHosts = hosts.sortedByDescending { it.id == lastHostId }
+                item {
+                    Text(
+                        text = "RECENT HOSTS",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = KevinColors.TextMuted,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+                items(orderedHosts, key = { "recent-host-${it.id}" }) { host ->
+                    val isLastUsed = host.id == lastHostId
+                    val isConnectingThis = connectionState is ConnectionState.Connecting && activeHost?.id == host.id
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isLastUsed) KevinColors.Accent.copy(alpha = 0.5f) else KevinColors.Border,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = connectionState !is ConnectionState.Connecting) {
+                                onConnectHost(host)
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Computer,
+                                contentDescription = null,
+                                tint = if (isLastUsed) KevinColors.Accent else KevinColors.TextSecondary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = host.name.ifBlank { host.host },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = KevinColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isLastUsed) {
+                                        Surface(
+                                            color = KevinColors.AccentSoft,
+                                            shape = RoundedCornerShape(999.dp),
+                                        ) {
+                                            Text(
+                                                text = "Last used",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = KevinColors.Accent,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "${host.username}@${host.host}:${host.port} · ${if (host.authType == AuthType.PRIVATE_KEY) "SSH Key" else "Password"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = KevinColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Button(
+                                onClick = { onConnectHost(host) },
+                                enabled = connectionState !is ConnectionState.Connecting,
+                                colors = ButtonDefaults.buttonColors(containerColor = KevinColors.Accent),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                if (isConnectingThis) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = KevinColors.TextPrimary,
+                                    )
+                                } else {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("Connect", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+                item {
+                    OutlinedButton(
+                        onClick = onGoToHosts,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Manage Hosts")
+                    }
+                }
+            } else {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                        border = BorderStroke(1.dp, KevinColors.Border),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Connect to your Mac",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = KevinColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Add your Mac in the Hosts tab to stream cmux workspaces, coding agents (Antigravity, Claude Code, Codex), and Action Queue prompts over SSH.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KevinColors.TextSecondary,
+                            )
+                            Button(
+                                onClick = onGoToHosts,
+                                colors = ButtonDefaults.buttonColors(containerColor = KevinColors.Accent),
+                            ) {
+                                Text("Open Hosts")
+                            }
+                        }
+                    }
+                }
+            }
+            return@LazyColumn
+        }
+
+        if (!connectionState.cmuxConnected && !connectionState.cmuxWarning.isNullOrBlank()) {
+            item {
+                Surface(
+                    color = KevinColors.StatusNeedsYou.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KevinColors.StatusNeedsYou.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "cmux: ${connectionState.cmuxWarning}. You can still open a live SSH Shell from the Shell tab.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KevinColors.StatusNeedsYou,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        }
+
+        // V2: Subscription Quota Headroom strip + expandable dropdown
+        item {
+            QuotaHeadroomStrip(
+                quotas = quotas,
+                isLoading = isLoadingQuotas,
+                expanded = showQuotaDetails,
+                onToggleExpanded = { showQuotaDetails = !showQuotaDetails },
+                onRefresh = onRefreshQuotas,
+            )
+        }
+
+        // Inline Needs You triage deck at top (just like Kevin iOS!)
+        if (needsYou.isNotEmpty()) {
+            item {
+                Text(
+                    text = "NEEDS YOU (${needsYou.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = KevinColors.StatusNeedsYou,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            items(needsYou.take(3), key = { "needs-${it.agent.surfaceId}" }) { item ->
+                LaunchedEffect(item.agent.surfaceId) {
+                    if (item.prompt == null && !item.isEnriching) {
+                        onEnrichPrompt(item.agent.surfaceId)
+                    }
+                }
+                NeedsYouInlineCard(
+                    item = item,
+                    onSubmitChoice = { choice -> onSubmitChoice(item.agent.surfaceId, choice) },
+                    onOpenChat = { onOpenAgent(item.agent.surfaceId, DetailSurface.CHAT) },
+                    onOpenTerminal = { onOpenAgent(item.agent.surfaceId, DetailSurface.TERMINAL) },
+                    onDismiss = { onDismissBlocked(item.agent.surfaceId) },
+                )
+            }
+        }
+
+        if (agents.isEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                        Text(
+                            text = "No cmux panes reported yet. Start cmux on your Mac or pull down to refresh.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            } else {
+                items(agentGroups, key = { "group-${it.key}" }) { group ->
+                    val hasUrgent = group.agents.any { it.status == AgentStatus.BLOCKED || it.status == AgentStatus.ERROR }
+                    val isCollapsed = collapsedGroups[group.key] ?: (group.defaultCollapsed && !hasUrgent)
+                    AgentGroupSection(
+                        group = group,
+                        isCollapsed = isCollapsed,
+                        onToggleCollapse = { collapsedGroups[group.key] = !isCollapsed },
+                        onOpenAgent = onOpenAgent,
+                    )
+                }
+            }
+        }
+    }
+}
+
+data class AgentGroupBucket(
+    val key: String,
+    val title: String,
+    val order: Int,
+    val defaultCollapsed: Boolean,
+    val agents: List<AgentItem>,
+)
+
+internal fun groupAgentsForDisplay(agents: List<AgentItem>): List<AgentGroupBucket> {
+    if (agents.isEmpty()) return emptyList()
+    val hasExplicitCmuxGroups = agents.any { !it.groupName.isNullOrBlank() }
+
+    val grouped = linkedMapOf<String, MutableList<AgentItem>>()
+    val meta = mutableMapOf<String, Triple<String, Int, Boolean>>()
+
+    for (agent in agents) {
+        val key: String
+        val title: String
+        val order: Int
+        val collapsed: Boolean
+
+        if (!agent.groupName.isNullOrBlank()) {
+            key = "cmux:${agent.groupId ?: agent.groupName}"
+            title = agent.groupName
+            order = agent.groupOrder
+            collapsed = agent.groupCollapsedByDefault
+        } else if (!hasExplicitCmuxGroups && !agent.repoName.isNullOrBlank()) {
+            key = "repo:${agent.repoName}"
+            title = agent.repoName
+            order = Int.MAX_VALUE - 1
+            collapsed = false
+        } else {
+            key = "ungrouped"
+            title = if (hasExplicitCmuxGroups) "Other" else "All Agents"
+            order = Int.MAX_VALUE
+            collapsed = false
+        }
+
+        grouped.getOrPut(key) { mutableListOf() }.add(agent)
+        if (key !in meta) {
+            meta[key] = Triple(title, order, collapsed)
+        }
+    }
+
+    return grouped.entries.map { (key, list) ->
+        val (title, order, collapsed) = meta[key]!!
+        AgentGroupBucket(
+            key = key,
+            title = title,
+            order = order,
+            defaultCollapsed = collapsed,
+            agents = list,
+        )
+    }.sortedWith(compareBy<AgentGroupBucket> { it.order }.thenBy { it.title.lowercase() })
+}
+
+@Composable
+private fun AgentGroupSection(
+    group: AgentGroupBucket,
+    isCollapsed: Boolean,
+    onToggleCollapse: () -> Unit,
+    onOpenAgent: (surfaceId: String, surface: DetailSurface) -> Unit,
+) {
+    val groupDotColor = when {
+        group.agents.any { it.status == AgentStatus.BLOCKED } -> KevinColors.StatusNeedsYou
+        group.agents.any { it.status == AgentStatus.ERROR } -> KevinColors.StatusError
+        group.agents.any { it.status == AgentStatus.WORKING } -> KevinColors.StatusWorking
+        else -> null
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onToggleCollapse)
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = if (isCollapsed) Icons.AutoMirrored.Filled.KeyboardArrowRight else Icons.Default.ExpandMore,
+                contentDescription = if (isCollapsed) "Expand group" else "Collapse group",
+                tint = KevinColors.TextMuted,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = group.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = KevinColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (groupDotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(groupDotColor),
+                )
+            }
+            Text(
+                text = "${group.agents.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = KevinColors.TextMuted,
+                modifier = Modifier.padding(end = 4.dp),
+            )
+        }
+
+        if (!isCollapsed) {
+            Surface(
+                color = KevinColors.Surface,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, KevinColors.Border.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column {
+                    group.agents.forEachIndexed { idx, agent ->
+                        AgentRowItem(
+                            agent = agent,
+                            onClickChat = { onOpenAgent(agent.surfaceId, DetailSurface.CHAT) },
+                            onClickTerminal = { onOpenAgent(agent.surfaceId, DetailSurface.TERMINAL) },
+                            onClickDiffs = { onOpenAgent(agent.surfaceId, DetailSurface.DIFFS) },
+                        )
+                        if (idx < group.agents.lastIndex) {
+                            HorizontalDivider(
+                                color = KevinColors.Border.copy(alpha = 0.45f),
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AgentStatusDot(status: AgentStatus, sizeDp: Int = 9) {
+    val color = statusColor(status)
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(color),
+    )
+}
+
+fun statusColor(status: AgentStatus): Color = when (status) {
+    AgentStatus.BLOCKED -> KevinColors.StatusNeedsYou
+    AgentStatus.ERROR -> KevinColors.StatusError
+    AgentStatus.WORKING -> KevinColors.StatusWorking
+    AgentStatus.DONE -> KevinColors.StatusReview
+    AgentStatus.IDLE -> KevinColors.StatusIdle
+    AgentStatus.UNKNOWN -> KevinColors.TextMuted
+}
+
+@Composable
+private fun QuotaHeadroomStrip(
+    quotas: List<ProviderQuota>,
+    isLoading: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            item {
+                Surface(
+                    onClick = if (quotas.isEmpty()) onRefresh else onToggleExpanded,
+                    color = KevinColors.Surface,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Speed,
+                            contentDescription = null,
+                            tint = KevinColors.TextSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (isLoading) "Quota…" else if (quotas.isEmpty()) "Check Quota" else "Quota",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KevinColors.TextSecondary,
+                        )
+                    }
+                }
+            }
+            items(quotas, key = { it.provider }) { q ->
+                val rem = q.minRemainingPercent ?: 100
+                val pillColor = when {
+                    rem <= 15 -> KevinColors.StatusError
+                    rem <= 40 -> KevinColors.StatusNeedsYou
+                    else -> KevinColors.StatusWorking
+                }
+                Surface(
+                    onClick = onToggleExpanded,
+                    color = pillColor.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, pillColor.copy(alpha = 0.4f)),
+                ) {
+                    Text(
+                        text = "${q.provider} ${rem}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = pillColor,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+
+        if (expanded && quotas.isNotEmpty()) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                border = BorderStroke(1.dp, KevinColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Subscription Headroom", style = MaterialTheme.typography.titleSmall, color = KevinColors.TextPrimary)
+                        RefreshHeaderButton(
+                            isRefreshing = isLoading,
+                            onClick = onRefresh,
+                            contentDescription = "Refresh quota",
+                            buttonSize = 26.dp,
+                            iconSize = 16.dp,
+                        )
+                    }
+                    quotas.forEach { provider ->
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(provider.provider, style = MaterialTheme.typography.labelMedium, color = KevinColors.TextPrimary)
+                            provider.windows.forEach { w ->
+                                val barColor = when {
+                                    w.remainingPercent <= 15 -> KevinColors.StatusError
+                                    w.remainingPercent <= 40 -> KevinColors.StatusNeedsYou
+                                    else -> KevinColors.StatusWorking
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(w.label, style = MaterialTheme.typography.labelSmall, color = KevinColors.TextSecondary)
+                                    Text("${w.remainingPercent}% left", style = MaterialTheme.typography.labelSmall, color = barColor)
+                                }
+                                LinearProgressIndicator(
+                                    progress = { (w.remainingPercent / 100f).coerceIn(0f, 1f) },
+                                    color = barColor,
+                                    trackColor = KevinColors.SurfaceHighlight,
+                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentRowItem(
+    agent: AgentItem,
+    onClickChat: () -> Unit,
+    onClickTerminal: () -> Unit,
+    onClickDiffs: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClickChat)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        // Line 1: status dot, display name, harness pill, unread dot, relative time
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            AgentStatusDot(agent.status)
+            Text(
+                text = agent.displayName,
+                style = MaterialTheme.typography.titleSmall,
+                color = KevinColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (!agent.agentSource.isNullOrBlank()) {
+                Text(
+                    text = agent.agentSource,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = KevinColors.TextMuted,
+                )
+            }
+            if (agent.isUnread) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(KevinColors.StatusReview),
+                )
+            }
+            Text(
+                text = formatRelativeTime(agent.lastActivityMs),
+                style = MaterialTheme.typography.labelSmall,
+                color = KevinColors.TextMuted,
+            )
+        }
+
+        // Line 2: workspace / cwd + quick surface icons
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val loc = buildList {
+                val cleanWs = AgentItem.stripLeadingStatusGlyphs(agent.workspaceTitle)
+                if (cleanWs.isNotBlank() && cleanWs != agent.displayName && cleanWs != agent.groupName) {
+                    add(cleanWs)
+                }
+                if (!agent.repoName.isNullOrBlank() && agent.repoName != agent.groupName && agent.repoName != agent.displayName) {
+                    add(agent.repoName)
+                }
+                if (agent.shortCwd.isNotBlank()) add(agent.shortCwd)
+            }.joinToString(" · ")
+
+            Text(
+                text = loc.ifBlank { agent.hostName },
+                style = MaterialTheme.typography.bodySmall,
+                color = KevinColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(4.dp))
+            IconButton(
+                onClick = onClickChat,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    Icons.Default.ChatBubbleOutline,
+                    contentDescription = "Open Chat",
+                    tint = KevinColors.TextSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            IconButton(
+                onClick = onClickTerminal,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    Icons.Default.Terminal,
+                    contentDescription = "Open Terminal",
+                    tint = KevinColors.TextSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            IconButton(
+                onClick = onClickDiffs,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    Icons.Default.Difference,
+                    contentDescription = "Open Diffs",
+                    tint = KevinColors.TextSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        // Line 3: concise 1-2 line summary preview
+        val summaryText = agent.summary?.text?.takeIf { it.isNotBlank() }
+        if (summaryText != null) {
+            Text(
+                text = summaryText,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontWeight = if (agent.status == AgentStatus.BLOCKED) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = if (agent.status == AgentStatus.BLOCKED) {
+                    KevinColors.StatusNeedsYou
+                } else {
+                    KevinColors.TextMuted
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+fun formatRelativeTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return ""
+    val diffSec = ((System.currentTimeMillis() - timestampMs) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60 -> "${diffSec}s"
+        diffSec < 3600 -> "${diffSec / 60}m"
+        diffSec < 86400 -> "${diffSec / 3600}h"
+        else -> "${diffSec / 86400}d"
+    }
+}
