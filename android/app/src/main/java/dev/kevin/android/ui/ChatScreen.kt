@@ -269,8 +269,10 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     var draft by remember { mutableStateOf("") }
     val timelineItems = remember(chatState.rows) { ChatRowFilter.buildTimeline(chatState.rows) }
+    var initialScrollSettled by remember(chatState.surfaceId) { mutableStateOf(false) }
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
+    val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) + timelineItems.size
     var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
 
@@ -316,32 +318,40 @@ fun ChatScreen(
         }
     }
 
-    // Auto-scroll to bottom only when opening a chat or when a newer turn arrives — never when loading older turns
-    LaunchedEffect(chatState.surfaceId, newestSeq) {
-        if (timelineItems.isNotEmpty() && newestSeq > lastAutoScrolledSeq) {
+    // Auto-scroll flush to the bottom anchor on open (instant) and when a newer turn arrives — never when loading older turns
+    LaunchedEffect(chatState.surfaceId, newestSeq, bottomAnchorIndex) {
+        if (timelineItems.isEmpty()) return@LaunchedEffect
+        if (!initialScrollSettled) {
+            listState.scrollToItem(bottomAnchorIndex)
+            kotlinx.coroutines.yield()
+            if (listState.canScrollForward) {
+                listState.scrollToItem(bottomAnchorIndex)
+            }
             lastAutoScrolledSeq = newestSeq
-            listState.animateScrollToItem(timelineItems.lastIndex)
+            initialScrollSettled = true
+        } else if (newestSeq > lastAutoScrolledSeq) {
+            lastAutoScrolledSeq = newestSeq
+            listState.animateScrollToItem(bottomAnchorIndex)
         }
     }
 
-    val showJumpToLatest by remember(chatState.surfaceId, timelineItems.size, chatState.hasMoreOlder) {
+    val showJumpToLatest by remember(chatState.surfaceId, bottomAnchorIndex, initialScrollSettled) {
         derivedStateOf {
-            val lastIdx = timelineItems.lastIndex
-            val totalLastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(lastIdx)
             val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-            lastIdx > 0 &&
+            initialScrollSettled &&
+                timelineItems.isNotEmpty() &&
                 listState.canScrollForward &&
                 lastVisibleIdx != null &&
-                lastVisibleIdx < totalLastIdx - 1
+                lastVisibleIdx < bottomAnchorIndex - 1
         }
     }
 
-    // Smoothly prefetch earlier turns as the user approaches the top of the scrollback
+    // Smoothly prefetch earlier turns as the user approaches the top of the scrollback (only after initial bottom scroll settles)
     val nearTop by remember(chatState.surfaceId) {
         derivedStateOf { listState.firstVisibleItemIndex <= 3 }
     }
-    LaunchedEffect(chatState.surfaceId, nearTop, chatState.hasMoreOlder, chatState.isLoading, timelineItems.size) {
-        if (nearTop && chatState.hasMoreOlder && !chatState.isLoading && timelineItems.size > 4 && lastAutoScrolledSeq >= 0) {
+    LaunchedEffect(chatState.surfaceId, initialScrollSettled, nearTop, chatState.hasMoreOlder, chatState.isLoading, timelineItems.size) {
+        if (initialScrollSettled && nearTop && chatState.hasMoreOlder && !chatState.isLoading && timelineItems.size > 4) {
             onLoadOlder()
         }
     }
@@ -467,6 +477,10 @@ fun ChatScreen(
                                     is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                                 }
                             }
+
+                            item(key = "bottom-anchor") {
+                                Spacer(modifier = Modifier.height(2.dp))
+                            }
                         }
 
                         androidx.compose.animation.AnimatedVisibility(
@@ -479,10 +493,8 @@ fun ChatScreen(
                         ) {
                             Surface(
                                 onClick = {
-                                    val targetIdx = (listState.layoutInfo.totalItemsCount - 1)
-                                        .coerceAtLeast(timelineItems.lastIndex.coerceAtLeast(0))
                                     coroutineScope.launch {
-                                        listState.animateScrollToItem(targetIdx)
+                                        listState.animateScrollToItem(bottomAnchorIndex)
                                     }
                                 },
                                 color = KevinColors.SurfaceElevated.copy(alpha = 0.95f),

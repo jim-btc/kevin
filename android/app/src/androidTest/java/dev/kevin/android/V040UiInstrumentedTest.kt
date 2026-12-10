@@ -27,13 +27,16 @@ import dev.kevin.android.model.AgentSummary
 import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.model.PromptSnapshot
+import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.ui.ActionQueueTriageSheet
 import dev.kevin.android.ui.AgentSearchAndFilterBar
+import dev.kevin.android.ui.ChatScreen
 import dev.kevin.android.ui.DiffstatBadge
 import dev.kevin.android.ui.FilterChipOption
 import dev.kevin.android.ui.PromptSnippetItem
 import dev.kevin.android.ui.SnippetsSheetDialog
 import dev.kevin.android.ui.theme.KevinTheme
+import dev.kevin.android.viewmodel.ChatSessionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -280,6 +283,55 @@ class V040UiInstrumentedTest {
         } finally {
             store.saveSnippets(original)
         }
+    }
+
+    @Test
+    fun chatScreenAutoScrollsToBottomWithoutTriggeringLoadOlder() {
+        var loadOlderCount = 0
+        val rows = (1..30).flatMap { idx ->
+            listOf(
+                ProjectedTranscriptRow(seq = idx * 2 - 1, role = "user", text = "User turn $idx"),
+                ProjectedTranscriptRow(
+                    seq = idx * 2,
+                    role = "assistant",
+                    text = if (idx == 30) {
+                        (1..12).joinToString("\n") { "Final detailed line $it" } + "\nLATEST_BOTTOM_MARKER"
+                    } else {
+                        "Assistant reply for turn $idx with several lines of output."
+                    },
+                ),
+            )
+        }
+
+        composeRule.setContent {
+            KevinTheme {
+                ChatScreen(
+                    agent = sampleAgent("surf-scroll", "Scroll Test", AgentStatus.IDLE),
+                    chatState = ChatSessionState(
+                        surfaceId = "surf-scroll",
+                        transcriptPath = "/tmp/test.jsonl",
+                        rows = rows,
+                        isLoading = false,
+                        hasMoreOlder = true,
+                    ),
+                    blockedQueueItem = null,
+                    queueCount = 0,
+                    onBack = {},
+                    onSwitchSurface = {},
+                    onJumpNext = {},
+                    onRefresh = {},
+                    onLoadOlder = { loadOlderCount++ },
+                    onSendMessage = {},
+                    onSubmitChoice = {},
+                    onRefreshPrompt = {},
+                    onDismissPrompt = {},
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("LATEST_BOTTOM_MARKER", substring = true).assertIsDisplayed()
+        assertEquals(0, loadOlderCount)
     }
 
     private fun sampleAgent(
