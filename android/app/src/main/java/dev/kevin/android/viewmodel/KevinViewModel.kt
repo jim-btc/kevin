@@ -397,9 +397,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         val host = _activeHost.value ?: return
         if (manualDisconnect || _pendingHostKeyChallenge.value != null) return
         viewModelScope.launch(Dispatchers.IO) {
-            val alive = ssh.isAlive()
-            if (!alive) {
-                maybeTriggerAutoReconnect("app resumed (stale ssh)", immediate = true)
+            val sshOk = ssh.isAlive()
+            val cmuxDown = cmux == null || cmux?.status?.value is CmuxConnectionStatus.Disconnected
+            val kevindDown = kevind == null || kevind?.connected?.value != true
+            if (!sshOk || (cmuxDown && kevindDown)) {
+                if (sshOk) ssh.disconnect()
+                maybeTriggerAutoReconnect("app resumed (stale ssh/bridges)", immediate = true)
+                return@launch
+            }
+            if (cmuxDown) {
+                ssh.disconnect()
+                maybeTriggerAutoReconnect("app resumed (cmux down)", immediate = true)
                 return@launch
             }
             runCatching { cmux?.refreshInventory() }
@@ -460,6 +468,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 _isReconnecting.value = false
+                if (!ssh.isConnected && _chatState.value.isLoading && _chatState.value.rows.isEmpty()) {
+                    _chatState.value = _chatState.value.copy(
+                        isLoading = false,
+                        isRefreshing = false,
+                        error = "Disconnected from Mac. Pull down to reconnect.",
+                    )
+                }
             }
         }
     }
@@ -495,7 +510,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun establishConnection(profile: HostProfile): Boolean {
-        disconnectInternal()
+        val sameHostReconnect = !manualDisconnect && _activeHost.value?.id == profile.id
+        disconnectInternal(preserveUiForSameHostReconnect = sameHostReconnect)
         _activeHost.value = profile
         _lastHostId.value = profile.id
         hostStore.setLastHostId(profile.id)
@@ -587,12 +603,28 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             refreshQuotas()
             refreshSwarms()
             var sawCmuxConnected = false
-            var prevKevindConnected = false
+            var restoredChatOnThisConnection = false
             collectorJobs += viewModelScope.launch {
-                kClient.connected.collect { kevindOk ->
-                    val becameConnected = kevindOk && !prevKevindConnected
-                    prevKevindConnected = kevindOk
-                    if (becameConnected && _selectedSurfaceId.value != null && _detailSurface.value == DetailSurface.CHAT) {
+                combine(kClient.connected, agents) { kevindOk, agentList ->
+                    kevindOk to agentList
+                }.collect { (kevindOk, agentList) ->
+                    val sid = _selectedSurfaceId.value
+                    if (!kevindOk) {
+                        restoredChatOnThisConnection = false
+                        return@collect
+                    }
+                    if (sid == null || _detailSurface.value != DetailSurface.CHAT) return@collect
+                    val cur = _chatState.value
+                    val hasKnownPath = (cur.surfaceId == sid && !cur.transcriptPath.isNullOrBlank()) ||
+                        _transcriptCache.value[sid] != null ||
+                        agentList.any { it.surfaceId == sid }
+                    val needsRestore = !restoredChatOnThisConnection ||
+                        cur.surfaceId != sid ||
+                        cur.rows.isEmpty() ||
+                        cur.error != null ||
+                        cur.isRefreshing
+                    if (hasKnownPath && needsRestore && chatLoadJob?.isActive != true) {
+                        restoredChatOnThisConnection = true
                         restoreActiveDetailAfterResumeOrReconnect(preferRefresh = true)
                     }
                 }
@@ -624,9 +656,18 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
             true
         } catch (t: Throwable) {
-            disconnectInternal()
+            disconnectInternal(preserveUiForSameHostReconnect = sameHostReconnect)
             if (t is HostKeyRejectedException) {
                 manualDisconnect = true
+            }
+            if (_chatState.value.rows.isEmpty()) {
+                _chatState.value = _chatState.value.copy(
+                    isLoading = false,
+                    isRefreshing = false,
+                    error = t.message ?: "SSH connection failed. Pull down to retry.",
+                )
+            } else {
+                _chatState.value = _chatState.value.copy(isLoading = false, isRefreshing = false)
             }
             _connectionState.value = ConnectionState.Error(t.message ?: "SSH connection failed")
             false
@@ -641,13 +682,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         connectJob?.cancel()
         connectJob = null
         viewModelScope.launch(Dispatchers.IO) {
-            disconnectInternal()
+            disconnectInternal(preserveUiForSameHostReconnect = false)
             _activeHost.value = null
             _connectionState.value = ConnectionState.Disconnected
         }
     }
 
-    private fun disconnectInternal() {
+    private fun disconnectInternal(preserveUiForSameHostReconnect: Boolean = false) {
         hostKeyChallengeDeferred?.complete(false)
         hostKeyChallengeDeferred = null
         _pendingHostKeyChallenge.value = null
@@ -667,37 +708,42 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { unixBridge?.close() }
         unixBridge = null
         ssh.disconnect()
-        _rawCmuxAgents.value = emptyList()
         _cmuxGrids.value = emptyMap()
         _promptsBySurface.value = emptyMap()
-        _dismissedBlocked.value = emptyMap()
-        _transcriptCache.value = emptyMap()
-        prevBlockedSurfaceIds = emptySet()
-        val activeSid = _selectedSurfaceId.value
-        _chatState.value = if (!manualDisconnect && activeSid != null && _detailSurface.value == DetailSurface.CHAT) {
-            ChatSessionState(surfaceId = activeSid, isLoading = true)
+        if (!preserveUiForSameHostReconnect) {
+            _rawCmuxAgents.value = emptyList()
+            _dismissedBlocked.value = emptyMap()
+            _transcriptCache.value = emptyMap()
+            prevBlockedSurfaceIds = emptySet()
+            _chatState.value = ChatSessionState()
+            _diffState.value = GitRepoDiffState()
+            _swarms.value = emptyList()
+            _selectedSwarmBrain.value = null
+            _quotas.value = emptyList()
+            _slashCommands.value = emptyList()
+            remoteSkillsCache.clear()
+            clearPendingAttachment()
+            _answeredQuestionKeys.value = emptySet()
+            _chatImageBase64.value = emptyMap()
+            _loadingChatImages.value = emptySet()
+            _workerLogsByKey.value = emptyMap()
+            _loadingWorkerLogsKey.value = null
+            _diffstatsByCwd.value = emptyMap()
         } else {
-            ChatSessionState()
+            val activeSid = _selectedSurfaceId.value
+            val curChat = _chatState.value
+            if (activeSid != null && _detailSurface.value == DetailSurface.CHAT) {
+                _chatState.value = if (curChat.surfaceId == activeSid && curChat.rows.isNotEmpty()) {
+                    curChat.copy(isRefreshing = true, error = null)
+                } else {
+                    ChatSessionState(
+                        surfaceId = activeSid,
+                        transcriptPath = curChat.transcriptPath?.takeIf { curChat.surfaceId == activeSid },
+                        isLoading = true,
+                    )
+                }
+            }
         }
-        _diffState.value = GitRepoDiffState()
-        _swarms.value = emptyList()
-        _selectedSwarmBrain.value = null
-        _quotas.value = emptyList()
-        _slashCommands.value = emptyList()
-        remoteSkillsCache.clear()
-        clearPendingAttachment()
-        _answeredQuestionKeys.value = emptySet()
-        _chatImageBase64.value = emptyMap()
-        _loadingChatImages.value = emptySet()
-        _workerLogsByKey.value = emptyMap()
-        _loadingWorkerLogsKey.value = null
-        _swarmSendError.value = null
-        _isSendingSwarmMessage.value = false
-        _isRefreshingAgents.value = false
-        _isRefreshingQueue.value = false
-        _isLoadingSwarms.value = false
-        _isRefreshingSwarmDetail.value = false
-        _diffstatsByCwd.value = emptyMap()
         isRefreshingDiffstats = false
         lastDiffstatRefreshMs = 0L
         initialDiffstatsLoaded = false
@@ -1131,26 +1177,43 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private fun openChatForSurface(surfaceId: String) {
         chatLoadJob?.cancel()
         chatLoadJob = viewModelScope.launch(Dispatchers.IO) {
-            val prevPath = _chatState.value.transcriptPath
-            if (prevPath != null) {
+            val prevChat = _chatState.value
+            val prevPath = prevChat.transcriptPath
+            if (prevPath != null && prevChat.surfaceId != surfaceId) {
                 kevind?.unsubscribeChat(prevPath)
             }
-            _chatState.value = ChatSessionState(surfaceId = surfaceId, isLoading = true)
+            val retainedPath = prevPath?.takeIf { prevChat.surfaceId == surfaceId && it.isNotBlank() }
+                ?: _transcriptCache.value[surfaceId]?.path
+            _chatState.value = ChatSessionState(
+                surfaceId = surfaceId,
+                transcriptPath = retainedPath,
+                rows = if (prevChat.surfaceId == surfaceId) prevChat.rows else emptyList(),
+                isLoading = prevChat.surfaceId != surfaceId || prevChat.rows.isEmpty(),
+                isRefreshing = prevChat.surfaceId == surfaceId && prevChat.rows.isNotEmpty(),
+            )
 
-            // Also grab live grid so prompt bar & idle-check work immediately
-            runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
-                applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+            // Fetch live grid in parallel so slow cmux frames never block transcript loading
+            launch {
+                runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
+                    if (_selectedSurfaceId.value == surfaceId) {
+                        applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                    }
+                }
             }
 
             if (_selectedSurfaceId.value != surfaceId) return@launch
             val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
-                ?: withTimeoutOrNull(4_500L) {
-                    agents.first { list -> list.any { it.surfaceId == surfaceId } }
-                }?.firstOrNull { it.surfaceId == surfaceId }
+                ?: if (retainedPath == null) {
+                    withTimeoutOrNull(4_500L) {
+                        agents.first { list -> list.any { it.surfaceId == surfaceId } }
+                    }?.firstOrNull { it.surfaceId == surfaceId }
+                } else {
+                    null
+                }
             if (_selectedSurfaceId.value != surfaceId) return@launch
             refreshSlashCommandsForAgent(agent)
             val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
-            val path = cachedPath ?: agent?.transcriptPath ?: discoverTranscriptPath(agent)
+            val path = cachedPath ?: agent?.transcriptPath ?: retainedPath ?: discoverTranscriptPath(agent)
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (path == null) {
                 _chatState.value = ChatSessionState(
@@ -1172,11 +1235,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 )
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (!kevindReady || kClient == null) {
-                _chatState.value = ChatSessionState(
+                _chatState.value = _chatState.value.copy(
                     surfaceId = surfaceId,
                     transcriptPath = path,
                     isLoading = false,
-                    error = "kevind host helper is not running on this Mac. Run Kevin's Host Helper or use Terminal.",
+                    isRefreshing = false,
+                    error = if (_chatState.value.rows.isEmpty()) {
+                        "kevind host helper is not running on this Mac. Run Kevin's Host Helper or use Terminal."
+                    } else {
+                        null
+                    },
                 )
                 return@launch
             }
@@ -1190,15 +1258,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         transcriptPath = path,
                         rows = tail.rows,
                         isLoading = false,
+                        isRefreshing = false,
                         hasMoreOlder = oldestSeq > 0,
                     )
                 }
                 .onFailure { err ->
                     if (_selectedSurfaceId.value != surfaceId) return@onFailure
-                    _chatState.value = ChatSessionState(
+                    _chatState.value = _chatState.value.copy(
                         surfaceId = surfaceId,
                         transcriptPath = path,
                         isLoading = false,
+                        isRefreshing = false,
                         error = err.message ?: "Failed to load chat transcript",
                     )
                 }
@@ -1209,11 +1279,22 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         val cur = _chatState.value
         if (cur.isRefreshing) return
         viewModelScope.launch(Dispatchers.IO) {
+            if (!ssh.isAlive()) {
+                val host = _activeHost.value
+                if (host != null && !manualDisconnect) {
+                    maybeTriggerAutoReconnect("manual chat refresh", immediate = true)
+                    return@launch
+                }
+            }
             _chatState.value = cur.copy(isRefreshing = true)
             try {
                 runWithMinRefreshDuration {
-                    runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
-                        applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                    launch {
+                        runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
+                            if (_selectedSurfaceId.value == surfaceId) {
+                                applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                            }
+                        }
                     }
 
                     if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
@@ -1221,6 +1302,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
                     val path = cachedPath
                         ?: agent?.transcriptPath
+                        ?: cur.transcriptPath?.takeIf { cur.surfaceId == surfaceId && it.isNotBlank() }
+                        ?: _transcriptCache.value[surfaceId]?.path
                         ?: discoverTranscriptPath(agent)
 
                     if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
