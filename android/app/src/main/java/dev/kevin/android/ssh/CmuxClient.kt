@@ -12,11 +12,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -38,6 +40,7 @@ import java.io.BufferedReader
 import java.io.Closeable
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface CmuxConnectionStatus {
@@ -68,6 +71,7 @@ class CmuxClient(
     private val attachMutex = Mutex()
     private val nextCmdId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
+    private val gridWaiters = ConcurrentHashMap<String, CopyOnWriteArrayList<CompletableDeferred<CmuxGrid>>>()
 
     @Volatile
     private var execStream: ExecStream? = null
@@ -132,6 +136,7 @@ class CmuxClient(
             val err = IllegalStateException("cmux host loop closed")
             pending.values.forEach { it.completeExceptionally(err) }
             pending.clear()
+            cancelGridWaiters()
             attachments.clear()
             if (_status.value !is CmuxConnectionStatus.Unavailable) {
                 _status.value = CmuxConnectionStatus.Disconnected
@@ -165,13 +170,17 @@ class CmuxClient(
                 handleInventory(obj)
             }
 
-            "grid" -> {
+            "grid", "screen" -> {
                 val surfaceId = obj["surface_id"]?.jsonPrimitive?.content ?: return
-                val gridElem = obj["grid"] ?: return
+                val gridElem = obj["grid"] ?: obj["screen"] ?: return
                 runCatching { json.decodeFromJsonElement<CmuxGrid>(gridElem) }.onSuccess { incoming ->
-                    val currentMap = _grids.value
-                    val merged = incoming.mergeWith(currentMap[surfaceId])
-                    _grids.value = currentMap + (surfaceId to merged)
+                    var mergedGrid: CmuxGrid? = null
+                    _grids.update { currentMap ->
+                        val merged = incoming.mergeWith(currentMap[surfaceId])
+                        mergedGrid = merged
+                        currentMap + (surfaceId to merged)
+                    }
+                    mergedGrid?.let { completeGridWaiters(surfaceId, it) }
                 }
             }
 
@@ -265,6 +274,7 @@ class CmuxClient(
                     val agentState = t.strOrNull("agent_state")
                     val tty = t.strOrNull("tty")
                     val fgPid = t["foreground_pid"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.intOrNull
+                    val fgStart = t.strOrNull("foreground_start")
                     val outputAtMs = t["output_at_ms"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.longOrNull ?: 0L
 
                     val sumObj = t["summary"] as? JsonObject
@@ -305,12 +315,15 @@ class CmuxClient(
                             lastActivityMs = lastActivity,
                             tty = tty,
                             foregroundPid = fgPid,
+                            foregroundStart = fgStart,
                             rawAgentState = agentState,
                         )
                     )
                 }
             }
-            _rawAgents.value = parsed
+            if (!hasEquivalentInventoryRows(_rawAgents.value, parsed)) {
+                _rawAgents.value = parsed
+            }
         }
     }
 
@@ -452,18 +465,76 @@ class CmuxClient(
         }
     }
 
+    private fun registerGridWaiter(surfaceId: String): CompletableDeferred<CmuxGrid> {
+        val deferred = CompletableDeferred<CmuxGrid>()
+        gridWaiters.compute(surfaceId) { _, existing ->
+            (existing ?: CopyOnWriteArrayList()).apply { add(deferred) }
+        }
+        return deferred
+    }
+
+    private fun removeGridWaiter(surfaceId: String, deferred: CompletableDeferred<CmuxGrid>) {
+        gridWaiters.computeIfPresent(surfaceId) { _, list ->
+            list.remove(deferred)
+            if (list.isEmpty()) null else list
+        }
+    }
+
+    private fun completeGridWaiters(surfaceId: String, grid: CmuxGrid) {
+        val waiters = gridWaiters.remove(surfaceId) ?: return
+        for (waiter in waiters) {
+            waiter.complete(grid)
+        }
+    }
+
+    private fun cancelGridWaiters() {
+        val lists = gridWaiters.values.toList()
+        gridWaiters.clear()
+        for (list in lists) {
+            for (waiter in list) {
+                waiter.cancel()
+            }
+        }
+    }
+
+    suspend fun waitForGrid(
+        surfaceId: String,
+        requireFresh: Boolean = false,
+        timeoutMs: Long = 1_500L,
+    ): CmuxGrid? {
+        if (!requireFresh) {
+            _grids.value[surfaceId]?.let { return it }
+        }
+        val waiter = registerGridWaiter(surfaceId)
+        if (!requireFresh) {
+            _grids.value[surfaceId]?.let { existing ->
+                removeGridWaiter(surfaceId, waiter)
+                return existing
+            }
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) { waiter.await() } ?: _grids.value[surfaceId]
+        } finally {
+            removeGridWaiter(surfaceId, waiter)
+        }
+    }
+
     suspend fun readLiveGrid(surfaceId: String): CmuxGrid? {
         attach(surfaceId)
-        runCatching { settle(surfaceId) }
-        repeat(15) {
-            _grids.value[surfaceId]?.let { return it }
-            delay(100)
+        val waiter = registerGridWaiter(surfaceId)
+        return try {
+            val settled = runCatching { settle(surfaceId) }.isSuccess
+            if (!settled) {
+                _grids.value[surfaceId]?.let { return it }
+            }
+            withTimeoutOrNull(1_500L) { waiter.await() } ?: _grids.value[surfaceId]
+        } finally {
+            removeGridWaiter(surfaceId, waiter)
         }
-        return _grids.value[surfaceId]
     }
 
     /**
-     * Sends a chat message cleanly via bracketed paste + settle + Enter
+     * Sends a chat message cleanly via bracketed paste + Enter
      * (matching Kevin iOS `CmuxChatTyping`).
      */
     suspend fun sendChatMessage(surfaceId: String, message: String) {
@@ -472,7 +543,7 @@ class CmuxClient(
         val grid = readLiveGrid(surfaceId)
         val usePaste = grid?.hasBracketedPaste() == true
         sendInput(surfaceId, trimmed, paste = usePaste)
-        delay(120)
+        delay(40)
         sendKey(surfaceId, "enter")
     }
 
@@ -490,7 +561,7 @@ class CmuxClient(
             if (keyToSend.length == 1 && (keyToSend[0].isDigit() || keyToSend[0].isLetter())) {
                 sendInput(surfaceId, keyToSend, paste = false)
                 if (keyToSend.equals("y", true) || keyToSend.equals("n", true)) {
-                    delay(80)
+                    delay(25)
                     sendKey(surfaceId, "enter")
                 }
             } else {
@@ -545,7 +616,7 @@ class CmuxClient(
             put("force", force)
         }
         attachments.remove(surfaceId)
-        _grids.value = _grids.value - surfaceId
+        _grids.update { it - surfaceId }
     }
 
     suspend fun closeWorkspace(workspaceId: String, force: Boolean = false) {
@@ -558,7 +629,7 @@ class CmuxClient(
             .map { it.surfaceId }
         if (workspaceSurfaceIds.isNotEmpty()) {
             workspaceSurfaceIds.forEach { attachments.remove(it) }
-            _grids.value = _grids.value - workspaceSurfaceIds.toSet()
+            _grids.update { it - workspaceSurfaceIds.toSet() }
         }
     }
 
@@ -573,6 +644,7 @@ class CmuxClient(
     override fun close() {
         pingJob?.cancel()
         readerJob?.cancel()
+        cancelGridWaiters()
         attachments.clear()
         runCatching { execStream?.close() }
         execStream = null
@@ -581,6 +653,53 @@ class CmuxClient(
     }
 
     companion object {
+        fun hasEquivalentInventoryRows(a: List<AgentItem>, b: List<AgentItem>): Boolean {
+            if (a.size != b.size) return false
+            for (i in a.indices) {
+                val x = a[i]
+                val y = b[i]
+                if (x === y) continue
+                if (x.hostId != y.hostId ||
+                    x.hostName != y.hostName ||
+                    x.workspaceId != y.workspaceId ||
+                    x.workspaceTitle != y.workspaceTitle ||
+                    x.groupId != y.groupId ||
+                    x.groupName != y.groupName ||
+                    x.groupOrder != y.groupOrder ||
+                    x.groupCollapsedByDefault != y.groupCollapsedByDefault ||
+                    x.isPinned != y.isPinned ||
+                    x.surfaceId != y.surfaceId ||
+                    x.title != y.title ||
+                    x.cwd != y.cwd ||
+                    x.repoName != y.repoName ||
+                    x.agentSource != y.agentSource ||
+                    x.status != y.status ||
+                    x.isUnread != y.isUnread ||
+                    x.sessionId != y.sessionId ||
+                    x.transcriptPath != y.transcriptPath ||
+                    x.tty != y.tty ||
+                    x.foregroundPid != y.foregroundPid ||
+                    x.foregroundStart != y.foregroundStart ||
+                    x.rawAgentState != y.rawAgentState ||
+                    x.customTitle != y.customTitle
+                ) {
+                    return false
+                }
+                if (x.status == AgentStatus.WORKING) {
+                    if (x.summary?.kind != y.summary?.kind || x.summary?.text != y.summary?.text) {
+                        return false
+                    }
+                } else {
+                    if (x.summary != y.summary ||
+                        x.waitingSinceMs != y.waitingSinceMs ||
+                        x.lastActivityMs != y.lastActivityMs
+                    ) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
         fun stopKeysForAgent(agentSource: String?): List<String> {
             val normalized = agentSource?.trim()?.lowercase().orEmpty()
             return when {

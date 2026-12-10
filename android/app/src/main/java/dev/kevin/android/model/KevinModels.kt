@@ -132,6 +132,7 @@ data class AgentItem(
     val transcriptPath: String? = null,
     val tty: String? = null,
     val foregroundPid: Int? = null,
+    val foregroundStart: String? = null,
     val rawAgentState: String? = null,
     val customTitle: String? = null,
 ) {
@@ -242,22 +243,57 @@ data class ActionQueueItem(
     val isEnriching: Boolean = false,
 )
 
+data class DismissedBlockedEntry(
+    val fingerprint: String? = null,
+    val dismissedAtMs: Long = 0L,
+)
+
 /**
  * Exact Kevin Action Queue eligibility and priority sorting:
- * - Tier 0: BLOCKED (always included even if read), oldest waitingSince first
+ * - Tier 0: BLOCKED (always included even if read, unless dismissed for the current prompt), oldest waitingSince first
  * - Tier 1: ERROR + unread, newest activity first
  * - Tier 2: DONE or IDLE + unread, newest activity first
  * - Tie-breakers: hostName ASC, hostId ASC, surfaceId ASC
  */
 object ActionQueueEngine {
+    fun isBlockedDismissed(
+        surfaceId: String,
+        status: AgentStatus,
+        prompt: PromptSnapshot?,
+        dismissedBlocked: Map<String, DismissedBlockedEntry>,
+    ): Boolean {
+        if (status != AgentStatus.BLOCKED) return false
+        val entry = dismissedBlocked[surfaceId] ?: return false
+        if (prompt == null) return true
+        if (entry.fingerprint == null) return true
+        return prompt.fingerprint == entry.fingerprint
+    }
+
+    fun pruneDismissedBlocked(
+        dismissedBlocked: Map<String, DismissedBlockedEntry>,
+        agents: List<AgentItem>,
+    ): Map<String, DismissedBlockedEntry> {
+        if (dismissedBlocked.isEmpty()) return dismissedBlocked
+        val statusBySurface = agents.associate { it.surfaceId to it.status }
+        return dismissedBlocked.filterKeys { sid -> statusBySurface[sid] == AgentStatus.BLOCKED }
+    }
+
     fun buildQueue(
         agents: List<AgentItem>,
         promptsBySurface: Map<String, PromptSnapshot> = emptyMap(),
         enrichingSurfaces: Set<String> = emptySet(),
+        dismissedBlocked: Map<String, DismissedBlockedEntry> = emptyMap(),
     ): List<ActionQueueItem> {
         val items = agents.mapNotNull { agent ->
+            val prompt = promptsBySurface[agent.surfaceId]
             val kind = when {
-                agent.status == AgentStatus.BLOCKED -> ActionQueueKind.BLOCKED
+                agent.status == AgentStatus.BLOCKED -> {
+                    if (isBlockedDismissed(agent.surfaceId, agent.status, prompt, dismissedBlocked)) {
+                        null
+                    } else {
+                        ActionQueueKind.BLOCKED
+                    }
+                }
                 agent.status == AgentStatus.ERROR && agent.isUnread -> ActionQueueKind.ERROR
                 (agent.status == AgentStatus.DONE || agent.status == AgentStatus.IDLE) && agent.isUnread -> ActionQueueKind.DONE
                 else -> null
@@ -269,7 +305,7 @@ object ActionQueueEngine {
                 kind = kind,
                 waitingSinceMs = agent.waitingSinceMs,
                 sortTimestampMs = sortTs,
-                prompt = promptsBySurface[agent.surfaceId],
+                prompt = prompt,
                 isEnriching = agent.surfaceId in enrichingSurfaces,
             )
         }

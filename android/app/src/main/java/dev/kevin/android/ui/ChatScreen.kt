@@ -10,6 +10,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -39,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
@@ -319,6 +324,18 @@ fun ChatScreen(
         }
     }
 
+    val showJumpToLatest by remember(chatState.surfaceId, timelineItems.size, chatState.hasMoreOlder) {
+        derivedStateOf {
+            val lastIdx = timelineItems.lastIndex
+            val totalLastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(lastIdx)
+            val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+            lastIdx > 0 &&
+                listState.canScrollForward &&
+                lastVisibleIdx != null &&
+                lastVisibleIdx < totalLastIdx - 1
+        }
+    }
+
     // Smoothly prefetch earlier turns as the user approaches the top of the scrollback
     val nearTop by remember(chatState.surfaceId) {
         derivedStateOf { listState.firstVisibleItemIndex <= 3 }
@@ -400,53 +417,96 @@ fun ChatScreen(
                 }
 
                 else -> {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        if (chatState.hasMoreOlder) {
-                            item(key = "load-older") {
-                                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                    TextButton(onClick = onLoadOlder, enabled = !chatState.isLoading) {
-                                        Text(
-                                            text = if (chatState.isLoading) "Loading…" else "Load earlier turns",
-                                            color = KevinColors.TextSecondary,
-                                        )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            if (chatState.hasMoreOlder) {
+                                item(key = "load-older") {
+                                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        TextButton(onClick = onLoadOlder, enabled = !chatState.isLoading) {
+                                            Text(
+                                                text = if (chatState.isLoading) "Loading…" else "Load earlier turns",
+                                                color = KevinColors.TextSecondary,
+                                            )
+                                        }
                                     }
+                                }
+                            }
+
+                            items(timelineItems, key = { it.stableKey }) { item ->
+                                when (item) {
+                                    is ChatTimelineItem.UserMessage -> UserPromptRow(
+                                        item = item,
+                                        chatImageBase64 = chatImageBase64,
+                                        loadingChatImages = loadingChatImages,
+                                        onRequestLoadImage = onRequestLoadImage,
+                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                    )
+                                    is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
+                                        item = item,
+                                        surfaceId = chatState.surfaceId,
+                                        isLatestInteractive = item.stableKey == latestInteractiveKey,
+                                        answeredQuestionKeys = answeredQuestionKeys,
+                                        chatImageBase64 = chatImageBase64,
+                                        loadingChatImages = loadingChatImages,
+                                        onAnswerQuestion = onAnswerInteractiveQuestion,
+                                        onRequestLoadImage = onRequestLoadImage,
+                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                    )
+                                    is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
+                                        group = item,
+                                        chatImageBase64 = chatImageBase64,
+                                        loadingChatImages = loadingChatImages,
+                                        onRequestLoadImage = onRequestLoadImage,
+                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                    )
+                                    is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                                 }
                             }
                         }
 
-                        items(timelineItems, key = { it.stableKey }) { item ->
-                            when (item) {
-                                is ChatTimelineItem.UserMessage -> UserPromptRow(
-                                    item = item,
-                                    chatImageBase64 = chatImageBase64,
-                                    loadingChatImages = loadingChatImages,
-                                    onRequestLoadImage = onRequestLoadImage,
-                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
-                                )
-                                is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
-                                    item = item,
-                                    surfaceId = chatState.surfaceId,
-                                    isLatestInteractive = item.stableKey == latestInteractiveKey,
-                                    answeredQuestionKeys = answeredQuestionKeys,
-                                    chatImageBase64 = chatImageBase64,
-                                    loadingChatImages = loadingChatImages,
-                                    onAnswerQuestion = onAnswerInteractiveQuestion,
-                                    onRequestLoadImage = onRequestLoadImage,
-                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
-                                )
-                                is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
-                                    group = item,
-                                    chatImageBase64 = chatImageBase64,
-                                    loadingChatImages = loadingChatImages,
-                                    onRequestLoadImage = onRequestLoadImage,
-                                    onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
-                                )
-                                is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = showJumpToLatest,
+                            enter = fadeIn() + slideInVertically { it / 2 },
+                            exit = fadeOut() + slideOutVertically { it / 2 },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 12.dp),
+                        ) {
+                            Surface(
+                                onClick = {
+                                    val targetIdx = (listState.layoutInfo.totalItemsCount - 1)
+                                        .coerceAtLeast(timelineItems.lastIndex.coerceAtLeast(0))
+                                    coroutineScope.launch {
+                                        listState.animateScrollToItem(targetIdx)
+                                    }
+                                },
+                                color = KevinColors.SurfaceElevated.copy(alpha = 0.95f),
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, KevinColors.Accent.copy(alpha = 0.75f)),
+                                shadowElevation = 4.dp,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowDownward,
+                                        contentDescription = "Jump to latest",
+                                        tint = KevinColors.Accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Text(
+                                        text = "Latest",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = KevinColors.Accent,
+                                    )
+                                }
                             }
                         }
                     }

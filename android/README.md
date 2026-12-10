@@ -4,7 +4,12 @@ Native Kotlin + Jetpack Compose Android control room for coding agents running o
 
 Zero relay servers. Zero third-party accounts. Connects straight to your Mac over SSH (Tailscale or LAN).
 
-## Features (v0.4.0)
+## Features (v0.4.1)
+
+- **~20ms `cmux` Prompt Wakes & Chat Identity Caching:** Continuation-based `waitForGrid` wakes replace spin-wait polling for near-instant prompt parsing and action submission, parallel pre-enrichment fetches up to 6 newly blocked prompts at once, and `(surfaceId, foregroundPid, foregroundStart)` transcript caching skips redundant SSH discovery until the foreground process restarts.
+- **Smart Blocked-Prompt Dismiss & Auto-Resurface:** Dismissing a blocked prompt hides that prompt fingerprint from the Action Queue, `Next (N)` pill, and alerts while keeping the agent's status accurate — automatically resurfacing if a new prompt fingerprint arrives or when the agent leaves `Needs You`.
+- **Zero-Churn Inventory & Chat `↓ Latest` Pill:** Ignores sub-second timestamp jitter on working agents to eliminate 1-second Compose recomposition churn, and adds a floating coral `↓ Latest` pill whenever you scroll up in Chat.
+- **Live Pixel Notification Badge Count:** Syncs the active Action Queue count directly to Android's launcher icon badge via `KevinMonitorService`.
 
 - **Agent Search & Filter Bar:** Multi-token search across titles, custom names, repos, folders, harnesses, and summaries, plus filter pills (`All`, `Needs You`, `Working`, `Unread`) with live counts.
 - **Inline Git Diffstat Badges:** Batch-fetched `+42 -12` (and untracked/binary file-count) badges rendered inline on agent rows, auto-refreshed on connect, pull-to-refresh, and returning from Diffs.

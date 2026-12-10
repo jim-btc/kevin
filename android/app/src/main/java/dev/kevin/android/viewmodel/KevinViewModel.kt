@@ -7,12 +7,14 @@ import dev.kevin.android.data.HostStore
 import dev.kevin.android.data.PromptSnippet
 import dev.kevin.android.model.ActionQueueEngine
 import dev.kevin.android.model.ActionQueueItem
+import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AgentSummary
 import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.ConnectionState
+import dev.kevin.android.model.DismissedBlockedEntry
 import dev.kevin.android.model.HostProfile
 import dev.kevin.android.model.InteractiveQuestion
 import dev.kevin.android.model.InteractiveQuestionOption
@@ -61,7 +63,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -80,6 +84,11 @@ data class ChatSessionState(
     val hasMoreOlder: Boolean = false,
     val error: String? = null,
     val isSending: Boolean = false,
+)
+
+data class CachedTranscriptPath(
+    val key: Triple<String, Int?, String?>,
+    val path: String,
 )
 
 class KevinViewModel(application: Application) : AndroidViewModel(application) {
@@ -124,9 +133,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _helperInventory = MutableStateFlow(InventorySnapshot())
     private val _unreadState = MutableStateFlow(UnreadDeltaEvent(0, 0L, emptyMap()))
     private val _promptsBySurface = MutableStateFlow<Map<String, PromptSnapshot>>(emptyMap())
-    private val _dismissedBlockedAt = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private val _dismissedBlocked = MutableStateFlow<Map<String, DismissedBlockedEntry>>(emptyMap())
     private val _enrichingSurfaces = MutableStateFlow<Set<String>>(emptySet())
-    private val _transcriptPaths = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val _transcriptCache = MutableStateFlow<Map<String, CachedTranscriptPath>>(emptyMap())
+    private val enrichSemaphore = Semaphore(MAX_CONCURRENT_ENRICHMENTS)
+    private var prevBlockedSurfaceIds: Set<String> = emptySet()
 
     private val _cmuxGrids = MutableStateFlow<Map<String, CmuxGrid>>(emptyMap())
     val cmuxGrids: StateFlow<Map<String, CmuxGrid>> = _cmuxGrids
@@ -277,10 +288,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         combine(_rawCmuxAgents, _helperInventory, _unreadState) { raw, inv, unread ->
             Triple(raw, inv, unread)
         },
-        _transcriptPaths,
-        _dismissedBlockedAt,
+        _transcriptCache,
         agentCustomizationsFlow,
-    ) { (rawList, helperInv, unreadEv), pathMap, dismissedBlocked, (pinnedIds, titleMap) ->
+    ) { (rawList, helperInv, unreadEv), transcriptCache, (pinnedIds, titleMap) ->
         val statusPanes = helperInv.statuses?.panes.orEmpty().entries.associate { it.key.lowercase() to it.value }
         val summaryPanes = helperInv.summaries?.panes.orEmpty().entries.associate { it.key.lowercase() to it.value }
 
@@ -293,18 +303,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             } ?: agent.summary
 
             val lastActivity = maxOf(agent.lastActivityMs, mergedSummary?.atMs ?: 0L)
-            var resolvedStatus = AgentStatus.resolve(
+            val resolvedStatus = AgentStatus.resolve(
                 agentState = agent.rawAgentState,
                 helperStatus = hStatus?.status,
                 summaryKind = mergedSummary?.kind,
                 hasAgentSource = !agent.agentSource.isNullOrBlank(),
             )
-            // If user dismissed this blocked alert or live screen inspection proved the terminal is idle,
-            // suppress stale BLOCKED until newer activity arrives.
-            val dismissedAt = dismissedBlocked[agent.surfaceId]
-            if (resolvedStatus == AgentStatus.BLOCKED && dismissedAt != null && lastActivity <= dismissedAt) {
-                resolvedStatus = AgentStatus.IDLE
-            }
             val wm = unreadEv.watermarks[agent.wireAgentId]
             val isUnread = when {
                 wm != null -> wm.unread
@@ -315,7 +319,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             val resolvedPid = hStatus?.pid ?: hSummary?.pid ?: agent.foregroundPid
             val customTitle = titleMap[agent.surfaceId]?.trim()?.takeIf { it.isNotEmpty() }
             val isPinnedByUser = agent.surfaceId in pinnedIds
-            agent.copy(
+            val agentWithIdentity = agent.copy(
                 status = resolvedStatus,
                 summary = mergedSummary,
                 isUnread = isUnread,
@@ -323,9 +327,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 customTitle = customTitle,
                 sessionId = sessionId,
                 foregroundPid = resolvedPid,
-                transcriptPath = pathMap[agent.surfaceId] ?: agent.transcriptPath,
                 waitingSinceMs = mergedSummary?.atMs ?: agent.waitingSinceMs,
                 lastActivityMs = lastActivity,
+            )
+            val cachedPath = resolveCachedTranscriptPath(transcriptCache, agentWithIdentity)
+            agentWithIdentity.copy(
+                transcriptPath = cachedPath ?: agent.transcriptPath,
             )
         }.sortedWith(compareByDescending<AgentItem> { it.surfaceId in pinnedIds })
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -334,8 +341,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         agents,
         _promptsBySurface,
         _enrichingSurfaces,
-    ) { agentList, prompts, enriching ->
-        ActionQueueEngine.buildQueue(agentList, prompts, enriching)
+        _dismissedBlocked,
+    ) { agentList, prompts, enriching, dismissed ->
+        ActionQueueEngine.buildQueue(agentList, prompts, enriching, dismissed)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     fun clearToast() {
@@ -530,7 +538,18 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
             collectorJobs += viewModelScope.launch {
                 agents.collect { list ->
+                    reconcileDismissedBlocked(list)
+                    pruneStaleTranscriptCache(list)
+                    preEnrichNewlyBlocked(list)
                     handleAgentNotifications(list, profile.name.ifBlank { profile.host })
+                }
+            }
+            collectorJobs += viewModelScope.launch {
+                actionQueue.collect { queue ->
+                    if (_backgroundAlertsEnabled.value && ssh.isConnected) {
+                        val hostName = _activeHost.value?.name?.ifBlank { _activeHost.value?.host } ?: "Mac"
+                        KevinMonitorService.syncBadgeCount(getApplication(), hostName, queue.size)
+                    }
                 }
             }
             // Kick off initial V2 quota & swarm discovery in background
@@ -602,7 +621,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _rawCmuxAgents.value = emptyList()
         _cmuxGrids.value = emptyMap()
         _promptsBySurface.value = emptyMap()
-        _dismissedBlockedAt.value = emptyMap()
+        _dismissedBlocked.value = emptyMap()
+        _transcriptCache.value = emptyMap()
+        prevBlockedSurfaceIds = emptySet()
         _chatState.value = ChatSessionState()
         _diffState.value = GitRepoDiffState()
         _swarms.value = emptyList()
@@ -895,31 +916,95 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissBlockedAgent(surfaceId: String) {
+    fun dismissBlockedPrompt(surfaceId: String) {
         val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
-        val activityMs = agent?.lastActivityMs ?: System.currentTimeMillis()
-        _dismissedBlockedAt.update { it + (surfaceId to activityMs) }
+        val fingerprint = _promptsBySurface.value[surfaceId]?.fingerprint
+        _dismissedBlocked.update {
+            it + (surfaceId to DismissedBlockedEntry(
+                fingerprint = fingerprint,
+                dismissedAtMs = System.currentTimeMillis(),
+            ))
+        }
         _promptsBySurface.update { it - surfaceId }
         if (agent != null && agent.isUnread) {
             markAgentRead(agent)
         }
     }
 
+    fun dismissBlockedAgent(surfaceId: String) = dismissBlockedPrompt(surfaceId)
+
     fun dismissQueueItem(item: ActionQueueItem) {
-        if (item.kind == dev.kevin.android.model.ActionQueueKind.BLOCKED) {
-            dismissBlockedAgent(item.agent.surfaceId)
+        if (item.kind == ActionQueueKind.BLOCKED) {
+            dismissBlockedPrompt(item.agent.surfaceId)
         } else {
             markAgentRead(item.agent)
         }
     }
 
+    private fun reconcileDismissedBlocked(list: List<AgentItem>) {
+        val current = _dismissedBlocked.value
+        if (current.isEmpty()) return
+        val pruned = ActionQueueEngine.pruneDismissedBlocked(current, list)
+        if (pruned.size != current.size) {
+            _dismissedBlocked.value = pruned
+        }
+    }
+
+    private fun pruneStaleTranscriptCache(list: List<AgentItem>) {
+        val current = _transcriptCache.value
+        if (current.isEmpty()) return
+        val bySurface = list.associateBy { it.surfaceId }
+        val staleKeys = current.entries.mapNotNull { (sid, entry) ->
+            val agent = bySurface[sid]
+            if (agent == null || entry.key != transcriptCacheKey(agent)) sid else null
+        }
+        if (staleKeys.isNotEmpty()) {
+            _transcriptCache.update { it - staleKeys.toSet() }
+        }
+    }
+
+    private fun preEnrichNewlyBlocked(list: List<AgentItem>) {
+        val currentBlocked = list
+            .asSequence()
+            .filter { it.status == AgentStatus.BLOCKED }
+            .map { it.surfaceId }
+            .toSet()
+        val newlyBlocked = currentBlocked - prevBlockedSurfaceIds
+        prevBlockedSurfaceIds = currentBlocked
+        if (newlyBlocked.isEmpty()) return
+        val dismissed = _dismissedBlocked.value
+        val prompts = _promptsBySurface.value
+        val toEnrich = newlyBlocked.filter { sid ->
+            !ActionQueueEngine.isBlockedDismissed(
+                surfaceId = sid,
+                status = AgentStatus.BLOCKED,
+                prompt = prompts[sid],
+                dismissedBlocked = dismissed,
+            )
+        }
+        if (toEnrich.isNotEmpty()) {
+            enrichVisiblePrompts(toEnrich)
+        }
+    }
+
     private fun applyParsedPrompt(surfaceId: String, snap: PromptSnapshot) {
         if (snap.isIdleTerminal) {
-            val activityMs = agents.value.firstOrNull { it.surfaceId == surfaceId }?.lastActivityMs
-                ?: System.currentTimeMillis()
-            _dismissedBlockedAt.update { it + (surfaceId to activityMs) }
+            _dismissedBlocked.update {
+                it + (surfaceId to DismissedBlockedEntry(
+                    fingerprint = snap.fingerprint,
+                    dismissedAtMs = System.currentTimeMillis(),
+                ))
+            }
             _promptsBySurface.update { it - surfaceId }
         } else {
+            _dismissedBlocked.update { current ->
+                val existing = current[surfaceId]
+                if (existing != null && existing.fingerprint != null && snap.fingerprint != existing.fingerprint) {
+                    current - surfaceId
+                } else {
+                    current
+                }
+            }
             _promptsBySurface.update { it + (surfaceId to snap) }
         }
     }
@@ -931,14 +1016,38 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun enrichVisiblePrompts(surfaceIds: List<String>) {
+        val targets = surfaceIds
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .filter { sid -> _promptsBySurface.value[sid] == null && sid !in _enrichingSurfaces.value }
+            .toList()
+        for (sid in targets) {
+            enrichPrompt(sid)
+        }
+    }
+
     fun enrichPrompt(surfaceId: String) {
-        if (surfaceId in _enrichingSurfaces.value) return
+        val cClient = cmux ?: return
+        var acquired = false
+        _enrichingSurfaces.update { current ->
+            if (surfaceId in current) {
+                current
+            } else {
+                acquired = true
+                current + surfaceId
+            }
+        }
+        if (!acquired) return
         viewModelScope.launch(Dispatchers.IO) {
-            _enrichingSurfaces.update { it + surfaceId }
             try {
-                val grid = cmux?.readLiveGrid(surfaceId)
-                if (grid != null) {
-                    applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                enrichSemaphore.withPermit {
+                    val grid = cClient.readLiveGrid(surfaceId)
+                    if (grid != null) {
+                        applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                    }
                 }
             } catch (_: Throwable) {
             } finally {
@@ -982,7 +1091,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             if (_selectedSurfaceId.value != surfaceId) return@launch
             val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
             refreshSlashCommandsForAgent(agent)
-            val path = agent?.transcriptPath ?: discoverTranscriptPath(agent)
+            val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
+            val path = cachedPath ?: agent?.transcriptPath ?: discoverTranscriptPath(agent)
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (path == null) {
                 _chatState.value = ChatSessionState(
@@ -992,7 +1102,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 return@launch
             }
-            _transcriptPaths.update { it + (surfaceId to path) }
+            if (agent != null) {
+                val key = transcriptCacheKey(agent)
+                _transcriptCache.update { it + (surfaceId to CachedTranscriptPath(key, path)) }
+            }
 
             val kClient = kevind
             if (kClient == null || !kClient.connected.value) {
@@ -1042,7 +1155,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
                     val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
-                    val path = _chatState.value.transcriptPath
+                    val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
+                    val path = cachedPath
                         ?: agent?.transcriptPath
                         ?: discoverTranscriptPath(agent)
 
@@ -1054,7 +1168,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         return@runWithMinRefreshDuration
                     }
-                    _transcriptPaths.update { it + (surfaceId to path) }
+                    if (agent != null) {
+                        val key = transcriptCacheKey(agent)
+                        _transcriptCache.update { it + (surfaceId to CachedTranscriptPath(key, path)) }
+                    }
 
                     val kClient = kevind
                     if (kClient == null || !kClient.connected.value) {
@@ -1900,8 +2017,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         val ctx = getApplication<Application>()
         if (enabled && ssh.isConnected) {
             val hostName = _activeHost.value?.name?.ifBlank { _activeHost.value?.host } ?: "Mac"
-            val blocked = agents.value.count { it.status == AgentStatus.BLOCKED }
-            KevinMonitorService.startOrUpdate(ctx, hostName, blocked)
+            KevinMonitorService.startOrUpdate(ctx, hostName, actionQueue.value.size)
             showToast("Background alerts enabled")
         } else if (!enabled) {
             KevinMonitorService.stop(ctx)
@@ -1915,13 +2031,24 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleAgentNotifications(list: List<AgentItem>, hostName: String) {
         if (!_backgroundAlertsEnabled.value) return
         val ctx = getApplication<Application>()
-        val blockedCount = list.count { it.status == AgentStatus.BLOCKED }
-        KevinMonitorService.startOrUpdate(ctx, hostName, blockedCount)
+        KevinMonitorService.startOrUpdate(ctx, hostName, actionQueue.value.size)
 
+        val dismissed = _dismissedBlocked.value
+        val prompts = _promptsBySurface.value
         for (agent in list) {
             val prev = lastAlertedStatus[agent.surfaceId]
             lastAlertedStatus[agent.surfaceId] = agent.status
             if (prev == null) continue // don't spam on initial connect
+            if (agent.status == AgentStatus.BLOCKED &&
+                ActionQueueEngine.isBlockedDismissed(
+                    surfaceId = agent.surfaceId,
+                    status = agent.status,
+                    prompt = prompts[agent.surfaceId],
+                    dismissedBlocked = dismissed,
+                )
+            ) {
+                continue
+            }
             if (prev != agent.status && (agent.status == AgentStatus.BLOCKED || agent.status == AgentStatus.ERROR)) {
                 val title = if (agent.status == AgentStatus.BLOCKED) {
                     "Needs You: ${agent.displayName}"
@@ -1942,5 +2069,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val DIFFSTAT_THROTTLE_MS = 30_000L
+        private const val MAX_CONCURRENT_ENRICHMENTS = 6
+
+        fun transcriptCacheKey(agent: AgentItem): Triple<String, Int?, String?> =
+            Triple(agent.surfaceId, agent.foregroundPid, agent.foregroundStart)
+
+        fun resolveCachedTranscriptPath(
+            cache: Map<String, CachedTranscriptPath>,
+            agent: AgentItem,
+        ): String? {
+            val entry = cache[agent.surfaceId] ?: return null
+            return if (entry.key == transcriptCacheKey(agent)) entry.path else null
+        }
     }
 }

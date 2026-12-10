@@ -38,8 +38,8 @@ class KevinMonitorService : Service() {
 
             else -> {
                 val hostName = intent?.getStringExtra(EXTRA_HOST_NAME) ?: "Mac"
-                val blockedCount = intent?.getIntExtra(EXTRA_BLOCKED_COUNT, 0) ?: 0
-                val notif = buildStatusNotification(this, hostName, blockedCount)
+                val pendingCount = (intent?.getIntExtra(EXTRA_BLOCKED_COUNT, 0) ?: 0).coerceAtLeast(0)
+                val notif = buildStatusNotification(this, hostName, pendingCount)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIF_ID_STATUS,
@@ -50,7 +50,7 @@ class KevinMonitorService : Service() {
                     startForeground(NOTIF_ID_STATUS, notif)
                 }
                 isRunning = true
-                lastStatusKey = hostName to blockedCount
+                lastStatusKey = hostName to pendingCount
             }
         }
         return START_STICKY
@@ -69,7 +69,7 @@ class KevinMonitorService : Service() {
         @Volatile
         private var lastStatusKey: Pair<String, Int>? = null
 
-        private fun buildStatusNotification(context: Context, hostName: String, blockedCount: Int): Notification {
+        private fun buildStatusNotification(context: Context, hostName: String, pendingCount: Int): Notification {
             val openIntent = PendingIntent.getActivity(
                 context,
                 0,
@@ -78,8 +78,9 @@ class KevinMonitorService : Service() {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val subtitle = if (blockedCount > 0) {
-                "$blockedCount agent(s) waiting for input on $hostName"
+            val normalizedCount = pendingCount.coerceAtLeast(0)
+            val subtitle = if (normalizedCount > 0) {
+                "$normalizedCount pending item(s) in Action Queue on $hostName"
             } else {
                 "Connected to $hostName — watching for Needs You & Errors"
             }
@@ -89,6 +90,8 @@ class KevinMonitorService : Service() {
                 .setContentText(subtitle)
                 .setOngoing(true)
                 .setSilent(true)
+                .setNumber(normalizedCount)
+                .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
                 .setContentIntent(openIntent)
                 .build()
         }
@@ -110,6 +113,7 @@ class KevinMonitorService : Service() {
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "Keeps Kevin connected to your Mac over SSH in the background"
+                setShowBadge(true)
             }
             val alertChannel = NotificationChannel(
                 CHANNEL_ALERTS,
@@ -117,25 +121,27 @@ class KevinMonitorService : Service() {
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "Alerts when a coding agent is waiting for approval or hits an error"
+                setShowBadge(false)
             }
             nm.createNotificationChannel(statusChannel)
             nm.createNotificationChannel(alertChannel)
         }
 
-        fun startOrUpdate(context: Context, hostName: String, blockedCount: Int) {
+        fun startOrUpdate(context: Context, hostName: String, pendingCount: Int) {
             ensureChannels(context)
-            val key = hostName to blockedCount
+            val normalizedCount = pendingCount.coerceAtLeast(0)
+            val key = hostName to normalizedCount
             if (isRunning) {
                 if (lastStatusKey == key) return
                 lastStatusKey = key
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                runCatching { nm.notify(NOTIF_ID_STATUS, buildStatusNotification(context, hostName, blockedCount)) }
+                runCatching { nm.notify(NOTIF_ID_STATUS, buildStatusNotification(context, hostName, normalizedCount)) }
                 return
             }
             val intent = Intent(context, KevinMonitorService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
                 putExtra(EXTRA_HOST_NAME, hostName)
-                putExtra(EXTRA_BLOCKED_COUNT, blockedCount)
+                putExtra(EXTRA_BLOCKED_COUNT, normalizedCount)
             }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -143,6 +149,19 @@ class KevinMonitorService : Service() {
                 } else {
                     context.startService(intent)
                 }
+            }
+        }
+
+        fun syncBadgeCount(context: Context, hostName: String, pendingCount: Int) {
+            if (!isRunning) return
+            val normalizedCount = pendingCount.coerceAtLeast(0)
+            val key = hostName to normalizedCount
+            if (lastStatusKey == key) return
+            lastStatusKey = key
+            ensureChannels(context)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching {
+                nm.notify(NOTIF_ID_STATUS, buildStatusNotification(context, hostName, normalizedCount))
             }
         }
 
