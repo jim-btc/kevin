@@ -2,8 +2,8 @@ name: Upstream Watch (STRML/kevin)
 
 on:
   schedule:
-    # Every Monday at 09:00 UTC
-    - cron: "0 9 * * 1"
+    # Daily at 08:00 UTC
+    - cron: "0 8 * * *"
   workflow_dispatch:
 
 permissions:
