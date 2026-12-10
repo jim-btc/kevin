@@ -189,8 +189,35 @@ struct ActionQueueTests {
         #expect(store.items.map(\.id) == [blocked.id])
         #expect(store.badgeCount == 1)
 
-        // Active .blocked stays in the queue even if markRead is called.
+        // Marking read alone does NOT clear an active .blocked prompt.
+        unread.markRead(blocked.id)
+        #expect(store.items.map(\.id) == [blocked.id])
+        #expect(store.badgeCount == 1)
+
+        // Explicit single-item dismiss removes .blocked from queue, badge, and bottom bar
+        // while the agent's status remains .blocked, and stays hidden across repeated syncs.
         store.dismiss(blocked.id)
+        #expect(store.items.isEmpty)
+        #expect(store.badgeCount == 0)
+        #expect(store.nextAgent(excluding: done.id) == nil)
+        #expect(store.count(excluding: done.id) == 0)
+
+        store.sync(agents: [blocked])
+        #expect(store.items.isEmpty)
+        #expect(store.badgeCount == 0)
+
+        // Leaving .blocked and later becoming .blocked again re-surfaces the new prompt.
+        let resumed = makeAgent(hostID: hostID, paneID: "p-blocked", status: .working)
+        store.sync(agents: [resumed])
+        store.sync(agents: [blocked])
+        #expect(store.items.map(\.id) == [blocked.id])
+        #expect(store.badgeCount == 1)
+
+        // Dismissing while blocked also re-surfaces if a genuinely new prompt summary arrives.
+        store.sync(agents: [blocked], messageSummaries: [blocked.id: "Approve bash: ls"])
+        store.dismiss(blocked.id)
+        #expect(store.items.isEmpty)
+        store.sync(agents: [blocked], messageSummaries: [blocked.id: "Approve bash: rm -rf /tmp/x"])
         #expect(store.items.map(\.id) == [blocked.id])
         #expect(store.badgeCount == 1)
     }
@@ -602,5 +629,45 @@ struct ActionQueueTests {
         store.dismissAllDismissable()
         #expect(store.items.map(\.id) == [blocked.id])
         #expect(store.badgeCount == 1)
+    }
+
+    /// Ratchet: `enrichVisible` must run screen reads concurrently (not serially) and
+    /// default post-send delay must stay zero so Action Queue prompts detect and accept fast.
+    @Test func enrichVisibleRunsConcurrentlyAndDefaultsHaveZeroPostSendSleep() async throws {
+        let defaults = ActionQueueStore.Timing()
+        #expect(defaults.postSendCheckDelay == .zero)
+        #expect(defaults.stepPollInterval <= .milliseconds(50))
+
+        actor ConcurrencyProbe {
+            var inFlight = 0
+            var maxConcurrent = 0
+            func enter() {
+                inFlight += 1
+                maxConcurrent = max(maxConcurrent, inFlight)
+            }
+            func leave() { inFlight -= 1 }
+        }
+        let probe = ConcurrencyProbe()
+        let plain = ScreenFixture.synthetic(["plain"])
+        var io = ActionQueueIO.unavailable
+        io.isHostReadyForInput = { _ in true }
+        io.canWriteInline = { _ in true }
+        io.readScreen = { _ in
+            await probe.enter()
+            try await Task.sleep(for: .milliseconds(60))
+            await probe.leave()
+            return plain
+        }
+        let store = ActionQueueStore(io: io)
+        let agents = (1...4).map { makeAgent(paneID: "p-\($0)", kind: "claude", status: .blocked) }
+        store.sync(agents: agents, activityDates: [:], messageSummaries: [:])
+
+        let start = ContinuousClock.now
+        await store.enrichVisible(ids: agents.map(\.id), force: true)
+        let elapsed = ContinuousClock.now - start
+        let peak = await probe.maxConcurrent
+
+        #expect(peak >= 2, "Expected concurrent enrichment, saw max \(peak)")
+        #expect(elapsed < .milliseconds(190), "Expected concurrent enrichment under 190ms, took \(elapsed)")
     }
 }

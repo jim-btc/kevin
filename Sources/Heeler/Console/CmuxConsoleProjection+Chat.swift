@@ -2,7 +2,9 @@ import Foundation
 
 extension CmuxConsoleProjection {
     var chatCacheScope: String? { status == .connected ? "cmux/\(host.id.uuidString)" : nil }
-    func sessionEventRevision(of paneID: String) -> UInt64 { sidebarRevision }
+    func sessionEventRevision(of paneID: String) -> UInt64 {
+        paneSessionRevisions[paneID] ?? paneSessionEpoch
+    }
 
     private func chatRecord(_ id: String, program: ChatProgram) throws -> HerdrCoreTerminalRecord {
         guard let agent = agentsByPane[id]?.agent, agent.kind == program.rawValue,
@@ -71,13 +73,27 @@ extension CmuxConsoleProjection {
     func claudePermissionLaunch(paneID: String) async throws -> ClaudePermissionMode.Launch? {
         guard let record = try? chatRecord(paneID, program: .claude) else { return nil }
         let epoch = connectionID
+        let terminalStart = inventory?.workspaces.lazy.flatMap(\.terminals)
+            .first(where: { $0.id == paneID })?.foregroundStart
+        let cacheKey: ChatHolderKey? = if let pid = record.foreground?.pid, let start = terminalStart, !start.isEmpty {
+            ChatHolderKey(connectionID: epoch, paneID: paneID, pid: pid, program: .claude, start: start)
+        } else {
+            nil
+        }
+        if let cacheKey, let cached = verifiedClaudePermissionLaunches[cacheKey] {
+            return cached
+        }
         let binder = try binder(paneID, program: .claude)
         let ask = HerdrCoreSessionBinder.ProcessAsk(namesOf: [ChatTranscriptOffVariable.childSession.rawValue],
                                                    arguments: ClaudePermissionMode.argumentWords, preservesArgumentOrder: true)
         guard let tree = try await binder.readTerminalProcesses(of: record, ask: ask),
               let pid = binder.agentProcess(in: tree), let facts = tree.facts[pid],
               epoch == connectionID, record == (try? chatRecord(paneID, program: .claude)) else { return nil }
-        return ClaudePermissionMode.Launch(pid: pid, facts: facts)
+        let launch = ClaudePermissionMode.Launch(pid: pid, facts: facts)
+        if let cacheKey {
+            verifiedClaudePermissionLaunches[cacheKey] = launch
+        }
+        return launch
     }
 
     private func typing(_ paneID: String) -> CmuxChatTyping {
@@ -192,7 +208,24 @@ extension CmuxConsoleProjection {
         guard let agent = agentsByPane[pane]?.agent, let program = ChatProgram(rawValue: agent.kind) else { throw unavailable }
         let record = try chatRecord(pane, program: program)
         let run = claudeRuns[pane]?.id
-        guard let holder = try await binder(pane, program: program).cmuxChatHolder(of: record, connectionID: surface.connectionID),
+        let terminalStart = inventory?.workspaces.lazy.flatMap(\.terminals)
+            .first(where: { $0.id == pane })?.foregroundStart
+        let holderKey: ChatHolderKey? = if let pid = record.foreground?.pid, let start = terminalStart, !start.isEmpty {
+            ChatHolderKey(connectionID: surface.connectionID, paneID: pane, pid: pid, program: program, start: start)
+        } else {
+            nil
+        }
+        let resolvedHolder: CmuxChatHolder?
+        if let holderKey, let cached = verifiedChatHolders[holderKey] {
+            resolvedHolder = cached
+        } else {
+            let fresh = try await binder(pane, program: program).cmuxChatHolder(of: record, connectionID: surface.connectionID)
+            if let holderKey, let fresh {
+                verifiedChatHolders[holderKey] = fresh
+            }
+            resolvedHolder = fresh
+        }
+        guard let holder = resolvedHolder,
               record == (try? chatRecord(pane, program: program)), let foreground = chatForeground(pane),
               let grid = surface.grid else { throw unavailable }
         try Task.checkCancellation()
@@ -219,7 +252,8 @@ extension CmuxConsoleProjection {
             oldest = named
         }
         while surface.grid == nil || surface.gridSequence < oldest {
-            try await Task.sleep(for: .milliseconds(25))
+            await surface.waitForGrid(minSequence: oldest)
+            try Task.checkCancellation()
             try require(surface, user: user)
         }
     }

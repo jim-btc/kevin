@@ -113,11 +113,18 @@ extension ConsoleView {
                 }
                 .modifier(ConsoleAgentListStyle(showsCards: mode == .byWorkspace))
                 .modifier(ConsoleSidebarListTint())
+                .environment(\.consoleListRowWidth, agentListRowWidth)
+                .onGeometryChange(for: CGFloat.self) { max(0, ($0.size.width - 2 * ConsoleRowLift.padding).rounded()) } action: { width in
+                    if agentListRowWidth != width { agentListRowWidth = width }
+                }
                 .modifier(
                     ConsoleAgentListScrollFreeze(
                         presentation: listPresentation,
                         rowChanges: console.rowChanges,
-                        mode: mode))
+                        mode: mode,
+                        onScrollActiveChange: { [console] active in
+                            console.setAgentsListScrollActive(active)
+                        }))
                 .searchDrawerStartsTucked()
             }
         }
@@ -132,6 +139,12 @@ extension ConsoleView {
             Button("Add Host") { presentHosts() }
                 .buttonStyle(.borderedProminent)
                 .hoverEffect(.highlight)
+            if let demoSession, !demoSession.isActive {
+                Button("Try Demo") { demoSession.enter() }
+                    .buttonStyle(.bordered)
+                    .hoverEffect(.highlight)
+                    .accessibilityIdentifier("empty.tryDemo")
+            }
         }
     }
 

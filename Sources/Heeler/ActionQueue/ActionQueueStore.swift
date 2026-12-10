@@ -43,10 +43,10 @@ final class ActionQueueStore {
         /// Maximum time to wait for a single live screen read.
         var screenReadTimeout: Duration = .seconds(3)
         /// Polling interval and window when checking intermediate `DialogExpectation` steps.
-        var stepPollInterval: Duration = .milliseconds(150)
+        var stepPollInterval: Duration = .milliseconds(50)
         var stepExpectationWindow: Duration = .milliseconds(1_500)
         /// Settlement delay after sending keys before reporting completion.
-        var postSendCheckDelay: Duration = .milliseconds(150)
+        var postSendCheckDelay: Duration = .zero
     }
 
     @ObservationIgnored var io: ActionQueueIO
@@ -66,6 +66,12 @@ final class ActionQueueStore {
     private var executions: [ConsoleAgent.ID: ActionQueueExecutionState] = [:]
     /// Used when `unread` is nil (e.g. standalone unit tests) so dismiss still works.
     private var locallyDismissed: Set<ConsoleAgent.ID> = []
+    /// Blocked prompts explicitly dismissed from the queue/bottom bar while leaving the agent's status `.blocked`.
+    private struct DismissedBlocked: Equatable {
+        var fingerprint: DialogFingerprint?
+        var fallbackSummary: String?
+    }
+    private var dismissedBlocked: [ConsoleAgent.ID: DismissedBlocked] = [:]
     @ObservationIgnored private var lastReadMonotonic: [ConsoleAgent.ID: ContinuousClock.Instant] = [:]
     @ObservationIgnored private var inFlightReads: [ConsoleAgent.ID: Task<Void, Never>] = [:]
     @ObservationIgnored private var isDismissingBatch = false
@@ -117,10 +123,12 @@ final class ActionQueueStore {
                     return nil
                 }
                 if resolved != .blocked, !isUnread { return nil }
+                if resolved == .blocked, dismissedBlocked[agent.id] != nil { return nil }
                 kind = resolved
             } else {
                 guard let resolved = ActionQueueKind(status: agent.agent.status) else { return nil }
                 if resolved != .blocked, locallyDismissed.contains(agent.id) { return nil }
+                if resolved == .blocked, dismissedBlocked[agent.id] != nil { return nil }
                 kind = resolved
             }
             let since = waitingSince[agent.id] ?? lastActivityByAgent[agent.id] ?? now()
@@ -215,7 +223,25 @@ final class ActionQueueStore {
                 needsRebuild = true
             }
 
-            if kind == .blocked, prompts[agent.id] == nil,
+            if kind == .blocked, let dismissed = dismissedBlocked[agent.id] {
+                let nextSummary = messageSummaries[agent.id]
+                let summaryChanged =
+                    dismissed.fallbackSummary.map { !$0.isEmpty } == true
+                    && nextSummary.map { !$0.isEmpty } == true
+                    && dismissed.fallbackSummary != nextSummary
+                let fingerprintChanged: Bool = {
+                    guard let oldFP = dismissed.fingerprint,
+                        let cardFP = io.existingBlockedCard(agent.id)?.dialog.fingerprint
+                    else { return false }
+                    return !cardFP.matches(oldFP)
+                }()
+                if summaryChanged || fingerprintChanged {
+                    dismissedBlocked[agent.id] = nil
+                    needsRebuild = true
+                }
+            }
+
+            if kind == .blocked, dismissedBlocked[agent.id] == nil, prompts[agent.id] == nil,
                seedPromptFromExistingChatIfAvailable(for: agent, at: currentTime) {
                 needsRebuild = true
             }
@@ -236,6 +262,10 @@ final class ActionQueueStore {
         for id in inFlightReads.keys where nextKinds[id] != .blocked {
             inFlightReads.removeValue(forKey: id)?.cancel()
         }
+        for id in Array(dismissedBlocked.keys) where nextKinds[id] != .blocked {
+            dismissedBlocked[id] = nil
+            needsRebuild = true
+        }
         locallyDismissed = locallyDismissed.intersection(activeIDs)
 
         trackedKind = nextKinds
@@ -254,10 +284,19 @@ final class ActionQueueStore {
         if needsRebuild { rebuildItems() }
     }
 
-    /// Marks an item read / dismissed, clearing `.done` (including unread `.idle`) and `.error` from the queue and badge.
-    /// Active `.blocked` prompts cannot be dismissed without answering them.
+    /// Marks an item read / dismissed, removing it from the Action Queue, badge, and bottom bar.
+    /// For `.blocked` prompts, the underlying session remains marked `.blocked`, while the queue
+    /// hides this prompt episode until the agent leaves `.blocked` or raises a different prompt.
     func dismiss(_ id: ConsoleAgent.ID) {
-        guard trackedKind[id] != .blocked else { return }
+        if trackedKind[id] == .blocked {
+            dismissedBlocked[id] = DismissedBlocked(
+                fingerprint: promptFingerprint(for: id),
+                fallbackSummary: fallbackSummaries[id])
+            inFlightReads.removeValue(forKey: id)?.cancel()
+            AgentNotificationCleaner.removeDelivered(for: [id])
+            rebuildItems()
+            return
+        }
         if let unread {
             unread.markRead(id)
         } else {
@@ -266,6 +305,17 @@ final class ActionQueueStore {
         waitingSince[id] = nil
         AgentNotificationCleaner.removeDelivered(for: [id])
         rebuildItems()
+    }
+
+    private func promptFingerprint(for id: ConsoleAgent.ID) -> DialogFingerprint? {
+        switch prompts[id]?.state {
+        case .dialog(_, _, _, _, let fingerprint, _, _, _):
+            fingerprint
+        case .generic(_, _, _, let fingerprint, _):
+            fingerprint
+        default:
+            nil
+        }
     }
 
     /// Marks every non-blocked item currently visible in the queue as read.
@@ -294,11 +344,27 @@ final class ActionQueueStore {
         blockedIDs.map { EnrichmentID(agentID: $0, hostReady: io.isHostReadyForInput($0.hostID)) }
     }
 
-    /// Enriches the visible blocked items on demand (cached and throttled, never a tight polling loop).
+    /// Enriches the visible blocked items on demand concurrently (bounded to 4 in flight).
     func enrichVisible(ids: [ConsoleAgent.ID], force: Bool = false) async {
-        for id in ids {
-            guard !Task.isCancelled else { return }
-            await enrich(agentID: id, force: force)
+        guard !ids.isEmpty else { return }
+        if ids.count == 1 {
+            await enrich(agentID: ids[0], force: force)
+            return
+        }
+        let maxConcurrent = 4
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            while index < min(maxConcurrent, ids.count) {
+                let id = ids[index]
+                index += 1
+                group.addTask { await self.enrich(agentID: id, force: force) }
+            }
+            while await group.next() != nil {
+                guard !Task.isCancelled, index < ids.count else { continue }
+                let id = ids[index]
+                index += 1
+                group.addTask { await self.enrich(agentID: id, force: force) }
+            }
         }
     }
 
@@ -312,6 +378,7 @@ final class ActionQueueStore {
 
     /// Reads and parses the live screen for one blocked agent on demand.
     func enrich(agentID: ConsoleAgent.ID, force: Bool = false) async {
+        guard dismissedBlocked[agentID] == nil else { return }
         guard let agent = attentionAgents.first(where: { $0.id == agentID }),
             agent.agent.status == .blocked
         else { return }
@@ -487,6 +554,13 @@ final class ActionQueueStore {
         do {
             switch freshResult {
             case .dialog(let freshDialog):
+                // Oh My Pi ignores ctrl+q for 500 ms after drawing an approval panel.
+                if freshDialog.kind == .ompApproval, let firstRead = lastReadMonotonic[agentID] {
+                    let remaining = firstRead + .milliseconds(650) - clock.now()
+                    if remaining > .zero {
+                        try? await clock.sleep(remaining)
+                    }
+                }
                 if let projectRules = choice.projectAllowRules, !projectRules.isEmpty {
                     guard program == .agy,
                         let save = io.saveAgyProjectPermissionRules,

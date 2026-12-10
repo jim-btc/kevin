@@ -210,7 +210,9 @@ struct AgentChatSurfaceView: View {
         } message: { question in
             Text(verbatim: question.detail)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { surfaceHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+            if abs(height - surfaceHeight) > 0.5 { surfaceHeight = height }
+        }
         // Keyboard avoidance is `TerminalKeyboardInset`'s, as on the
         // terminal, so swapping surfaces never changes the proposal.
         .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -629,7 +631,9 @@ struct AgentChatSurfaceView: View {
                 .padding(.top, headerObstruction + bannerHeight)
             }
             banners
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bannerHeight = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+                    if abs(height - bannerHeight) > 0.5 { bannerHeight = height }
+                }
                 .padding(.top, headerObstruction)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2133,7 +2137,12 @@ struct AgentChatSurfaceView: View {
                 io, .paste(command),
                 whileShowing: { PreSendGate.check($0, program: .omp, activity: .idle) == .send })
             let checkTyped: @Sendable (ANSIScreen) -> Bool = { screen in
-                guard case .text(let typed) = InputBoxStateDetector.detect(screen, program: .omp) else {
+                // OMP opens a slash-command completion popup below `╰─` as soon as
+                // `/model` or `/thinking` is pasted; ignore the overlay when verifying
+                // the typed command in the prompt box.
+                guard case .text(let typed) = PiInputBoxDetector.detect(
+                    screen, program: .omp, ignoringOverlay: true)
+                else {
                     return false
                 }
                 return typed.trimmingCharacters(in: .whitespacesAndNewlines) == command
@@ -2302,7 +2311,9 @@ struct AgentChatSurfaceView: View {
         }
         .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
         .frame(maxWidth: .infinity)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { backgroundWorkHeight = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded() } action: { height in
+            if abs(height - backgroundWorkHeight) > 0.5 { backgroundWorkHeight = height }
+        }
     }
 
     /// One line while the Composer is open or a Blocked card stands in its

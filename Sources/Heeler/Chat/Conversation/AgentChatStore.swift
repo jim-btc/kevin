@@ -2041,7 +2041,9 @@ final class AgentChatStore {
         let engine = engine
         finishing = Task {
             await loop.value
-            await engine?.save(force: true)
+        }
+        if let engine {
+            Task { await engine.save(force: true) }
         }
     }
 
@@ -2813,6 +2815,8 @@ final class AgentChatStore {
                 }
                 return saved.transcriptPath
             }
+            let fallbackLimits = source.adapter.limits
+            let fallbackIdentity = source.adapter.identity
             effectiveAdapter.makeRecordSource = { sessionID, transcriptRoot in
                 ProjectedTranscriptSource(
                     program: reference.program,
@@ -2821,7 +2825,9 @@ final class AgentChatStore {
                     transcriptRoot: transcriptRoot,
                     explicitPath: explicitPath,
                     resolveCachedPathHint: resolveCachedPathHint,
-                    resolveClient: resolveClient)
+                    resolveClient: resolveClient,
+                    fallbackLimits: fallbackLimits,
+                    fallbackIdentity: fallbackIdentity)
             }
         }
         return ChatConversationEngine(

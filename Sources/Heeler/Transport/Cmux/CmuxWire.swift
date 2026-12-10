@@ -314,13 +314,13 @@ struct CmuxInventory: Equatable, Sendable, Decodable {
         let isSelected: Bool
         let isPinned: Bool
         let groupID: String?
-        let hasUnread: Bool
-        let unreadCount: Int
+        fileprivate(set) var hasUnread: Bool
+        fileprivate(set) var unreadCount: Int
         /// The latest notification, in one line.
-        let preview: String?
-        let previewAt: Double?
+        fileprivate(set) var preview: String?
+        fileprivate(set) var previewAt: Double?
         /// Seconds since 1970.
-        let lastActivityAt: Double?
+        fileprivate(set) var lastActivityAt: Double?
         fileprivate(set) var terminals: [Terminal]
 
         enum CodingKeys: String, CodingKey {
@@ -370,6 +370,7 @@ struct CmuxInventory: Equatable, Sendable, Decodable {
         /// surviving member, and the command `ps` names it by.
         let foregroundPID: Int?
         let foregroundExecutable: String?
+        let foregroundStart: String?
         let repoName: String?
         let repoRoot: String?
         let checkoutPath: String?
@@ -382,6 +383,7 @@ struct CmuxInventory: Equatable, Sendable, Decodable {
             case outputAt = "output_at_ms"
             case foregroundPID = "foreground_pid"
             case foregroundExecutable = "foreground_executable"
+            case foregroundStart = "foreground_start"
             case currentDirectory = "current_directory"
             case isFocused = "is_focused"
             case isReady = "is_ready"
@@ -405,6 +407,7 @@ struct CmuxInventory: Equatable, Sendable, Decodable {
             tty = try values.decodeIfPresent(String.self, forKey: .tty)
             foregroundPID = try values.decodeIfPresent(Int.self, forKey: .foregroundPID)
             foregroundExecutable = try values.decodeIfPresent(String.self, forKey: .foregroundExecutable)
+            foregroundStart = try values.decodeIfPresent(String.self, forKey: .foregroundStart)
             repoName = try values.decodeIfPresent(String.self, forKey: .repoName)
             repoRoot = try values.decodeIfPresent(String.self, forKey: .repoRoot)
             checkoutPath = try values.decodeIfPresent(String.self, forKey: .checkoutPath)
@@ -498,12 +501,18 @@ struct CmuxInventory: Equatable, Sendable, Decodable {
         return next
     }
 
-    /// A list-message update leaves every existing inventory consumer on its normal revision.
+    /// A list-message or workspace-activity update leaves every existing inventory consumer
+    /// on its normal revision (`updateSummaryCells` still reads `lastActivityAt` on the fast path).
     /// Compare the other fields with synthesized equality so newly added fields participate.
     func hasSameRows(as prior: Self) -> Bool {
         guard groups == prior.groups, workspaces.count == prior.workspaces.count else { return false }
         return zip(workspaces, prior.workspaces).allSatisfy { current, old in
             var header = old
+            header.hasUnread = current.hasUnread
+            header.unreadCount = current.unreadCount
+            header.preview = current.preview
+            header.previewAt = current.previewAt
+            header.lastActivityAt = current.lastActivityAt
             header.terminals = current.terminals
             guard header == current, current.terminals.count == old.terminals.count else { return false }
             return zip(current.terminals, old.terminals).allSatisfy { row, previous in

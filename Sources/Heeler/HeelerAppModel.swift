@@ -192,6 +192,10 @@ final class HeelerAppModel {
             rexRecipient: { [weak console] in console?.rexBannerRecipient(for: $0) },
             verifyRexRecipient: { [weak console] id, captured in
                 await console?.verifyRexBannerRecipient(captured, for: id) == true
+            },
+            onBlockedPending: { [weak console] id in
+                guard let console else { return }
+                Task { await console.actionQueue.enrich(agentID: id, force: false) }
             })
         self.bannerStore = bannerStore
         notificationPreferences.onRexBannersChanged = { [weak console, weak bannerStore] id in
@@ -386,6 +390,7 @@ final class HeelerAppModel {
             NotificationKeyStore.appShared.refreshMirror()
         }
         liveActivities.start()
+        syncAppIconBadge(force: true)
 
         observeStores()
         // A Server already in reach is not one whose connection comes up.
@@ -561,12 +566,28 @@ final class HeelerAppModel {
         observe({ notificationPreferences.coreLiveActivityGates }) { [weak self] _ in
             self?.liveActivities.registrationsDidChange()
         }
+        observe({ console.actionQueue.badgeCount }) { [weak self] _ in
+            self?.syncAppIconBadge(force: false)
+        }
         observe({ activity.activationCount }) { [weak self] _ in
             self?.liveActivities.reconcile()
+            self?.syncAppIconBadge(force: true)
         }
         observe({ pushRegistration.deviceToken }) { [weak self] _ in
             guard let self else { return }
             Task { await self.notificationPreferences.refresh() }
+        }
+    }
+
+    private var lastSyncedAppBadgeCount: Int?
+
+    private func syncAppIconBadge(force: Bool) {
+        let count = max(0, console.actionQueue.badgeCount)
+        if !force, lastSyncedAppBadgeCount == count { return }
+        lastSyncedAppBadgeCount = count
+        AppBadgeLedger.shared.syncLiveCount(count)
+        Task {
+            try? await UNUserNotificationCenter.current().setBadgeCount(count)
         }
     }
 

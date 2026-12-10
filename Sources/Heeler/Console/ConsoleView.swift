@@ -74,6 +74,7 @@ struct ConsoleView: View {
     @State var connectionDetailRequest: ConsoleConnectionDetailRequest? = nil
     @State var isShowingHostIssues = false
     @State var isShowingActionQueueTriage = false
+    @State private var queueSceneID = UUID()
     @State var hostIssuesLastFailures: [Host.ID: TransportError] = [:]
     @State var manualReconnectInFlightHostIDs: Set<Host.ID> = []
     @State var filterPopoverTab: ConsoleTab? = nil
@@ -100,12 +101,14 @@ struct ConsoleView: View {
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
     @Environment(\.sceneWindow) var sceneWindow
+    @Environment(InteractiveDemoSession.self) var demoSession: InteractiveDemoSession?
     @State var detailCrossfade = DetailCrossfade()
     @State var agentSwitcherScroll = TerminalAgentSwitcherScroll()
     @State var tabBarRequest = ConsoleTabBarBridge.Request()
     @State var compactPop = CompactPop()
     @State private var listPick: ConsoleListPick?
     @State var passTracker = ConsolePassTracker()
+    @State var agentListRowWidth: CGFloat?
     @Environment(\.openWindow) var openWindow
     @Environment(\.supportsMultipleWindows) var supportsMultipleWindows
     @Environment(\.agentSceneRouting) var sceneRouting
@@ -246,6 +249,12 @@ struct ConsoleView: View {
             }
             .onChange(of: currentTab, initial: true) { _, tab in
                 HangContext.set(.tab, tab.title)
+            }
+            .onChange(of: currentTab == .queue || isShowingActionQueueTriage, initial: true) { _, viewing in
+                bannerStore.setViewingQueue(viewing, sceneID: queueSceneID)
+            }
+            .onDisappear {
+                bannerStore.setViewingQueue(false, sceneID: queueSceneID)
             }
             .onChange(of: notificationRouter.path) { old, path in
                 if agentShellRoute?.agentID != path.last { agentShellRoute = nil }
