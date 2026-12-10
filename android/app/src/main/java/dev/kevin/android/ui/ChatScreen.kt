@@ -319,8 +319,12 @@ fun ChatScreen(
     }
 
     // Auto-scroll flush to the bottom anchor on open (instant) and when a newer turn arrives — never when loading older turns
-    LaunchedEffect(chatState.surfaceId, newestSeq, bottomAnchorIndex) {
-        if (timelineItems.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(chatState.surfaceId, newestSeq, bottomAnchorIndex, timelineItems.isEmpty()) {
+        if (timelineItems.isEmpty()) {
+            initialScrollSettled = false
+            lastAutoScrolledSeq = -1
+            return@LaunchedEffect
+        }
         if (!initialScrollSettled) {
             listState.scrollToItem(bottomAnchorIndex)
             kotlinx.coroutines.yield()

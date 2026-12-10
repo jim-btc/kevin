@@ -18,6 +18,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStream
@@ -109,6 +110,25 @@ class SshSessionManager {
 
     val isConnected: Boolean
         get() = session?.isConnected == true
+
+    /**
+     * Actively probes the SSH transport with a keepalive packet so half-open TCP sockets
+     * left behind after Android Doze / screen lock are detected and cleared immediately.
+     */
+    suspend fun isAlive(timeoutMs: Long = 3_000L): Boolean = withContext(Dispatchers.IO) {
+        val current = session ?: return@withContext false
+        if (!current.isConnected) return@withContext false
+        val ok = withTimeoutOrNull(timeoutMs) {
+            runCatching {
+                current.sendKeepAliveMsg()
+                true
+            }.getOrDefault(false)
+        } ?: false
+        if (!ok && session === current) {
+            disconnect()
+        }
+        ok
+    }
 
     suspend fun connect(
         profile: HostProfile,

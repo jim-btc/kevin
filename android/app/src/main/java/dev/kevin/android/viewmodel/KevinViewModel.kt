@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -66,6 +67,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -394,16 +396,41 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     fun onAppResumed() {
         val host = _activeHost.value ?: return
         if (manualDisconnect || _pendingHostKeyChallenge.value != null) return
-        if (!ssh.isConnected) {
-            maybeTriggerAutoReconnect("app resumed")
-        } else {
-            viewModelScope.launch(Dispatchers.IO) {
-                runCatching { cmux?.refreshInventory() }
+        viewModelScope.launch(Dispatchers.IO) {
+            val alive = ssh.isAlive()
+            if (!alive) {
+                maybeTriggerAutoReconnect("app resumed (stale ssh)", immediate = true)
+                return@launch
             }
+            runCatching { cmux?.refreshInventory() }
+            restoreActiveDetailAfterResumeOrReconnect(preferRefresh = true)
         }
     }
 
-    private fun maybeTriggerAutoReconnect(@Suppress("UNUSED_PARAMETER") reason: String) {
+    private fun restoreActiveDetailAfterResumeOrReconnect(preferRefresh: Boolean) {
+        val sid = _selectedSurfaceId.value ?: return
+        when (_detailSurface.value) {
+            DetailSurface.CHAT -> {
+                val cur = _chatState.value
+                val canSoftRefresh = preferRefresh &&
+                    cur.surfaceId == sid &&
+                    cur.rows.isNotEmpty() &&
+                    cur.error == null
+                if (canSoftRefresh) {
+                    refreshChat(sid)
+                } else {
+                    openChatForSurface(sid)
+                }
+            }
+            DetailSurface.TERMINAL -> attachTerminal(sid)
+            DetailSurface.DIFFS -> loadDiffsForSurface(sid)
+        }
+    }
+
+    private fun maybeTriggerAutoReconnect(
+        @Suppress("UNUSED_PARAMETER") reason: String,
+        immediate: Boolean = false,
+    ) {
         val host = _activeHost.value ?: return
         if (manualDisconnect) return
         if (_pendingHostKeyChallenge.value != null) return
@@ -412,13 +439,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
         reconnectLoopJob = viewModelScope.launch(Dispatchers.IO) {
             _isReconnecting.value = true
-            val backoffs = listOf(1_500L, 3_000L, 6_000L)
+            val backoffs = if (immediate) {
+                listOf(0L, 1_500L, 3_000L, 6_000L)
+            } else {
+                listOf(1_500L, 3_000L, 6_000L)
+            }
             try {
                 for (delayMs in backoffs) {
                     if (manualDisconnect || _pendingHostKeyChallenge.value != null || _activeHost.value?.id != host.id || ssh.isConnected) {
                         return@launch
                     }
-                    delay(delayMs)
+                    if (delayMs > 0L) delay(delayMs)
                     if (manualDisconnect || _pendingHostKeyChallenge.value != null || _activeHost.value?.id != host.id || ssh.isConnected) {
                         return@launch
                     }
@@ -556,12 +587,30 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             refreshQuotas()
             refreshSwarms()
             var sawCmuxConnected = false
+            var prevKevindConnected = false
+            collectorJobs += viewModelScope.launch {
+                kClient.connected.collect { kevindOk ->
+                    val becameConnected = kevindOk && !prevKevindConnected
+                    prevKevindConnected = kevindOk
+                    if (becameConnected && _selectedSurfaceId.value != null && _detailSurface.value == DetailSurface.CHAT) {
+                        restoreActiveDetailAfterResumeOrReconnect(preferRefresh = true)
+                    }
+                }
+            }
             collectorJobs += viewModelScope.launch {
                 combine(cClient.status, kClient.connected) { cmuxStatus, kevindOk ->
                     if (cmuxStatus is CmuxConnectionStatus.Connected) {
+                        val firstCmuxConnect = !sawCmuxConnected
                         sawCmuxConnected = true
-                    } else if (sawCmuxConnected && cmuxStatus is CmuxConnectionStatus.Disconnected && !manualDisconnect && !ssh.isConnected) {
-                        maybeTriggerAutoReconnect("cmux stream disconnected")
+                        if (firstCmuxConnect && _selectedSurfaceId.value != null && _detailSurface.value != DetailSurface.CHAT) {
+                            restoreActiveDetailAfterResumeOrReconnect(preferRefresh = false)
+                        }
+                    } else if (sawCmuxConnected && cmuxStatus is CmuxConnectionStatus.Disconnected && !manualDisconnect) {
+                        viewModelScope.launch(Dispatchers.IO) {
+                            if (!ssh.isAlive()) {
+                                maybeTriggerAutoReconnect("cmux stream disconnected", immediate = true)
+                            }
+                        }
                     }
                     val cmuxOk = cmuxStatus is CmuxConnectionStatus.Connected
                     val warn = (cmuxStatus as? CmuxConnectionStatus.Unavailable)?.detail
@@ -624,7 +673,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _dismissedBlocked.value = emptyMap()
         _transcriptCache.value = emptyMap()
         prevBlockedSurfaceIds = emptySet()
-        _chatState.value = ChatSessionState()
+        val activeSid = _selectedSurfaceId.value
+        _chatState.value = if (!manualDisconnect && activeSid != null && _detailSurface.value == DetailSurface.CHAT) {
+            ChatSessionState(surfaceId = activeSid, isLoading = true)
+        } else {
+            ChatSessionState()
+        }
         _diffState.value = GitRepoDiffState()
         _swarms.value = emptyList()
         _selectedSwarmBrain.value = null
@@ -1090,6 +1144,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
             if (_selectedSurfaceId.value != surfaceId) return@launch
             val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+                ?: withTimeoutOrNull(4_500L) {
+                    agents.first { list -> list.any { it.surfaceId == surfaceId } }
+                }?.firstOrNull { it.surfaceId == surfaceId }
+            if (_selectedSurfaceId.value != surfaceId) return@launch
             refreshSlashCommandsForAgent(agent)
             val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
             val path = cachedPath ?: agent?.transcriptPath ?: discoverTranscriptPath(agent)
@@ -1108,7 +1166,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val kClient = kevind
-            if (kClient == null || !kClient.connected.value) {
+            val kevindReady = kClient != null && (
+                kClient.connected.value ||
+                    withTimeoutOrNull(4_500L) { kClient.connected.first { it } } == true
+                )
+            if (_selectedSurfaceId.value != surfaceId) return@launch
+            if (!kevindReady || kClient == null) {
                 _chatState.value = ChatSessionState(
                     surfaceId = surfaceId,
                     transcriptPath = path,
