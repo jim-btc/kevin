@@ -60,7 +60,6 @@ app/build/outputs/apk/debug/kevin-v<version>-debug.apk
 
 ## Staying Synced with Upstream (`STRML/kevin`)
 
-- **Daily GitHub Actions watch:** [`.github/workflows/upstream-watch.yml`](../.github/workflows/upstream-watch.yml) checks `STRML/kevin:main` every day at 08:00 UTC (or via manual dispatch) and opens/updates a tracking issue listing new commits affecting `Cmux/`, `plugin/helper/`, `Chat/`, `Usage/`, and `Swarm/`.
 - **Local check & `cmux` sync script:**
   ```sh
   python3 android/scripts/sync-upstream.py --check
