@@ -242,8 +242,12 @@ struct AgentTerminalView: View {
     /// Bumped to put the Composer's keyboard away.
     @AppStorage(TerminalKeyConfiguration.defaultsKey) private var keySettings = TerminalKeyConfiguration()
     @State private var composerKeyboardDismissRequest = 0
-    /// Follows the Agent's own session file for the usage strip (#325).
-    @State private var sessionUsage = AgentSessionUsageStore()
+    /// Follows the Agent's own session file for the usage strip (#325),
+    /// retained on `ConsoleStore` across view switches so returning to an omp
+    /// session resumes from its last offset instead of re-reading from byte 0.
+    private var sessionUsage: AgentSessionUsageStore {
+        console.sessionUsageStore(for: agent.id)
+    }
     @State private var attach: AgentAttachStore
 
     /// Nil for agent kinds without a skills source catalog.
@@ -473,21 +477,30 @@ struct AgentTerminalView: View {
         } else {
             path = await console.resolveOMPSessionFilePath(for: agent)
         }
-        guard !Task.isCancelled, let path else {
+        guard !Task.isCancelled else { return }
+        guard let path else {
             sessionUsage.clear()
             return
         }
         let isActive = agent.agent.status == .working || agent.agent.status == .blocked
         let read = console.sessionFileReader(for: agent.hostID)
+        let summarize = console.sessionUsageSummarizer(for: agent.hostID)
         let resolveContextWindow = console.modelContextWindowResolver(for: agent.hostID)
         while !Task.isCancelled {
             await sessionUsage.refresh(
-                path: path, read: read, resolveContextWindow: resolveContextWindow)
+                path: path,
+                read: read,
+                summarize: summarize,
+                resolveContextWindow: resolveContextWindow)
             if sessionUsage.fileIsMissing || (!isActive && sessionUsage.isCaughtUp) {
                 return
             }
             do {
-                try await Task.sleep(for: .seconds(Self.sessionUsageInterval))
+                if sessionUsage.isCaughtUp {
+                    try await Task.sleep(for: .seconds(Self.sessionUsageInterval))
+                } else {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
             } catch {
                 return
             }
@@ -2137,6 +2150,8 @@ struct AgentTerminalView: View {
 
     @ViewBuilder
     private var messageJumpChrome: some View {
+        let canJumpToBottomWhileRunning = messageJumpAvailability.showsNewer
+            && messageJump.runningDirection == .newer
         MessageJumpChromeOverlay(
             availability: messageJumpAvailability,
             runningDirection: messageJump.runningDirection,
@@ -2146,13 +2161,13 @@ struct AgentTerminalView: View {
             edgeFraction: terminal.edgeDock.fraction(for: .messageJump),
             onOlder: { jumpToOlderMessage() },
             onNewer: { jumpToNewerMessageOrLive() },
+            onJumpToBottom: { jumpToLiveBottom() },
             onDock: { terminal.edgeDock.setFraction($0, for: .messageJump) },
             // Reported from UIKit layout, so the state changes after it.
             onFrameChange: { frame in Task { @MainActor in messageJumpFrame = frame } })
-        // Hit-test only while enabled. The in-flight spinner must not eat
-        // terminal drags. Placement and pass-through live in
-        // MessageJumpChromeContainer.
-        .allowsHitTesting(messageJumpAvailability.isEnabled)
+        // Hit-test while enabled, or while Down is walking so a second tap
+        // immediately upgrades to Jump to Bottom.
+        .allowsHitTesting(messageJumpAvailability.isEnabled || canJumpToBottomWhileRunning)
     }
 
     private func jumpToOlderMessage() {
@@ -2174,6 +2189,17 @@ struct AgentTerminalView: View {
         guard availability.isEnabled, availability.showsNewer else { return }
         messageJump.runJump(.newer) { session in
             _ = await self.messageJump.jumpNewerOrLive(in: session)
+        }
+    }
+
+    /// Double-tap or hold on Down: cancels any in-flight walk, snaps local
+    /// scrollback to bottom, sends `End`, and drains any remaining remote
+    /// scroll-back at full viewport speed.
+    private func jumpToLiveBottom() {
+        let availability = messageJumpAvailability
+        guard availability.showsNewer else { return }
+        messageJump.runJump(.newer) { session in
+            _ = await self.messageJump.jumpToBottom(in: session)
         }
     }
 
@@ -2404,7 +2430,9 @@ private struct TerminalHostImagePreviewSheet: UIViewControllerRepresentable {
             onDone: onDone,
             animatesImages: true,
             loadImage: loadImage)
-        return UINavigationController(rootViewController: preview)
+        let navigation = UINavigationController(rootViewController: preview)
+        navigation.sheetPresentationController?.prefersScrollingExpandsWhenScrolledToEdge = false
+        return navigation
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}

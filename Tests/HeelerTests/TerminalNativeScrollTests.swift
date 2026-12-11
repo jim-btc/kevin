@@ -1498,4 +1498,202 @@ struct TerminalNativeScrollTests {
         #expect(dock?.rowCount == 4)
         #expect(dock?.hasLiveDock == false)
     }
+
+    @MainActor
+    @Test("Pulling past bottom when already at live bottom sends zero remote scroll events and blocks downward pan")
+    func pullingPastBottomAtLiveBottomSendsNothingAndBlocksDownwardPan() {
+        let viewportRows = 24
+        let footer = ["────────────", "> prompt"]
+        let bodyHeight = viewportRows - footer.count
+        let rows = (0..<bodyHeight).map { "live-row-\($0)" } + footer
+        let host = TerminalHistoryScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: CGFloat(viewportRows) * 16))
+        host.updateMetrics(
+            gridOrigin: .zero,
+            cellSize: CGSize(width: 8, height: 16),
+            columns: 48,
+            rows: viewportRows,
+            fontSize: 13,
+            fontFamily: nil,
+            theme: .default)
+
+        host.ingestLive(Self.makeGrid(screen: .alternate, columns: 48, rows: rows, tracksMouse: true))
+        // Even with a deferred pendingLiveGrid at live bottom, pan gate reports nothing below.
+        #expect(host.isAtLiveBottomWithNothingBelowForPan())
+
+        var requests: [(older: Bool, lines: Int)] = []
+        host.onRequestRemoteScroll = { older, lines in
+            requests.append((older, lines))
+        }
+
+        // Pull past the bottom edge while already at live bottom: must send ZERO remote scroll events.
+        host.scrollViewWillBeginDragging(host.scrollView)
+        host.scrollView.contentOffset = CGPoint(x: 0, y: host.maxOffsetY + 24)
+        host.scrollViewDidScroll(host.scrollView)
+        host.scrollViewDidEndDragging(host.scrollView, willDecelerate: false)
+        #expect(requests.isEmpty)
+
+        // When pendingLiveGrid reports remoteScrollBackLines (Mac is scrolled up), pan gate allows downward scroll.
+        var scrolledUpRows = (0..<bodyHeight).map { "old-row-\($0)" }
+        scrolledUpRows[bodyHeight - 1] = "            ↓ 24 lines"
+        host.ingestLive(Self.makeGrid(screen: .alternate, columns: 48, rows: scrolledUpRows + footer, tracksMouse: true))
+        #expect(!host.isAtLiveBottomWithNothingBelowForPan())
+    }
+
+    @MainActor
+    @Test("Upward alternate-screen scroll prefetches multi-line batches early without double-stacking before grid arrives")
+    func alternateScreenUpwardPrefetchBatchesDeeplyAndWaitsForGridBeforeNextBatch() {
+        let viewportRows = 38
+        let footer = ["────────────", "> prompt"]
+        let bodyHeight = viewportRows - footer.count // 36 rows
+        let transcript = (0..<160).map { "deep-row-\(String(format: "%03d", $0)) content" }
+
+        func frame(scrollUp: Int) -> CmuxGrid {
+            let bottom = transcript.count - scrollUp
+            let top = max(0, bottom - bodyHeight)
+            return Self.makeGrid(
+                screen: .alternate,
+                columns: 48,
+                rows: Array(transcript[top..<bottom]) + footer,
+                tracksMouse: true)
+        }
+
+        let host = TerminalHistoryScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: CGFloat(viewportRows) * 16))
+        host.updateMetrics(
+            gridOrigin: .zero,
+            cellSize: CGSize(width: 8, height: 16),
+            columns: 48,
+            rows: viewportRows,
+            fontSize: 13,
+            fontFamily: nil,
+            theme: .default)
+
+        var requests: [(older: Bool, lines: Int)] = []
+        host.onRequestRemoteScroll = { older, lines in
+            requests.append((older, lines))
+        }
+
+        host.ingest(frame(scrollUp: 0))
+        host.scrollViewWillBeginDragging(host.scrollView)
+        host.scrollView.contentOffset = CGPoint(x: 0, y: -16)
+        host.scrollViewDidScroll(host.scrollView)
+
+        // 36-row body => 55% = 19 rows => 6 wheel lines in ONE batch (not 1!).
+        #expect(requests.count == 1)
+        #expect(requests.first?.older == true)
+        #expect((requests.first?.lines ?? 0) >= 5)
+
+        // Scrolling again immediately before the first grid returns must NOT double-stack a 2nd batch.
+        host.scrollView.contentOffset = CGPoint(x: 0, y: -24)
+        host.scrollViewDidScroll(host.scrollView)
+        #expect(requests.count == 1)
+
+        // Mac returns 18 older rows: offset shifts by +18*16 = +288 -> +264 pt,
+        // and because 264 pt is still inside the 1.5x viewport prefetch runway,
+        // the next multi-line batch fires immediately with 0 ms cooldown!
+        host.ingest(frame(scrollUp: 18))
+        #expect(abs(host.scrollView.contentOffset.y - 264) < 0.01)
+        #expect(requests.count == 2)
+        #expect(requests.last?.older == true)
+        #expect((requests.last?.lines ?? 0) >= 5)
+    }
+
+    @MainActor
+    @Test("Backgrounding resets history scroll state so reopening never oscillates remote scroll on live frames")
+    func backgroundingResetsScrollStateAndHiddenOverlayNeverSendsSpontaneousScroll() {
+        let viewportRows = 24
+        let footer = ["────────────", "> prompt"]
+        let bodyHeight = viewportRows - footer.count
+        let transcript = (0..<120).map { "resume-row-\(String(format: "%03d", $0)) content" }
+
+        func frame(scrollUp: Int) -> CmuxGrid {
+            let bottom = transcript.count - scrollUp
+            let top = max(0, bottom - bodyHeight)
+            var body = Array(transcript[top..<bottom])
+            if scrollUp > 0 {
+                body[body.count - 1] = "            ↓ \(scrollUp) lines"
+            }
+            return Self.makeGrid(
+                screen: .alternate,
+                columns: 48,
+                rows: body + footer,
+                tracksMouse: true)
+        }
+
+        let host = TerminalHistoryScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: CGFloat(viewportRows) * 16))
+        host.updateMetrics(
+            gridOrigin: .zero,
+            cellSize: CGSize(width: 8, height: 16),
+            columns: 48,
+            rows: viewportRows,
+            fontSize: 13,
+            fontFamily: nil,
+            theme: .default)
+
+        // Simulate user scrolled up before backgrounding the app.
+        host.ingest(frame(scrollUp: 0))
+        host.scrollViewWillBeginDragging(host.scrollView)
+        host.ingest(frame(scrollUp: 10))
+        host.ingest(frame(scrollUp: 20))
+        host.scrollViewDidEndDragging(host.scrollView, willDecelerate: false)
+        #expect(host.store.distanceFromLiveBottom == 20)
+
+        var requests: [(older: Bool, lines: Int)] = []
+        host.onRequestRemoteScroll = { older, lines in
+            requests.append((older, lines))
+        }
+
+        // App backgrounds -> resets stale scroll state.
+        host.didEnterBackground()
+        #expect(host.isHidden)
+        #expect(host.store.isEmpty)
+
+        // App reopens while agy is streaming shifted frames (e.g. ↓ 20 lines -> ↓ 11 lines -> ↓ 47 lines):
+        // without user touch, ZERO spontaneous remote scroll commands may fire!
+        host.ingestLive(frame(scrollUp: 20))
+        host.ingestLive(frame(scrollUp: 11))
+        host.ingestLive(frame(scrollUp: 47))
+        #expect(requests.isEmpty)
+        #expect(host.isHidden)
+    }
+
+    @MainActor
+    @Test("Scroll indicator hides in dynamically growing alternate mode, stays steady in primary mode, and never re-invokes onWillShowOverlay per scroll frame")
+    func scrollIndicatorVisibilityAndOverlayHookAvoidPerFrameFlicker() {
+        let host = TerminalHistoryScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 384))
+        host.updateMetrics(
+            gridOrigin: .zero,
+            cellSize: CGSize(width: 8, height: 16),
+            columns: 48,
+            rows: 24,
+            fontSize: 13,
+            fontFamily: nil,
+            theme: .default)
+
+        var showOverlayCalls = 0
+        host.onWillShowOverlay = {
+            showOverlayCalls += 1
+        }
+
+        // Primary mode (known upfront scrollback) shows the vertical scroll indicator.
+        let primaryRows = (0..<24).map { "live-\($0)" }
+        let primaryScrollback = (0..<120).map { "hist-\($0)" }
+        host.ingest(Self.makeGrid(screen: .primary, columns: 48, rows: primaryRows, scrollback: primaryScrollback))
+        #expect(host.scrollView.showsVerticalScrollIndicator)
+
+        // Dragging shows the overlay once; subsequent scroll frames must NOT re-trigger showOverlay.
+        host.scrollViewWillBeginDragging(host.scrollView)
+        #expect(showOverlayCalls == 1)
+        for step in 1...10 {
+            host.scrollView.contentOffset = CGPoint(x: 0, y: max(0, host.maxOffsetY - CGFloat(step * 16)))
+            host.scrollViewDidScroll(host.scrollView)
+        }
+        #expect(showOverlayCalls == 1)
+        host.scrollViewDidEndDragging(host.scrollView, willDecelerate: false)
+
+        // Switching to alternate mode (unknown top depth growing via upward prefetch) hides
+        // the native vertical indicator so top-prepends never sawtooth-flicker the thumb.
+        let altRows = (0..<24).map { "alt-\($0)" }
+        host.ingest(Self.makeGrid(screen: .alternate, columns: 48, rows: altRows, tracksMouse: true))
+        #expect(!host.scrollView.showsVerticalScrollIndicator)
+    }
 }
