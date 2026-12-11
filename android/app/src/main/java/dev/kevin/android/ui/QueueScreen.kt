@@ -50,6 +50,7 @@ import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.DetailSurface
 
@@ -221,11 +222,20 @@ fun NeedsYouInlineCard(
     onRefreshPrompt: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null,
     showOpenChatButton: Boolean = true,
+    useChatTheme: Boolean = false,
 ) {
     val prompt = item.prompt
+    val cardContainer = if (useChatTheme) ChatVisualPalette.ApprovalCardBackground else KevinColors.SurfaceElevated
+    val cardBorder = if (useChatTheme) ChatVisualPalette.ApprovalCardBorder else KevinColors.StatusNeedsYou.copy(alpha = 0.65f)
+    val badgeFill = if (useChatTheme) ChatVisualPalette.AmberPillFill else KevinColors.StatusNeedsYou.copy(alpha = 0.16f)
+    val badgeInk = if (useChatTheme) ChatVisualPalette.AmberInk else KevinColors.StatusNeedsYou
+    val detailBg = if (useChatTheme) ChatVisualPalette.TerminalBlockBackground else KevinColors.CodeBackground
+    val detailBorder = if (useChatTheme) ChatVisualPalette.TerminalBlockBorder else KevinColors.Border
+
     Card(
-        colors = CardDefaults.cardColors(containerColor = KevinColors.SurfaceElevated),
-        border = BorderStroke(1.dp, KevinColors.StatusNeedsYou.copy(alpha = 0.65f)),
+        colors = CardDefaults.cardColors(containerColor = cardContainer),
+        border = BorderStroke(1.dp, cardBorder),
+        shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -238,13 +248,14 @@ fun NeedsYouInlineCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
-                    color = KevinColors.StatusNeedsYou.copy(alpha = 0.16f),
+                    color = badgeFill,
                     shape = RoundedCornerShape(6.dp),
+                    border = if (useChatTheme) BorderStroke(1.dp, ChatVisualPalette.AmberPillBorder) else null,
                 ) {
                     Text(
                         text = "WAITING FOR INPUT",
                         style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.StatusNeedsYou,
+                        color = badgeInk,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                     )
                 }
@@ -286,7 +297,7 @@ fun NeedsYouInlineCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
-                        color = KevinColors.StatusNeedsYou,
+                        color = badgeInk,
                     )
                     Text(
                         text = "Reading live terminal prompt…",
@@ -301,9 +312,9 @@ fun NeedsYouInlineCard(
                     color = KevinColors.TextPrimary,
                 )
                 Surface(
-                    color = KevinColors.CodeBackground,
+                    color = detailBg,
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, KevinColors.Border),
+                    border = BorderStroke(1.dp, detailBorder),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -321,7 +332,11 @@ fun NeedsYouInlineCard(
                 if (prompt.choices.isNotEmpty() && prompt.requiresTerminalReason == null) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         prompt.choices.take(4).forEach { choice ->
-                            ChoiceButton(choice = choice, onClick = { onSubmitChoice(choice) })
+                            ChoiceButton(
+                                choice = choice,
+                                useChatTheme = useChatTheme,
+                                onClick = { onSubmitChoice(choice) },
+                            )
                         }
                     }
                 } else if (!prompt.requiresTerminalReason.isNullOrBlank()) {
@@ -356,6 +371,7 @@ fun NeedsYouInlineCard(
                     onClick = onOpenTerminal,
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(vertical = 6.dp),
+                    border = if (useChatTheme) BorderStroke(1.dp, ChatVisualPalette.ApprovalSecondaryBorder) else ButtonDefaults.outlinedButtonBorder(enabled = true),
                 ) {
                     Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
@@ -369,24 +385,55 @@ fun NeedsYouInlineCard(
 @Composable
 private fun ChoiceButton(
     choice: PromptChoice,
+    useChatTheme: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val container = when (choice.style) {
-        ChoiceStyle.APPROVE -> KevinColors.StatusWorking
-        ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.StatusReview
-        ChoiceStyle.DECLINE -> KevinColors.StatusError.copy(alpha = 0.85f)
-        ChoiceStyle.OPTION -> KevinColors.SurfaceHighlight
+    val container = if (useChatTheme) {
+        when (choice.style) {
+            ChoiceStyle.APPROVE -> ChatVisualPalette.Emerald
+            ChoiceStyle.APPROVE_PERSISTENT -> ChatVisualPalette.EmeraldPillFill
+            ChoiceStyle.DECLINE -> ChatVisualPalette.RosePillFill
+            ChoiceStyle.OPTION -> ChatVisualPalette.ApprovalSecondaryFill
+        }
+    } else {
+        when (choice.style) {
+            ChoiceStyle.APPROVE -> KevinColors.StatusWorking
+            ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.StatusReview
+            ChoiceStyle.DECLINE -> KevinColors.StatusError.copy(alpha = 0.85f)
+            ChoiceStyle.OPTION -> KevinColors.SurfaceHighlight
+        }
     }
-    val content = when (choice.style) {
-        ChoiceStyle.APPROVE -> KevinColors.Background
-        ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.Background
-        ChoiceStyle.DECLINE -> KevinColors.TextPrimary
-        ChoiceStyle.OPTION -> KevinColors.TextPrimary
+    val content = if (useChatTheme) {
+        when (choice.style) {
+            ChoiceStyle.APPROVE -> ChatVisualPalette.EmeraldOnAccent
+            ChoiceStyle.APPROVE_PERSISTENT -> ChatVisualPalette.EmeraldPillInk
+            ChoiceStyle.DECLINE -> ChatVisualPalette.DiffRemovedInk
+            ChoiceStyle.OPTION -> ChatVisualPalette.TextPrimary
+        }
+    } else {
+        when (choice.style) {
+            ChoiceStyle.APPROVE -> KevinColors.Background
+            ChoiceStyle.APPROVE_PERSISTENT -> KevinColors.Background
+            ChoiceStyle.DECLINE -> KevinColors.TextPrimary
+            ChoiceStyle.OPTION -> KevinColors.TextPrimary
+        }
     }
+    val border = if (useChatTheme) {
+        when (choice.style) {
+            ChoiceStyle.APPROVE -> null
+            ChoiceStyle.APPROVE_PERSISTENT -> BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder)
+            ChoiceStyle.DECLINE -> BorderStroke(1.dp, ChatVisualPalette.RosePillBorder)
+            ChoiceStyle.OPTION -> BorderStroke(1.dp, ChatVisualPalette.ApprovalSecondaryBorder)
+        }
+    } else {
+        null
+    }
+    val displayLabel = if (choice.key.length == 1) "${choice.key}. ${choice.label}" else choice.label
 
     Button(
         onClick = onClick,
         colors = ButtonDefaults.buttonColors(containerColor = container, contentColor = content),
+        border = border,
         shape = RoundedCornerShape(8.dp),
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         modifier = Modifier.fillMaxWidth(),
@@ -397,7 +444,7 @@ private fun ChoiceButton(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "${choice.key}. ${choice.label}",
+                text = displayLabel,
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -406,7 +453,11 @@ private fun ChoiceButton(
             if (choice.badge != null) {
                 Spacer(Modifier.width(8.dp))
                 Surface(
-                    color = KevinColors.Background.copy(alpha = 0.25f),
+                    color = if (useChatTheme && choice.style != ChoiceStyle.APPROVE) {
+                        Color.Black.copy(alpha = 0.25f)
+                    } else {
+                        KevinColors.Background.copy(alpha = 0.25f)
+                    },
                     shape = RoundedCornerShape(4.dp),
                 ) {
                     Text(

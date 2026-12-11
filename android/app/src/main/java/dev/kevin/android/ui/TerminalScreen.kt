@@ -158,13 +158,26 @@ fun CmuxTerminalScreen(
         }
 
         fun dispatchTouchScroll(dragDeltaY: Float) {
+            val restingAtLiveBottom = !listState.canScrollForward && !userScrolledUp
+            if (restingAtLiveBottom && dragDeltaY < 0f) {
+                accumulatedDragPx = accumulatedDragPx.coerceAtLeast(0f)
+                return
+            }
             accumulatedDragPx += dragDeltaY
             val rawLines = (accumulatedDragPx / lineHeightPx).toInt()
             if (rawLines == 0) return
+            if (restingAtLiveBottom && rawLines < 0) {
+                accumulatedDragPx = 0f
+                return
+            }
             val now = System.currentTimeMillis()
-            if (now - lastScrollDispatchMs < 60L && abs(rawLines) < 3) return
-            val clamped = rawLines.coerceIn(-10, 10)
-            accumulatedDragPx -= rawLines * lineHeightPx
+            if (now - lastScrollDispatchMs < 65L && abs(rawLines) < 3) return
+            val clamped = if (rawLines > 0) {
+                rawLines.coerceIn(1, 8)
+            } else {
+                rawLines.coerceIn(-8, -1)
+            }
+            accumulatedDragPx -= clamped * lineHeightPx
             lastScrollDispatchMs = now
             if (clamped > 0) {
                 userScrolledUp = true
@@ -176,6 +189,11 @@ fun CmuxTerminalScreen(
             object : NestedScrollConnection {
                 override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                     if (source == NestedScrollSource.UserInput && isAlternateScreen && available.y != 0f) {
+                        val restingAtLiveBottom = !listState.canScrollForward && !userScrolledUp
+                        if (restingAtLiveBottom && available.y < 0f) {
+                            accumulatedDragPx = 0f
+                            return Offset.Zero
+                        }
                         dispatchTouchScroll(available.y)
                         return Offset(0f, available.y)
                     }
@@ -308,6 +326,8 @@ fun CmuxTerminalScreen(
                         .align(Alignment.BottomEnd)
                         .padding(10.dp),
                     onClick = {
+                        accumulatedDragPx = 0f
+                        lastScrollDispatchMs = 0L
                         if (isAlternateScreen && userScrolledUp) {
                             onScrollLines(-10)
                         }

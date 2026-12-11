@@ -33,6 +33,75 @@ object KevinColors {
     val CodeBackground = Color(0xFF0A0E14)
 }
 
+/**
+ * Emerald OLED × Warm Obsidian design tokens scoped exclusively to Chat
+ * (`ChatScreen`, `ChatRichComponents`, and Chat-mode approval cards),
+ * matching upstream `ChatVisualStyle.swift` while leaving Agents, Queue,
+ * Swarms, Hosts, and Shell on `KevinColors`.
+ */
+object ChatVisualPalette {
+    val Canvas = Color(0xFF0D0D0F)
+    val SurfaceElevated = Color(0xFF161619)
+
+    val UserBubbleFill = Color(0xFF18191D)
+    val UserBubbleBorder = Color(0xFF2A2D34)
+
+    val ToolSurface = Color(0xFF1A1A1E)
+    val ToolBorder = Color(0xFF282A2E)
+    val ToolInk = Color(0xFFC4C4CA)
+
+    val CodeCardBackground = Color(0xFF161619)
+    val CodeHeaderBackground = Color(0xFF121214)
+    val CodeBorder = Color(0xFF29292C)
+
+    val InlineCodeInk = Color(0xFFDCAE6C)
+    val InlineCodeBackground = Color(0xFF1D1D21)
+
+    val DiffCardBackground = Color(0xFF141416)
+    val DiffHeaderBackground = Color(0xFF1B1B1E)
+    val DiffBorder = Color(0xFF29292C)
+    val DiffAddedInk = Color(0xFF46E873)
+    val DiffAddedLineBg = Color(0xFF173122)
+    val DiffRemovedInk = Color(0xFFE06C75)
+    val DiffRemovedLineBg = Color(0xFF361F23)
+
+    val DividerLine = Color(0xFF2B2B30)
+    val TerminalBlockBackground = Color(0xFF121214)
+    val TerminalBlockBorder = Color(0xFF2B2B30)
+
+    val Emerald = Color(0xFF00E976)
+    val EmeraldOnAccent = Color(0xFF04140B)
+    val EmeraldPillFill = Color(0xFF1D402C)
+    val EmeraldPillBorder = Color(0xFF29583B)
+    val EmeraldPillInk = Color(0xFF43C176)
+
+    val VioletBadgeFill = Color(0xFF6D46C4)
+    val VioletBadgeInk = Color(0xFFD6C4F3)
+    val VioletSoftFill = Color(0x386D46C4)
+
+    val AmberInk = Color(0xFFE5B567)
+    val AmberPillFill = Color(0xFF2C2314)
+    val AmberPillBorder = Color(0xFF4E3D1E)
+
+    val RosePillFill = Color(0xFF2C181C)
+    val RosePillBorder = Color(0xFF522931)
+    val CyanInk = Color(0xFF17D3E8)
+
+    val TextPrimary = Color(0xFFF0F6FC)
+    val MutedInk = Color(0xFF8C8C94)
+    val DimInk = Color(0xFF707078)
+
+    val ApprovalCardBackground = Color(0xFF1D1D21)
+    val ApprovalCardBorder = Color(0xFF343439)
+    val ApprovalSecondaryFill = Color(0xFF18181B)
+    val ApprovalSecondaryBorder = Color(0xFF313136)
+    val ApprovalOptionSurface = Color(0xFF161619)
+
+    val ComposerPillFill = Color(0xFF1C1C1F)
+    val ComposerPillBorder = Color(0xFF343438)
+    val ComposerPlaceholder = Color(0xFF8A8A92)
+}
+
 private val KevinDarkColorScheme = darkColorScheme(
     primary = KevinColors.Accent,
     onPrimary = Color.White,

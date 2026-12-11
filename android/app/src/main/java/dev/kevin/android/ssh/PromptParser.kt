@@ -13,11 +13,15 @@ import java.security.MessageDigest
  */
 object PromptParser {
     private val NUMBERED_OPTION = Regex("""^\s*[❯>›●•*\-]?\s*(\d)\.\s+(.+)$""")
+    private val POINTER_OPTION = Regex("""^(\s*)[❯›>\uF054]\s+(.+)$""")
     private val YES_NO_INLINE = Regex("""\[(Y/n|y/N|yes/no)]""", RegexOption.IGNORE_CASE)
     private val BASH_HEADER = Regex("""(?i)(bash|run command|execute|shell|terminal command)""")
     private val FILE_HEADER = Regex("""(?i)(edit file|write file|create file|patch|update file)""")
     private val IDLE_INPUT_LINE = Regex("""^\s*[❯>›]\s*$""")
     private val HORIZONTAL_RULE = Regex("""^[\s─━═\-_]{8,}$""")
+    private val OMP_PANEL_TITLE = Regex("""^╭─\s+(.+?)(?:\s+─+╮|\s*╮)$""")
+    private val OMP_PANEL_COUNTDOWN = Regex("""\s*\(\d+s\)$""")
+    private val CHECKBOX_PREFIX = Regex("""^(?:\[\s*[xX ]?\s*\]|[☐☑\uF096\uF14A])(?:\s+|$)""")
     private val IDLE_STATUS_FOOTER = Regex("""(?i)(shift\+tab to cycle|auto mode|bypass permissions|plan mode|ctx\s+[─━█░▓▒\d]|/restart to apply|\?\s+for shortcuts)""")
 
     fun parse(grid: CmuxGrid): PromptSnapshot {
@@ -48,20 +52,7 @@ object PromptParser {
             if (choices.any { it.key == digit }) continue
             if (firstChoiceIdx == -1) firstChoiceIdx = idx
 
-            val lower = label.lowercase()
-            val style = when {
-                lower.startsWith("no") || lower.contains("deny") || lower.contains("reject") ||
-                    lower.contains("cancel") || lower.contains("decline") -> ChoiceStyle.DECLINE
-
-                lower.contains("always") || lower.contains("session") || lower.contains("don't ask again") ||
-                    lower.contains("allow all") || lower.contains("trust") -> ChoiceStyle.APPROVE_PERSISTENT
-
-                lower.startsWith("yes") || lower.startsWith("allow") || lower.startsWith("approve") ||
-                    lower.startsWith("proceed") || lower.startsWith("continue") -> ChoiceStyle.APPROVE
-
-                else -> ChoiceStyle.OPTION
-            }
-
+            val style = classifyChoiceStyle(label)
             val badge = if (style == ChoiceStyle.APPROVE_PERSISTENT) "Persists" else null
             choices.add(
                 PromptChoice(
@@ -93,6 +84,9 @@ object PromptParser {
                 requiresTerminalReason = if (isMultiSelect) "Multi-select prompt — open Terminal to toggle choices." else null,
             )
         }
+
+        // Check for OMP pointer-selected confirm/select/approval menus (e.g. "› Yes" / "  No")
+        parseOmpPointerMenu(tail, fingerprint)?.let { return it }
 
         // Check for [Y/n] or [y/N] confirmation prompt
         val lastNonBlank = tail.lastOrNull { it.isNotBlank() }.orEmpty()
@@ -127,6 +121,198 @@ object PromptParser {
             fingerprint = fingerprint,
             requiresTerminalReason = if (isIdle) null else "Open Chat or Terminal to respond.",
             isIdleTerminal = isIdle,
+        )
+    }
+
+    private fun classifyChoiceStyle(label: String): ChoiceStyle {
+        val lower = label.lowercase()
+        return when {
+            lower.startsWith("no") || lower.contains("deny") || lower.contains("reject") ||
+                lower.contains("cancel") || lower.contains("decline") -> ChoiceStyle.DECLINE
+
+            lower.contains("always") || lower.contains("session") || lower.contains("don't ask again") ||
+                lower.contains("allow all") || lower.contains("trust") -> ChoiceStyle.APPROVE_PERSISTENT
+
+            lower.startsWith("yes") || lower.startsWith("allow") || lower.startsWith("approve") ||
+                lower.startsWith("proceed") || lower.startsWith("continue") -> ChoiceStyle.APPROVE
+
+            else -> ChoiceStyle.OPTION
+        }
+    }
+
+    private data class OmpContentLine(
+        val indent: Int,
+        val trimmed: String,
+    )
+
+    private fun parseOmpPointerMenu(tail: List<String>, fingerprint: String): PromptSnapshot? {
+        // Trim below an OMP panel bottom border (`╰───╯`), ignoring the composer/status band below it.
+        val bottomBorderIdx = tail.indexOfLast {
+            val t = it.trim()
+            t.startsWith("╰") && t.endsWith("╯") && t.length >= 4
+        }
+        val panelSlice = if (bottomBorderIdx > 0) tail.subList(0, bottomBorderIdx) else tail
+
+        // Extract optional `╭─ Title ─╮` top border if visible on screen.
+        var panelTitle: String? = null
+        val topBorderIdx = panelSlice.indexOfLast {
+            val t = it.trim()
+            t.startsWith("╭") && t.endsWith("╮") && t.length >= 4
+        }
+        val bodySlice = if (topBorderIdx >= 0) {
+            val topText = panelSlice[topBorderIdx].trim()
+            OMP_PANEL_TITLE.matchEntire(topText)?.let { m ->
+                val rawTitle = m.groupValues[1].trim().replace(OMP_PANEL_COUNTDOWN, "").trim()
+                if (rawTitle.isNotEmpty() && !rawTitle.startsWith("─")) {
+                    panelTitle = rawTitle
+                }
+            }
+            panelSlice.subList(topBorderIdx + 1, panelSlice.size)
+        } else {
+            panelSlice
+        }
+
+        val contentLines = mutableListOf<OmpContentLine>()
+        for (raw in bodySlice) {
+            val t = raw.trim()
+            if (t.isEmpty()) continue
+            if ((t.startsWith("├") && t.endsWith("┤")) || HORIZONTAL_RULE.matches(t)) continue
+            val inner = if (t.startsWith("│") && t.endsWith("│") && t.length >= 2) {
+                t.substring(1, t.length - 1).trimEnd()
+            } else {
+                raw.trimEnd()
+            }
+            val trimmed = inner.trim()
+            if (trimmed.isEmpty()) continue
+            val indent = inner.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+            contentLines.add(OmpContentLine(indent = indent, trimmed = trimmed))
+        }
+        if (contentLines.size < 2) return null
+
+        // Look for an OMP navigation or approval footer near the bottom of the panel.
+        val footerSearchStart = (contentLines.size - 4).coerceAtLeast(1)
+        var footerIndex = -1
+        var footerLower = ""
+        for (i in contentLines.lastIndex downTo footerSearchStart) {
+            val lower = contentLines[i].trimmed.lowercase()
+            val isNavSelectFooter = lower.contains("navigate") &&
+                lower.contains("select") &&
+                !lower.contains("toggle") &&
+                !lower.contains("←/→")
+            val isSelectCancelFooter = lower.contains("select") &&
+                lower.contains("cancel") &&
+                !lower.contains("toggle")
+            val isApprovalFooter = lower.contains("approve") && lower.contains("deny")
+            if (isNavSelectFooter || isSelectCancelFooter || isApprovalFooter) {
+                footerIndex = i
+                footerLower = lower
+                break
+            }
+        }
+
+        val hasAllowToolTitle = panelTitle?.startsWith("Allow tool:", ignoreCase = true) == true ||
+            contentLines.any { it.trimmed.startsWith("Allow tool:", ignoreCase = true) }
+        if (footerIndex == -1 && !hasAllowToolTitle) return null
+
+        val candidates = if (footerIndex >= 0) contentLines.subList(0, footerIndex) else contentLines
+        if (candidates.size < 2) return null
+
+        // Locate the focused pointer line (`› Yes`, `❯ Approve`, etc.) near the end of candidates.
+        val focusedIndex = candidates.indexOfLast { line ->
+            val m = POINTER_OPTION.matchEntire(line.trimmed) ?: return@indexOfLast false
+            val rest = m.groupValues[2].trim()
+            rest.isNotEmpty() && !CHECKBOX_PREFIX.containsMatchIn(rest) && !NUMBERED_OPTION.matches(line.trimmed)
+        }
+        if (focusedIndex < 0) return null
+
+        val focusedLine = candidates[focusedIndex]
+        val focusedMatch = POINTER_OPTION.matchEntire(focusedLine.trimmed) ?: return null
+        val focusedLabel = focusedMatch.groupValues[2].trim()
+
+        // Every row below `focusedIndex` must be an unfocused option aligned to `focused.indent + 1..3`.
+        var expectedUnfocusedIndent: Int? = null
+        for (idx in (focusedIndex + 1) until candidates.size) {
+            val line = candidates[idx]
+            if (POINTER_OPTION.matches(line.trimmed)) return null
+            if (CHECKBOX_PREFIX.containsMatchIn(line.trimmed)) return null
+            val delta = line.indent - focusedLine.indent
+            if (delta !in 1..3) return null
+            if (expectedUnfocusedIndent != null && expectedUnfocusedIndent != line.indent) return null
+            expectedUnfocusedIndent = line.indent
+        }
+
+        // Scan upward from `focusedIndex - 1` collecting sibling unfocused options at `targetIndent`.
+        val targetIndent = expectedUnfocusedIndent ?: (focusedLine.indent + 2)
+        var optionStart = focusedIndex
+        var scan = focusedIndex - 1
+        while (scan >= 0) {
+            val line = candidates[scan]
+            if (line.indent != targetIndent ||
+                POINTER_OPTION.matches(line.trimmed) ||
+                CHECKBOX_PREFIX.containsMatchIn(line.trimmed) ||
+                line.trimmed.endsWith("?") ||
+                line.trimmed.startsWith("Command:", ignoreCase = true) ||
+                line.trimmed.startsWith("Reason:", ignoreCase = true) ||
+                line.trimmed.startsWith("File:", ignoreCase = true) ||
+                line.trimmed.startsWith("Allow tool:", ignoreCase = true)
+            ) {
+                break
+            }
+            optionStart = scan
+            scan--
+        }
+
+        val optionCount = candidates.size - optionStart
+        if (optionCount < 2) return null
+
+        val focusedOffset = focusedIndex - optionStart
+        val optionLabels = (optionStart until candidates.size).map { idx ->
+            if (idx == focusedIndex) focusedLabel else candidates[idx].trimmed
+        }
+
+        val choices = optionLabels.mapIndexed { idx, label ->
+            val style = classifyChoiceStyle(label)
+            val key = when {
+                idx == focusedOffset -> "enter"
+                idx > focusedOffset -> (List(idx - focusedOffset) { "down" } + "enter").joinToString("+")
+                else -> (List(focusedOffset - idx) { "up" } + "enter").joinToString("+")
+            }
+            val badge = when {
+                style == ChoiceStyle.APPROVE_PERSISTENT -> "Persists"
+                idx == focusedOffset -> "Enter"
+                style == ChoiceStyle.DECLINE && (footerLower.contains("esc") || footerLower.contains("⎋")) -> "Esc"
+                else -> null
+            }
+            PromptChoice(
+                id = "omp-opt-${idx + 1}",
+                label = label,
+                key = key,
+                style = style,
+                badge = badge,
+            )
+        }
+
+        val bodyLines = candidates.subList(0, optionStart).map { it.trimmed }
+        val questionLine = bodyLines.lastOrNull { it.endsWith("?") }
+        val title = panelTitle?.take(80)
+            ?: questionLine?.take(80)
+            ?: detectTitle(bodyLines.takeLast(12))
+        val detailSlice = bodyLines.takeLast(12)
+        val detailText = detailSlice.joinToString("\n").trim()
+        val isMono = detailSlice.any {
+            BASH_HEADER.containsMatchIn(it) ||
+                it.startsWith("Command:", ignoreCase = true) ||
+                it.startsWith("$") ||
+                it.startsWith("+") ||
+                it.startsWith("-")
+        }
+
+        return PromptSnapshot(
+            title = title,
+            detailText = detailText.ifBlank { "Waiting for selection" },
+            isMonospacedDetail = isMono,
+            choices = choices,
+            fingerprint = fingerprint,
         )
     }
 

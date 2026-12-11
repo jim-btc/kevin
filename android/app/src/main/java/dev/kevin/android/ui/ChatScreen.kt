@@ -36,6 +36,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -74,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -95,6 +97,7 @@ import dev.kevin.android.model.InteractiveQuestionOption
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.ToolActivityEntry
+import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.ChatSessionState
 import dev.kevin.android.viewmodel.DetailSurface
@@ -363,7 +366,7 @@ fun ChatScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(KevinColors.Background)
+            .background(ChatVisualPalette.Canvas)
             .imePadding(),
     ) {
         AgentDetailTopBar(
@@ -397,11 +400,11 @@ fun ChatScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        CircularProgressIndicator(color = KevinColors.Accent)
+                        CircularProgressIndicator(color = ChatVisualPalette.Emerald)
                         Text(
                             text = "Loading transcript from kevind…",
                             style = MaterialTheme.typography.bodySmall,
-                            color = KevinColors.TextSecondary,
+                            color = ChatVisualPalette.MutedInk,
                         )
                     }
                 }
@@ -479,6 +482,7 @@ fun ChatScreen(
                                         onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
                                     )
                                     is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
+                                    is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
                                 }
                             }
 
@@ -501,9 +505,9 @@ fun ChatScreen(
                                         listState.animateScrollToItem(bottomAnchorIndex)
                                     }
                                 },
-                                color = KevinColors.SurfaceElevated.copy(alpha = 0.95f),
+                                color = ChatVisualPalette.SurfaceElevated.copy(alpha = 0.95f),
                                 shape = RoundedCornerShape(999.dp),
-                                border = BorderStroke(1.dp, KevinColors.Accent.copy(alpha = 0.75f)),
+                                border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
                                 shadowElevation = 4.dp,
                             ) {
                                 Row(
@@ -514,13 +518,13 @@ fun ChatScreen(
                                     Icon(
                                         imageVector = Icons.Default.ArrowDownward,
                                         contentDescription = "Jump to latest",
-                                        tint = KevinColors.Accent,
+                                        tint = ChatVisualPalette.Emerald,
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Text(
                                         text = "Latest",
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = KevinColors.Accent,
+                                        color = ChatVisualPalette.Emerald,
                                     )
                                 }
                             }
@@ -546,6 +550,7 @@ fun ChatScreen(
                     onRefreshPrompt = onRefreshPrompt,
                     onDismiss = onDismissPrompt,
                     showOpenChatButton = false,
+                    useChatTheme = true,
                 )
             }
         }
@@ -569,11 +574,12 @@ fun ChatScreen(
         }
 
         // Composer bar
-        Surface(
-            color = KevinColors.Surface,
-            border = BorderStroke(1.dp, KevinColors.Border),
-            modifier = Modifier.fillMaxWidth(),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ChatVisualPalette.Canvas),
         ) {
+            HorizontalDivider(color = ChatVisualPalette.DividerLine)
             val canSend = (draft.isNotBlank() || pendingAttachmentRemotePath != null) &&
                 !chatState.isSending &&
                 !isUploadingAttachment
@@ -596,7 +602,7 @@ fun ChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.Image,
                         contentDescription = "Attach image",
-                        tint = if (pendingAttachmentRemotePath != null) KevinColors.StatusWorking else KevinColors.TextSecondary,
+                        tint = if (pendingAttachmentRemotePath != null) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -615,7 +621,7 @@ fun ChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.Mic,
                         contentDescription = "Voice input",
-                        tint = KevinColors.TextSecondary,
+                        tint = ChatVisualPalette.MutedInk,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -627,7 +633,7 @@ fun ChatScreen(
                     Icon(
                         imageVector = Icons.Rounded.BookmarkBorder,
                         contentDescription = "Snippets",
-                        tint = KevinColors.TextSecondary,
+                        tint = ChatVisualPalette.MutedInk,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -638,19 +644,21 @@ fun ChatScreen(
                         Text(
                             text = "Message ${agent?.displayName ?: "agent"}…",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = KevinColors.TextMuted,
+                            color = ChatVisualPalette.ComposerPlaceholder,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     },
                     maxLines = 4,
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = KevinColors.Accent,
-                        unfocusedBorderColor = KevinColors.Border,
-                        focusedContainerColor = KevinColors.Background,
-                        unfocusedContainerColor = KevinColors.Background,
+                        focusedBorderColor = ChatVisualPalette.Emerald,
+                        unfocusedBorderColor = ChatVisualPalette.ComposerPillBorder,
+                        focusedContainerColor = ChatVisualPalette.ComposerPillFill,
+                        unfocusedContainerColor = ChatVisualPalette.ComposerPillFill,
+                        focusedTextColor = ChatVisualPalette.TextPrimary,
+                        unfocusedTextColor = ChatVisualPalette.TextPrimary,
                     ),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(22.dp),
                     modifier = Modifier.weight(1f),
                 )
                 if (agent?.status == AgentStatus.WORKING) {
@@ -677,15 +685,27 @@ fun ChatScreen(
                         draft = ""
                         onSendMessage(toSend)
                     },
-                    modifier = Modifier.size(38.dp),
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = if (canSend) ChatVisualPalette.Emerald else ChatVisualPalette.ToolSurface,
+                        contentColor = if (canSend) ChatVisualPalette.EmeraldOnAccent else ChatVisualPalette.DimInk,
+                        disabledContainerColor = ChatVisualPalette.ToolSurface,
+                        disabledContentColor = ChatVisualPalette.DimInk,
+                    ),
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape),
                 ) {
                     if (chatState.isSending) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(
+                            color = ChatVisualPalette.Emerald,
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
                     } else {
                         Icon(
                             Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send",
-                            tint = if (canSend) KevinColors.Accent else KevinColors.TextMuted,
+                            tint = if (canSend) ChatVisualPalette.EmeraldOnAccent else ChatVisualPalette.DimInk,
                         )
                     }
                 }
@@ -734,8 +754,8 @@ private fun resolveDisplayFileName(context: Context, uri: Uri): String {
 }
 
 /**
- * Clean CLI-style user input row: understated tinted surface with a crisp accent left bar
- * and leading `❯` prompt — no nested card borders or noisy header chrome.
+ * Asymmetric bordered charcoal user prompt bubble (`#18191D` fill + `#2A2D34` border,
+ * smaller bottom-trailing accent radius) with crisp emerald `❯` prompt.
  */
 @Composable
 private fun UserPromptRow(
@@ -745,61 +765,63 @@ private fun UserPromptRow(
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
 ) {
-    Row(
+    val bubbleShape = RoundedCornerShape(
+        topStart = 18.dp,
+        topEnd = 18.dp,
+        bottomStart = 18.dp,
+        bottomEnd = 5.dp,
+    )
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(KevinColors.Surface)
-            .height(IntrinsicSize.Min),
+            .padding(start = 36.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        contentAlignment = Alignment.CenterEnd,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .fillMaxHeight()
-                .background(KevinColors.Accent),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top,
+        Surface(
+            color = ChatVisualPalette.UserBubbleFill,
+            shape = bubbleShape,
+            border = BorderStroke(1.dp, ChatVisualPalette.UserBubbleBorder),
         ) {
-            Text(
-                text = "❯",
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                ),
-                color = KevinColors.Accent,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Row(
+                modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
             ) {
-                if (item.text.isNotBlank()) {
-                    SelectionContainer {
-                        Text(
-                            text = item.text,
-                            style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                            color = KevinColors.TextPrimary,
-                            softWrap = true,
+                Text(
+                    text = "❯",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = ChatVisualPalette.Emerald,
+                )
+                Column(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (item.text.isNotBlank()) {
+                        SelectionContainer {
+                            Text(
+                                text = item.text,
+                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                color = ChatVisualPalette.TextPrimary,
+                                softWrap = true,
+                            )
+                        }
+                    }
+                    if (item.images.isNotEmpty()) {
+                        ChatImagesColumn(
+                            images = item.images,
+                            chatImageBase64 = chatImageBase64,
+                            loadingChatImages = loadingChatImages,
+                            onRequestLoadImage = onRequestLoadImage,
+                            onOpenFullscreen = onOpenFullscreen,
                         )
                     }
                 }
-                if (item.images.isNotEmpty()) {
-                    ChatImagesColumn(
-                        images = item.images,
-                        chatImageBase64 = chatImageBase64,
-                        loadingChatImages = loadingChatImages,
-                        onRequestLoadImage = onRequestLoadImage,
-                        onOpenFullscreen = onOpenFullscreen,
-                    )
+                if (item.text.isNotBlank()) {
+                    CompactCopyChip(textToCopy = item.text)
                 }
-            }
-            if (item.text.isNotBlank()) {
-                CompactCopyChip(textToCopy = item.text)
             }
         }
     }
@@ -847,33 +869,36 @@ private fun AssistantOutputRow(
                 }
                 if (item.interactiveQuestions.isEmpty()) {
                     item.questions.forEach { q ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(KevinColors.StatusNeedsYou.copy(alpha = 0.08f))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        Surface(
+                            color = ChatVisualPalette.ApprovalCardBackground,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, ChatVisualPalette.ApprovalCardBorder),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(18.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(KevinColors.StatusNeedsYou),
-                            )
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                Text(
-                                    text = "QUESTION",
-                                    style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
-                                    color = KevinColors.StatusNeedsYou,
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(18.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(ChatVisualPalette.AmberInk),
                                 )
-                                Text(
-                                    text = q,
-                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                                    color = KevinColors.TextPrimary,
-                                    softWrap = true,
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = "QUESTION",
+                                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                        color = ChatVisualPalette.AmberInk,
+                                    )
+                                    Text(
+                                        text = q,
+                                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                        color = ChatVisualPalette.TextPrimary,
+                                        softWrap = true,
+                                    )
+                                }
                             }
                         }
                     }
@@ -907,37 +932,95 @@ private fun AssistantOutputRow(
         }
     }
     HorizontalDivider(
-        color = KevinColors.Border.copy(alpha = 0.3f),
+        color = ChatVisualPalette.DividerLine.copy(alpha = 0.55f),
         modifier = Modifier.padding(horizontal = 16.dp),
     )
 }
 
 @Composable
-private fun ErrorOutputRow(item: ChatTimelineItem.ErrorMessage) {
-    Row(
+private fun ContextCompactedRow(item: ChatTimelineItem.ContextCompacted) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(KevinColors.StatusError.copy(alpha = 0.1f))
-            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.Top,
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text(
-            text = "!",
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-            color = KevinColors.StatusError,
-        )
-        SelectionContainer(modifier = Modifier.weight(1f)) {
-            Text(
-                text = item.text,
-                style = MaterialTheme.typography.bodySmall,
-                color = KevinColors.StatusError,
-                softWrap = true,
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            HorizontalDivider(
+                color = ChatVisualPalette.DividerLine,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(ChatVisualPalette.VioletBadgeFill),
+                )
+                Text(
+                    text = "Context compacted",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    color = ChatVisualPalette.MutedInk,
+                )
+            }
+            HorizontalDivider(
+                color = ChatVisualPalette.DividerLine,
+                modifier = Modifier.weight(1f),
             )
         }
-        CompactCopyChip(textToCopy = item.text)
+        if (!item.detail.isNullOrBlank()) {
+            Text(
+                text = item.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = ChatVisualPalette.DimInk,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ErrorOutputRow(item: ChatTimelineItem.ErrorMessage) {
+    Surface(
+        color = ChatVisualPalette.RosePillFill,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, ChatVisualPalette.RosePillBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Text(
+                text = "!",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                color = ChatVisualPalette.DiffRemovedInk,
+            )
+            SelectionContainer(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatVisualPalette.DiffRemovedInk,
+                    softWrap = true,
+                )
+            }
+            CompactCopyChip(textToCopy = item.text)
+        }
     }
 }
 
@@ -958,42 +1041,56 @@ private fun CollapsibleToolGroupRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 3.dp),
+            .padding(horizontal = 14.dp, vertical = 4.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+            onClick = { expanded = !expanded },
+            color = ChatVisualPalette.ToolSurface,
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, ChatVisualPalette.ToolBorder),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Icon(
-                imageVector = if (expanded) Icons.Default.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                contentDescription = if (expanded) "Collapse tool activity" else "Expand tool activity",
-                tint = KevinColors.TextMuted,
-                modifier = Modifier.size(16.dp),
-            )
-            Icon(
-                imageVector = Icons.Default.Build,
-                contentDescription = null,
-                tint = KevinColors.TextMuted,
-                modifier = Modifier.size(12.dp),
-            )
-            Text(
-                text = group.collapsedLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = KevinColors.TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (group.resultCount > 0 && group.callEntries.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(4.5.dp))
+                        .background(ChatVisualPalette.VioletBadgeFill),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Build,
+                        contentDescription = null,
+                        tint = ChatVisualPalette.VioletBadgeInk,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
                 Text(
-                    text = "${group.resultCount} out",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = KevinColors.TextMuted,
+                    text = group.collapsedLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = ChatVisualPalette.ToolInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (group.resultCount > 0 && group.callEntries.isNotEmpty()) {
+                    Text(
+                        text = "${group.resultCount} out",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatVisualPalette.DimInk,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = if (expanded) "Collapse tool activity" else "Expand tool activity",
+                    tint = ChatVisualPalette.DimInk,
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
@@ -1002,7 +1099,7 @@ private fun CollapsibleToolGroupRow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 18.dp, top = 2.dp, bottom = 6.dp, end = 4.dp),
+                    .padding(start = 10.dp, top = 4.dp, bottom = 4.dp, end = 2.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 group.entries.forEach { entry ->
@@ -1035,7 +1132,7 @@ private fun ToolActivityLine(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .background(if (entry.isResult) KevinColors.CodeBackground else KevinColors.Surface.copy(alpha = 0.65f))
+            .background(if (entry.isResult) ChatVisualPalette.CodeHeaderBackground else ChatVisualPalette.ToolSurface)
             .clickable(enabled = hasExpandableDetail) { showDetail = !showDetail }
             .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1047,13 +1144,13 @@ private fun ToolActivityLine(
             Text(
                 text = entry.name,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (entry.isResult) KevinColors.TextMuted else KevinColors.StatusWorking,
+                color = if (entry.isResult) ChatVisualPalette.DimInk else ChatVisualPalette.EmeraldPillInk,
             )
             SelectionContainer(modifier = Modifier.weight(1f)) {
                 Text(
                     text = entry.summary,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = if (entry.isResult) KevinColors.TextSecondary else KevinColors.TextPrimary,
+                    color = if (entry.isResult) ChatVisualPalette.MutedInk else ChatVisualPalette.TextPrimary,
                     maxLines = if (showDetail) Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
                     softWrap = true,
@@ -1169,8 +1266,8 @@ internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotated
                 addStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = KevinColors.SurfaceHighlight,
-                        color = KevinColors.TextPrimary,
+                        background = ChatVisualPalette.InlineCodeBackground,
+                        color = ChatVisualPalette.InlineCodeInk,
                         fontSize = 13.sp,
                     ),
                     start,
@@ -1182,7 +1279,7 @@ internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotated
                 addStyle(
                     SpanStyle(
                         fontWeight = FontWeight.SemiBold,
-                        color = KevinColors.TextPrimary,
+                        color = ChatVisualPalette.TextPrimary,
                     ),
                     start,
                     length,
@@ -1211,38 +1308,50 @@ private fun MarkdownBlocks(text: String) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         segments.forEach { seg ->
             if (seg.isCode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(KevinColors.CodeBackground)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                Surface(
+                    color = ChatVisualPalette.CodeCardBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ChatVisualPalette.CodeBorder),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ChatVisualPalette.CodeHeaderBackground)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = seg.lang.ifBlank { "code" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ChatVisualPalette.DimInk,
+                            )
+                            Surface(
+                                color = Color.Transparent,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, ChatVisualPalette.CodeBorder),
+                            ) {
+                                CompactCopyChip(textToCopy = seg.content, label = "Copy")
+                            }
+                        }
+                        HorizontalDivider(color = ChatVisualPalette.CodeBorder)
                         Text(
-                            text = seg.lang.ifBlank { "code" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = KevinColors.TextMuted,
+                            text = remember(seg.content, seg.lang) {
+                                SyntaxHighlighter.highlight(seg.content, seg.lang)
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 18.sp,
+                            ),
+                            color = ChatVisualPalette.TextPrimary,
+                            softWrap = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                         )
-                        CompactCopyChip(textToCopy = seg.content, label = "Copy")
                     }
-                    Text(
-                        text = remember(seg.content, seg.lang) {
-                            SyntaxHighlighter.highlight(seg.content, seg.lang)
-                        },
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 18.sp,
-                        ),
-                        color = KevinColors.TextPrimary,
-                        softWrap = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             } else if (seg.content.isNotBlank()) {
                 val lines = remember(seg.content) { seg.content.lines() }

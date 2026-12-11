@@ -599,6 +599,15 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            // Periodic silent diffstat warm while a detail surface is active so returning to Agents is fresh
+            collectorJobs += viewModelScope.launch {
+                while (isActive) {
+                    delay(DIFFSTAT_WARM_INTERVAL_MS)
+                    if (ssh.isConnected && _selectedSurfaceId.value != null) {
+                        refreshDiffstats()
+                    }
+                }
+            }
             // Kick off initial V2 quota & swarm discovery in background
             refreshQuotas()
             refreshSwarms()
@@ -2214,7 +2223,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
-        private const val DIFFSTAT_THROTTLE_MS = 30_000L
+        private const val DIFFSTAT_THROTTLE_MS = 20_000L
+        private const val DIFFSTAT_WARM_INTERVAL_MS = 25_000L
         private const val MAX_CONCURRENT_ENRICHMENTS = 6
 
         fun transcriptCacheKey(agent: AgentItem): Triple<String, Int?, String?> =

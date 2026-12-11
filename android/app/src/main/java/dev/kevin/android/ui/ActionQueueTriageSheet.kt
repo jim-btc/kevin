@@ -666,8 +666,9 @@ private fun TriageChoiceContent(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        val displayLabel = if (choice.key.length == 1) "${choice.key}. ${choice.label}" else choice.label
         Text(
-            text = "${choice.key}. ${choice.label}",
+            text = displayLabel,
             style = MaterialTheme.typography.labelMedium,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

@@ -558,7 +558,13 @@ class CmuxClient(
             if (freshPrompt.fingerprint != expectedFingerprint) {
                 error("Screen changed — refreshed prompt before sending keys")
             }
-            if (keyToSend.length == 1 && (keyToSend[0].isDigit() || keyToSend[0].isLetter())) {
+            val keySequence = parseKeySequence(keyToSend)
+            if (keySequence != null) {
+                keySequence.forEachIndexed { idx, key ->
+                    if (idx > 0) delay(30)
+                    sendKey(surfaceId, key)
+                }
+            } else if (keyToSend.length == 1 && (keyToSend[0].isDigit() || keyToSend[0].isLetter())) {
                 sendInput(surfaceId, keyToSend, paste = false)
                 if (keyToSend.equals("y", true) || keyToSend.equals("n", true)) {
                     delay(25)
@@ -710,6 +716,134 @@ class CmuxClient(
                     normalized.startsWith("antigravity") -> listOf("escape", "escape")
                 else -> listOf("ctrl-c")
             }
+        }
+
+        private val SEQUENCE_KEY_TOKENS = setOf(
+            "up", "down", "left", "right", "enter", "escape", "tab", "space",
+        )
+
+        fun parseKeySequence(keyToSend: String): List<String>? {
+            if (!keyToSend.contains('+')) return null
+            val parts = keyToSend.split('+').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+            return if (parts.size > 1 && parts.all { it in SEQUENCE_KEY_TOKENS }) parts else null
+        }
+
+        private val ALWAYS_STRIPPED_GLYPH_POINTS = setOf(
+            0x2722, 0x2731, 0x2733, 0x2736, 0x273B, 0x273D, // ✢✱✳✶✻✽ spark frames (Claude)
+        )
+
+        private val SEPARATED_STATUS_GLYPH_POINTS = setOf(
+            0x00B7, // · middle-dot frame (Claude)
+            0x25C7, // ◇ ready/idle diamond (Gemini CLI)
+            0x2726, // ✦ active star frame (Gemini CLI / OpenCode)
+            0x2727, // ✧ active star frame (Gemini CLI / OpenCode)
+        )
+
+        private fun isAlwaysStrippedLeadingGlyph(cp: Int): Boolean =
+            cp in 0x2800..0x28FF || // braille spinner frames (OMP, Pi, Codex, Claude, Gemini, OpenCode)
+                cp in 0x25D0..0x25D3 || // ◐◑◒◓ moon-phase spinner (Claude)
+                cp in 0x25F4..0x25F7 || // ◴◵◶◷ quarter-circle spinner (Codex / CLI spinners)
+                cp in 0x25CB..0x25CF || // ○◌◍◎● circle frames
+                cp in ALWAYS_STRIPPED_GLYPH_POINTS
+
+        private fun isSeparatedLeadingStatusGlyph(cp: Int): Boolean =
+            cp in SEPARATED_STATUS_GLYPH_POINTS
+
+        private fun isAnyLeadingStatusGlyph(cp: Int): Boolean =
+            isAlwaysStrippedLeadingGlyph(cp) || isSeparatedLeadingStatusGlyph(cp)
+
+        private fun dropLeadingStatusGlyphs(input: String): String {
+            var idx = 0
+            while (idx < input.length) {
+                val cp = Character.codePointAt(input, idx)
+                val cc = Character.charCount(cp)
+                if (Character.isWhitespace(cp) || isAlwaysStrippedLeadingGlyph(cp)) {
+                    idx += cc
+                    continue
+                }
+                if (isSeparatedLeadingStatusGlyph(cp)) {
+                    val nextIdx = idx + cc
+                    val atEndOrSeparated = nextIdx >= input.length ||
+                        Character.isWhitespace(Character.codePointAt(input, nextIdx)) ||
+                        isAnyLeadingStatusGlyph(Character.codePointAt(input, nextIdx))
+                    if (atEndOrSeparated) {
+                        idx = nextIdx
+                        continue
+                    }
+                }
+                break
+            }
+            return input.substring(idx)
+        }
+
+        private fun splitHarnessPrefix(text: String): Pair<String, String>? {
+            if (text.startsWith("OC |")) {
+                if (text.length <= 4 || !Character.isWhitespace(Character.codePointAt(text, 4))) {
+                    return null
+                }
+                var restIdx = 4
+                while (restIdx < text.length && Character.isWhitespace(Character.codePointAt(text, restIdx))) {
+                    restIdx += Character.charCount(Character.codePointAt(text, restIdx))
+                }
+                return "OC |" to text.substring(restIdx)
+            }
+            if (!text.startsWith("π")) return null
+            var end = 1
+            if (end < text.length && text[end] == '-') {
+                var cursor = end + 1
+                while (cursor < text.length && !Character.isWhitespace(Character.codePointAt(text, cursor))) {
+                    cursor += Character.charCount(Character.codePointAt(text, cursor))
+                }
+                if (cursor <= end + 1) return null
+                end = cursor
+            }
+            if (end >= text.length || !Character.isWhitespace(Character.codePointAt(text, end))) {
+                return null
+            }
+            var restIdx = end
+            while (restIdx < text.length && Character.isWhitespace(Character.codePointAt(text, restIdx))) {
+                restIdx += Character.charCount(Character.codePointAt(text, restIdx))
+            }
+            return text.substring(0, end) to text.substring(restIdx)
+        }
+
+        private fun dropHarnessPrefixedSpinners(text: String): String? {
+            val (prefix, afterPrefix) = splitHarnessPrefix(text) ?: return null
+            var idx = 0
+            var dropped = false
+            while (idx < afterPrefix.length) {
+                val cp = Character.codePointAt(afterPrefix, idx)
+                val cc = Character.charCount(cp)
+                if (isAnyLeadingStatusGlyph(cp)) {
+                    val nextIdx = idx + cc
+                    val atEndOrSeparated = nextIdx >= afterPrefix.length ||
+                        Character.isWhitespace(Character.codePointAt(afterPrefix, nextIdx)) ||
+                        isAnyLeadingStatusGlyph(Character.codePointAt(afterPrefix, nextIdx))
+                    if (atEndOrSeparated) {
+                        dropped = true
+                        idx = nextIdx
+                        while (idx < afterPrefix.length && Character.isWhitespace(Character.codePointAt(afterPrefix, idx))) {
+                            idx += Character.charCount(Character.codePointAt(afterPrefix, idx))
+                        }
+                        continue
+                    }
+                }
+                break
+            }
+            if (!dropped) return null
+            val remainder = afterPrefix.substring(idx)
+            return if (remainder.isEmpty()) prefix else "$prefix $remainder"
+        }
+
+        /**
+         * Strips leading and harness-prefixed animated spinner glyphs across Claude Code,
+         * Codex, Gemini/Agy, OpenCode (`OC | ⠋`), and OMP/Pi (`π ⠇`, `π-profile ⠹`),
+         * matching upstream `TerminalTitleGlyphs.strip`, while preserving normal emojis
+         * and mid-title symbols.
+         */
+        fun stripSpinnerGlyphs(title: String): String {
+            val stripped = dropLeadingStatusGlyphs(title)
+            return (dropHarnessPrefixedSpinners(stripped) ?: stripped).trimEnd()
         }
 
         private fun JsonObject.strOrNull(key: String): String? {

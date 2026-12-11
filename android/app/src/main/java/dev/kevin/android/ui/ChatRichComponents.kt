@@ -21,8 +21,10 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -67,11 +69,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -80,11 +84,12 @@ import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.InlineEditDiff
 import dev.kevin.android.model.InteractiveQuestion
 import dev.kevin.android.model.InteractiveQuestionOption
+import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 
-private val DIFF_ADD_ROW_BG = Color(0xFF142E1F)
-private val DIFF_DEL_ROW_BG = Color(0xFF33181D)
 private const val DIFF_COLLAPSED_LINE_LIMIT = 24
+private const val IMAGE_MAX_ZOOM = 8f
+private const val IMAGE_DOUBLE_TAP_ZOOM = 3f
 
 /**
  * Interactive multi-choice card for `AskUserQuestion` and `ask_question` tool invocations.
@@ -106,11 +111,11 @@ fun AskUserQuestionCard(
     ) {
         questions.forEach { question ->
             Surface(
-                color = KevinColors.StatusNeedsYou.copy(alpha = 0.08f),
-                shape = RoundedCornerShape(10.dp),
+                color = ChatVisualPalette.ApprovalCardBackground,
+                shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(
                     1.dp,
-                    if (isLatest) KevinColors.StatusNeedsYou.copy(alpha = 0.45f) else KevinColors.Border,
+                    if (isLatest) ChatVisualPalette.EmeraldPillBorder else ChatVisualPalette.ApprovalCardBorder,
                 ),
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -127,23 +132,23 @@ fun AskUserQuestionCard(
                                 .width(3.dp)
                                 .height(14.dp)
                                 .clip(RoundedCornerShape(2.dp))
-                                .background(KevinColors.StatusNeedsYou),
+                                .background(if (isLatest) ChatVisualPalette.Emerald else ChatVisualPalette.AmberInk),
                         )
                         Text(
                             text = (question.header ?: "QUESTION").uppercase(),
                             style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
-                            color = KevinColors.StatusNeedsYou,
+                            color = if (isLatest) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.AmberInk,
                         )
                         if (question.multiSelect) {
                             Surface(
-                                color = KevinColors.SurfaceElevated,
+                                color = ChatVisualPalette.ApprovalSecondaryFill,
                                 shape = RoundedCornerShape(4.dp),
-                                border = BorderStroke(1.dp, KevinColors.Border),
+                                border = BorderStroke(1.dp, ChatVisualPalette.ApprovalSecondaryBorder),
                             ) {
                                 Text(
                                     text = "MULTI",
                                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                    color = KevinColors.TextSecondary,
+                                    color = ChatVisualPalette.MutedInk,
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                 )
                             }
@@ -153,7 +158,7 @@ fun AskUserQuestionCard(
                     Text(
                         text = question.prompt,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
-                        color = KevinColors.TextPrimary,
+                        color = ChatVisualPalette.TextPrimary,
                         softWrap = true,
                     )
 
@@ -162,15 +167,21 @@ fun AskUserQuestionCard(
                             question.options.forEach { option ->
                                 val isAnswered = option.label in answeredLabels ||
                                     "${option.index}. ${option.label}" in answeredLabels
+                                val isPrimaryAffirmative = isLatest && !isAnswered && answeredLabels.isEmpty() &&
+                                    option.index == 1 && option.label.trim().lowercase().let {
+                                        it == "yes" || it.startsWith("yes ") || it.startsWith("(recommended) yes")
+                                    }
                                 val pillBg = when {
-                                    isAnswered -> KevinColors.AccentSoft
-                                    isLatest -> KevinColors.SurfaceElevated
-                                    else -> KevinColors.Surface.copy(alpha = 0.6f)
+                                    isAnswered -> ChatVisualPalette.EmeraldPillFill
+                                    isPrimaryAffirmative -> ChatVisualPalette.Emerald
+                                    isLatest -> ChatVisualPalette.ApprovalOptionSurface
+                                    else -> ChatVisualPalette.ApprovalSecondaryFill.copy(alpha = 0.7f)
                                 }
                                 val pillBorder = when {
-                                    isAnswered -> KevinColors.Accent
-                                    isLatest -> KevinColors.Border
-                                    else -> KevinColors.Border.copy(alpha = 0.5f)
+                                    isAnswered -> ChatVisualPalette.Emerald
+                                    isPrimaryAffirmative -> ChatVisualPalette.Emerald
+                                    isLatest -> ChatVisualPalette.ApprovalSecondaryBorder
+                                    else -> ChatVisualPalette.ApprovalSecondaryBorder.copy(alpha = 0.55f)
                                 }
 
                                 Surface(
@@ -198,7 +209,11 @@ fun AskUserQuestionCard(
                                                 fontFamily = FontFamily.Monospace,
                                                 fontWeight = FontWeight.SemiBold,
                                             ),
-                                            color = if (isAnswered) KevinColors.Accent else KevinColors.StatusNeedsYou,
+                                            color = when {
+                                                isPrimaryAffirmative -> ChatVisualPalette.EmeraldOnAccent
+                                                isAnswered -> ChatVisualPalette.Emerald
+                                                else -> ChatVisualPalette.EmeraldPillInk
+                                            },
                                         )
                                         Column(
                                             modifier = Modifier.weight(1f),
@@ -207,26 +222,31 @@ fun AskUserQuestionCard(
                                             Text(
                                                 text = option.label,
                                                 style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontWeight = FontWeight.Medium,
+                                                    fontWeight = if (isPrimaryAffirmative) FontWeight.SemiBold else FontWeight.Medium,
                                                 ),
-                                                color = if (isLatest || isAnswered) {
-                                                    KevinColors.TextPrimary
-                                                } else {
-                                                    KevinColors.TextSecondary
+                                                color = when {
+                                                    isPrimaryAffirmative -> ChatVisualPalette.EmeraldOnAccent
+                                                    isLatest || isAnswered -> ChatVisualPalette.TextPrimary
+                                                    else -> ChatVisualPalette.MutedInk
                                                 },
                                             )
                                             if (!option.description.isNullOrBlank()) {
                                                 Text(
                                                     text = option.description,
                                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
-                                                    color = KevinColors.TextMuted,
+                                                    color = if (isPrimaryAffirmative) {
+                                                        ChatVisualPalette.EmeraldOnAccent.copy(alpha = 0.8f)
+                                                    } else {
+                                                        ChatVisualPalette.DimInk
+                                                    },
                                                 )
                                             }
                                         }
                                         if (isAnswered) {
                                             Surface(
-                                                color = KevinColors.StatusWorking.copy(alpha = 0.16f),
+                                                color = ChatVisualPalette.EmeraldPillFill,
                                                 shape = RoundedCornerShape(999.dp),
+                                                border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
                                             ) {
                                                 Row(
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -236,13 +256,13 @@ fun AskUserQuestionCard(
                                                     Icon(
                                                         imageVector = Icons.Default.Check,
                                                         contentDescription = "Sent",
-                                                        tint = KevinColors.StatusWorking,
+                                                        tint = ChatVisualPalette.EmeraldPillInk,
                                                         modifier = Modifier.size(11.dp),
                                                     )
                                                     Text(
                                                         text = "Sent",
                                                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                        color = KevinColors.StatusWorking,
+                                                        color = ChatVisualPalette.EmeraldPillInk,
                                                     )
                                                 }
                                             }
@@ -297,24 +317,24 @@ fun InlineEditDiffCard(
         ?: "edit"
 
     Surface(
-        color = KevinColors.CodeBackground,
+        color = ChatVisualPalette.DiffCardBackground,
         shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, KevinColors.Border),
+        border = BorderStroke(1.dp, ChatVisualPalette.DiffBorder),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(KevinColors.SurfaceElevated)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .background(ChatVisualPalette.DiffHeaderBackground)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = fileName,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = KevinColors.TextPrimary,
+                    color = ChatVisualPalette.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -323,18 +343,41 @@ fun InlineEditDiffCard(
                     Text(
                         text = "+$addedCount",
                         style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.DiffAdd,
+                        color = ChatVisualPalette.DiffAddedInk,
                     )
                 }
                 if (removedCount > 0) {
                     Text(
                         text = "-$removedCount",
                         style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.DiffRemove,
+                        color = ChatVisualPalette.DiffRemovedInk,
                     )
                 }
+                Surface(
+                    color = ChatVisualPalette.EmeraldPillFill,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "Done",
+                            tint = ChatVisualPalette.EmeraldPillInk,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = ChatVisualPalette.EmeraldPillInk,
+                        )
+                    }
+                }
             }
-            HorizontalDivider(color = KevinColors.Border)
+            HorizontalDivider(color = ChatVisualPalette.DiffBorder)
 
             SelectionContainer {
                 Column(
@@ -343,43 +386,56 @@ fun InlineEditDiffCard(
                         .padding(vertical = 4.dp),
                 ) {
                     visibleLines.forEach { line ->
-                        val bg = if (line.isAdded) DIFF_ADD_ROW_BG else DIFF_DEL_ROW_BG
+                        val bg = if (line.isAdded) ChatVisualPalette.DiffAddedLineBg else ChatVisualPalette.DiffRemovedLineBg
                         val prefix = if (line.isAdded) "+ " else "- "
-                        val prefixColor = if (line.isAdded) KevinColors.DiffAdd else KevinColors.DiffRemove
+                        val accentColor = if (line.isAdded) ChatVisualPalette.DiffAddedInk else ChatVisualPalette.DiffRemovedInk
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(bg)
-                                .padding(horizontal = 8.dp, vertical = 1.dp),
+                                .height(IntrinsicSize.Min)
+                                .background(bg),
                             verticalAlignment = Alignment.Top,
                         ) {
-                            Text(
-                                text = prefix,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                ),
-                                color = prefixColor,
+                            Box(
+                                modifier = Modifier
+                                    .width(2.dp)
+                                    .fillMaxHeight()
+                                    .background(accentColor),
                             )
-                            Text(
-                                text = line.text,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                ),
-                                color = KevinColors.TextPrimary,
-                                softWrap = true,
-                                modifier = Modifier.weight(1f),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 7.dp, vertical = 1.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    text = prefix,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                    ),
+                                    color = accentColor,
+                                )
+                                Text(
+                                    text = line.text,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                    ),
+                                    color = ChatVisualPalette.TextPrimary,
+                                    softWrap = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }
             }
 
             if (allLines.size > DIFF_COLLAPSED_LINE_LIMIT) {
-                HorizontalDivider(color = KevinColors.Border.copy(alpha = 0.6f))
+                HorizontalDivider(color = ChatVisualPalette.DiffBorder.copy(alpha = 0.7f))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -390,7 +446,7 @@ fun InlineEditDiffCard(
                     Text(
                         text = if (expanded) "Show less" else "+ $hiddenCount more lines",
                         style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.Accent,
+                        color = ChatVisualPalette.EmeraldPillInk,
                     )
                 }
             }
@@ -558,8 +614,21 @@ fun FullScreenImageDialog(
             BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)?.asImageBitmap()
         }.getOrNull()
     }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    var scale by remember(imageBytes) { mutableFloatStateOf(1f) }
+    var offset by remember(imageBytes) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun clampImagePan(candidate: Offset, targetScale: Float): Offset {
+        if (targetScale <= 1.01f || containerSize.width <= 0 || containerSize.height <= 0) {
+            return Offset.Zero
+        }
+        val maxX = ((targetScale - 1f) * containerSize.width) / 2f
+        val maxY = ((targetScale - 1f) * containerSize.height) / 2f
+        return Offset(
+            x = candidate.x.coerceIn(-maxX, maxX),
+            y = candidate.y.coerceIn(-maxY, maxY),
+        )
+    }
 
     fun saveImageToMediaStore(shareAfter: Boolean) {
         runCatching {
@@ -611,7 +680,11 @@ fun FullScreenImageDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.94f)),
+                .background(Color.Black.copy(alpha = 0.94f))
+                .onSizeChanged {
+                    containerSize = it
+                    offset = clampImagePan(offset, scale)
+                },
         ) {
             if (bitmap != null) {
                 Image(
@@ -620,25 +693,26 @@ fun FullScreenImageDialog(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(Unit) {
+                        .pointerInput(imageBytes) {
                             detectTransformGestures { _, pan, zoom, _ ->
-                                val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                                val nextScale = (scale * zoom).coerceIn(1f, IMAGE_MAX_ZOOM)
                                 scale = nextScale
                                 offset = if (nextScale <= 1.01f) {
                                     Offset.Zero
                                 } else {
-                                    offset + pan
+                                    clampImagePan(offset + pan, nextScale)
                                 }
                             }
                         }
-                        .pointerInput(Unit) {
+                        .pointerInput(imageBytes) {
                             detectTapGestures(
                                 onDoubleTap = {
                                     if (scale > 1.05f) {
                                         scale = 1f
                                         offset = Offset.Zero
                                     } else {
-                                        scale = 2.5f
+                                        scale = IMAGE_DOUBLE_TAP_ZOOM
+                                        offset = Offset.Zero
                                     }
                                 },
                             )
@@ -717,9 +791,9 @@ fun ChatSwarmLiveBar(
     modifier: Modifier = Modifier,
 ) {
     val dotColor = when {
-        blockedCount > 0 -> KevinColors.StatusNeedsYou
-        activeCount > 0 -> KevinColors.StatusWorking
-        else -> KevinColors.StatusIdle
+        blockedCount > 0 -> ChatVisualPalette.AmberInk
+        activeCount > 0 -> ChatVisualPalette.Emerald
+        else -> ChatVisualPalette.MutedInk
     }
     val pulseTransition = rememberInfiniteTransition(label = "swarm-pulse")
     val pulseAlpha by pulseTransition.animateFloat(
@@ -733,8 +807,8 @@ fun ChatSwarmLiveBar(
     )
 
     Surface(
-        color = KevinColors.SurfaceElevated,
-        border = BorderStroke(1.dp, KevinColors.Border),
+        color = ChatVisualPalette.SurfaceElevated,
+        border = BorderStroke(1.dp, ChatVisualPalette.DividerLine),
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onOpenSwarm),
@@ -755,33 +829,33 @@ fun ChatSwarmLiveBar(
             Text(
                 text = swarmTitle.ifBlank { "Swarm" },
                 style = MaterialTheme.typography.labelMedium,
-                color = KevinColors.TextPrimary,
+                color = ChatVisualPalette.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
             Surface(
-                color = KevinColors.Surface,
+                color = ChatVisualPalette.ToolSurface,
                 shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, KevinColors.Border),
+                border = BorderStroke(1.dp, ChatVisualPalette.ToolBorder),
             ) {
                 Text(
                     text = "$activeCount/$totalCount",
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (activeCount > 0) KevinColors.StatusWorking else KevinColors.TextSecondary,
+                    color = if (activeCount > 0) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.MutedInk,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                 )
             }
             if (blockedCount > 0) {
                 Surface(
-                    color = KevinColors.StatusNeedsYou.copy(alpha = 0.16f),
+                    color = ChatVisualPalette.AmberPillFill,
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, KevinColors.StatusNeedsYou.copy(alpha = 0.45f)),
+                    border = BorderStroke(1.dp, ChatVisualPalette.AmberPillBorder),
                 ) {
                     Text(
                         text = "$blockedCount blocked",
                         style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.StatusNeedsYou,
+                        color = ChatVisualPalette.AmberInk,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
@@ -789,7 +863,7 @@ fun ChatSwarmLiveBar(
             Text(
                 text = "Open Swarm →",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = KevinColors.Accent,
+                color = ChatVisualPalette.EmeraldPillInk,
             )
         }
     }
@@ -841,9 +915,9 @@ fun SlashCommandSuggestionPopup(
     if (matches.isEmpty()) return
 
     Surface(
-        color = KevinColors.SurfaceElevated,
+        color = ChatVisualPalette.SurfaceElevated,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, KevinColors.Border),
+        border = BorderStroke(1.dp, ChatVisualPalette.ComposerPillBorder),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -868,12 +942,12 @@ fun SlashCommandSuggestionPopup(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                         ),
-                        color = KevinColors.Accent,
+                        color = ChatVisualPalette.CyanInk,
                     )
                     Text(
                         text = item.description,
                         style = MaterialTheme.typography.bodySmall,
-                        color = KevinColors.TextSecondary,
+                        color = ChatVisualPalette.MutedInk,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -882,22 +956,22 @@ fun SlashCommandSuggestionPopup(
                         val isSkill = item.source.equals("skill", ignoreCase = true)
                         Surface(
                             color = if (isSkill) {
-                                KevinColors.StatusReview.copy(alpha = 0.14f)
+                                ChatVisualPalette.VioletSoftFill
                             } else {
-                                KevinColors.SurfaceHighlight
+                                ChatVisualPalette.ToolSurface
                             },
                             shape = RoundedCornerShape(4.dp),
                         ) {
                             Text(
                                 text = item.source,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                color = if (isSkill) KevinColors.StatusReview else KevinColors.TextMuted,
+                                color = if (isSkill) ChatVisualPalette.VioletBadgeInk else ChatVisualPalette.DimInk,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = KevinColors.Border.copy(alpha = 0.35f))
+                HorizontalDivider(color = ChatVisualPalette.DividerLine.copy(alpha = 0.5f))
             }
         }
     }
@@ -914,10 +988,10 @@ fun PendingAttachmentChip(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val borderColor = if (!error.isNullOrBlank()) KevinColors.StatusError else KevinColors.Border
+    val borderColor = if (!error.isNullOrBlank()) ChatVisualPalette.DiffRemovedInk else ChatVisualPalette.ComposerPillBorder
 
     Surface(
-        color = KevinColors.SurfaceElevated,
+        color = ChatVisualPalette.SurfaceElevated,
         shape = RoundedCornerShape(8.dp),
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier,
@@ -929,20 +1003,20 @@ fun PendingAttachmentChip(
         ) {
             when {
                 isUploading -> CircularProgressIndicator(
-                    color = KevinColors.Accent,
+                    color = ChatVisualPalette.Emerald,
                     strokeWidth = 2.dp,
                     modifier = Modifier.size(14.dp),
                 )
                 !error.isNullOrBlank() -> Icon(
                     imageVector = Icons.Default.ErrorOutline,
                     contentDescription = "Upload error",
-                    tint = KevinColors.StatusError,
+                    tint = ChatVisualPalette.DiffRemovedInk,
                     modifier = Modifier.size(15.dp),
                 )
                 else -> Icon(
                     imageVector = Icons.Default.Image,
                     contentDescription = "Attached image",
-                    tint = KevinColors.StatusWorking,
+                    tint = ChatVisualPalette.EmeraldPillInk,
                     modifier = Modifier.size(15.dp),
                 )
             }
@@ -951,7 +1025,7 @@ fun PendingAttachmentChip(
                 Text(
                     text = fileName,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = KevinColors.TextPrimary,
+                    color = ChatVisualPalette.TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -959,13 +1033,13 @@ fun PendingAttachmentChip(
                     Text(
                         text = "Uploading…",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = KevinColors.TextMuted,
+                        color = ChatVisualPalette.MutedInk,
                     )
                 } else if (!error.isNullOrBlank()) {
                     Text(
                         text = error,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = KevinColors.StatusError,
+                        color = ChatVisualPalette.DiffRemovedInk,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -979,7 +1053,7 @@ fun PendingAttachmentChip(
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Remove attachment",
-                    tint = KevinColors.TextMuted,
+                    tint = ChatVisualPalette.MutedInk,
                     modifier = Modifier.size(14.dp),
                 )
             }

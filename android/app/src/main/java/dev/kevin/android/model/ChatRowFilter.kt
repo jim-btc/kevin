@@ -82,6 +82,14 @@ sealed interface ChatTimelineItem {
         override val lastSeq: Int = seq
     }
 
+    data class ContextCompacted(
+        val seq: Int,
+        val detail: String? = null,
+    ) : ChatTimelineItem {
+        override val stableKey: String = "compact-$seq"
+        override val lastSeq: Int = seq
+    }
+
     /**
      * Collapsed cluster of consecutive tool invocations and tool results between
      * conversational turns so the chat reads like clean CLI input/output.
@@ -202,6 +210,7 @@ object ChatRowFilter {
     fun isDisplayable(row: ProjectedTranscriptRow): Boolean {
         val typeLower = row.type.trim().lowercase()
         if (typeLower in IGNORED_METADATA_TYPES) return false
+        if (isCompactionRow(row)) return true
 
         val cleanText = stripInternalScaffolding(row.text)
         val hasText = cleanText.isNotBlank()
@@ -214,6 +223,22 @@ object ChatRowFilter {
         }
 
         return true
+    }
+
+    fun isCompactionRow(row: ProjectedTranscriptRow): Boolean {
+        val typeLower = row.type.trim().lowercase()
+        if (typeLower == "compacted" || typeLower == "context_compacted" || typeLower == "compact_boundary") {
+            return true
+        }
+        if (typeLower == "system" || typeLower == "system_message") {
+            val clean = stripInternalScaffolding(row.text).trim()
+            if (clean.equals("Conversation compacted", ignoreCase = true) ||
+                clean.equals("Context compacted", ignoreCase = true)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     fun isErrorRow(row: ProjectedTranscriptRow): Boolean {
@@ -278,6 +303,18 @@ object ChatRowFilter {
                 if (cleanText.isNotBlank()) {
                     timeline.add(ChatTimelineItem.ErrorMessage(row.seq, cleanText))
                 }
+                continue
+            }
+
+            // 1b. Context compaction marker
+            if (isCompactionRow(row)) {
+                flushTools()
+                val detail = cleanText.takeIf {
+                    it.isNotBlank() &&
+                        !it.equals("Conversation compacted", ignoreCase = true) &&
+                        !it.equals("Context compacted", ignoreCase = true)
+                }
+                timeline.add(ChatTimelineItem.ContextCompacted(row.seq, detail))
                 continue
             }
 

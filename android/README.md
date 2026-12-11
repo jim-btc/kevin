@@ -4,8 +4,11 @@ Native Kotlin + Jetpack Compose Android control room for coding agents running o
 
 Zero relay servers. Zero third-party accounts. Connects straight to your Mac over SSH (Tailscale or LAN).
 
-## Features (v0.4.1)
+## Features (v0.4.5)
 
+- **Emerald OLED × Warm Obsidian Chat Theme:** Scoped exclusively to Chat with deep `#0D0D0F` OLED canvas, asymmetric `#18191D` user prompt bubbles, warm amber inline-code pills, violet tool-group badges & `Context compacted` markers, hairline `#141416` inline edit diff cards with `2.dp` emerald/rose line accents and `✓ Done` pills, `#161619` fenced code cards, emerald approval cards, and a bordered composer pill with emerald Send CTA.
+- **OMP `›` Prompt Support & Spinner-Free Live Status:** One-tap `PromptParser` support for Oh My Pi `› Yes` / `No` confirm, select, and `Allow tool:` pointer menus, paired with expanded title spinner stripping across OMP/Pi (`π ⠇`), OpenCode (`OC | ⠋`), Claude (`◐◑◒◓`, `✢..✽`, `·`), Codex (`◴..◷`), and Gemini/Agy (`◇`, `✦`/`✧`).
+- **Terminal Scroll Polish, 8× Image Zoom & Warm Diffstats:** Blocks downward `cmux.scroll` calls while resting at the live bottom, batches multi-line upward drags cleanly, raises full-screen image zoom to 8× with pan clamping and 1×/3× double-tap, and refreshes diffstats silently every 25s while viewing an agent.
 - **~20ms `cmux` Prompt Wakes & Chat Identity Caching:** Continuation-based `waitForGrid` wakes replace spin-wait polling for near-instant prompt parsing and action submission, parallel pre-enrichment fetches up to 6 newly blocked prompts at once, and `(surfaceId, foregroundPid, foregroundStart)` transcript caching skips redundant SSH discovery until the foreground process restarts.
 - **Smart Blocked-Prompt Dismiss & Auto-Resurface:** Dismissing a blocked prompt hides that prompt fingerprint from the Action Queue, `Next (N)` pill, and alerts while keeping the agent's status accurate — automatically resurfacing if a new prompt fingerprint arrives or when the agent leaves `Needs You`.
 - **Zero-Churn Inventory & Chat `↓ Latest` Pill:** Ignores sub-second timestamp jitter on working agents to eliminate 1-second Compose recomposition churn, and adds a floating coral `↓ Latest` pill whenever you scroll up in Chat.

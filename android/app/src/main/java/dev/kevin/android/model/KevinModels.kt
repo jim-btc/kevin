@@ -1,5 +1,6 @@
 package dev.kevin.android.model
 
+import dev.kevin.android.ssh.CmuxClient
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -174,23 +175,8 @@ data class AgentItem(
             "tmux", "screen", "node", "python", "python3", "vim", "nvim", "terminal",
         )
 
-        private val SPARK_GLYPHS = setOf('\u2722', '\u2731', '\u2733', '\u2736', '\u273B', '\u273D')
-
-        fun stripLeadingStatusGlyphs(raw: String): String {
-            var i = 0
-            while (i < raw.length) {
-                val ch = raw[i]
-                val code = ch.code
-                val isStatus = ch.isWhitespace() ||
-                    code in 0x2800..0x28FF ||
-                    code in 0x25D0..0x25D3 ||
-                    code in 0x25CB..0x25CF ||
-                    ch in SPARK_GLYPHS
-                if (!isStatus) break
-                i++
-            }
-            return raw.substring(i).trim()
-        }
+        fun stripLeadingStatusGlyphs(raw: String): String =
+            CmuxClient.stripSpinnerGlyphs(raw)
 
         fun isGenericProgramTitle(cleanedTitle: String, agentSource: String?): Boolean {
             val lower = cleanedTitle.trim().lowercase()
