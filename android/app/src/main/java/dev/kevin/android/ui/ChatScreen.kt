@@ -78,12 +78,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kevin.android.model.ActionQueueItem
@@ -1381,13 +1385,149 @@ private fun parseFencedBlocks(input: String): List<TextSegment> {
     return segments
 }
 
-private val INLINE_MD_TOKEN = Regex("""(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""")
+private val INLINE_MD_TOKEN = Regex(
+    """(`[^`\n]+`|(?<![!\\])\[[^\]\n]*\]\(https?://[^\s\n)]+(?:\([^\s\n)]*\)[^\s\n)]*)*\)|<https?://[^\s<>"]+>|https?://[^\s<>"]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""",
+)
+private val MD_LINK_REGEX = Regex("""^\[([^\]\n]*)\]\((https?://.+)\)$""")
+private val CHAT_TRAILING_URL_PUNCT = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '>')
+
+/**
+ * Rewrites empty-label Markdown web links (`[](https://...)` or `[  ](https://...)`) to
+ * `<https://...>` outside fenced code blocks and inline code spans so links are never dropped
+ * or rendered invisible (ported from upstream `STRML/kevin` commit `9f5bf95`).
+ */
+internal fun normalizeEmptyWebLinks(source: String): String {
+    if (!source.contains("](")) return source
+    val lines = source.split("\n")
+    val out = ArrayList<String>(lines.size)
+    var fenceChar: Char? = null
+    var fenceLength = 0
+    var changed = false
+
+    for (line in lines) {
+        val trimmed = line.trimStart(' ', '\t')
+        val activeFence = fenceChar
+        if (activeFence != null) {
+            val run = trimmed.takeWhile { it == activeFence }.length
+            if (run >= fenceLength && trimmed.drop(run).all { it == ' ' || it == '\t' }) {
+                fenceChar = null
+                fenceLength = 0
+            }
+            out.add(line)
+            continue
+        }
+        val first = trimmed.firstOrNull()
+        if (first == '`' || first == '~') {
+            val run = trimmed.takeWhile { it == first }.length
+            if (run >= 3) {
+                fenceChar = first
+                fenceLength = run
+                out.add(line)
+                continue
+            }
+        }
+        val rewritten = rewriteEmptyWebLinksInLine(line)
+        if (rewritten != line) changed = true
+        out.add(rewritten)
+    }
+    return if (changed) out.joinToString("\n") else source
+}
+
+private fun rewriteEmptyWebLinksInLine(line: String): String {
+    if (!line.contains("](")) return line
+    val sb = StringBuilder(line.length)
+    var i = 0
+    var inlineCodeTicks = 0
+    while (i < line.length) {
+        val ch = line[i]
+        if (ch == '`') {
+            var end = i
+            while (end < line.length && line[end] == '`') end++
+            val run = end - i
+            inlineCodeTicks = when {
+                inlineCodeTicks == 0 -> run
+                inlineCodeTicks == run -> 0
+                else -> inlineCodeTicks
+            }
+            sb.append(line, i, end)
+            i = end
+            continue
+        }
+        if (inlineCodeTicks == 0 && ch == '[') {
+            val precededByBangOrEscape = i > 0 && (line[i - 1] == '!' || line[i - 1] == '\\')
+            if (!precededByBangOrEscape) {
+                val matched = matchEmptyWebLinkAt(line, i)
+                if (matched != null) {
+                    sb.append('<').append(matched.first).append('>')
+                    i = matched.second
+                    continue
+                }
+            }
+        }
+        sb.append(ch)
+        i++
+    }
+    return sb.toString()
+}
+
+private fun matchEmptyWebLinkAt(line: String, openBracket: Int): Pair<String, Int>? {
+    var idx = openBracket + 1
+    while (idx < line.length && (line[idx] == ' ' || line[idx] == '\t')) idx++
+    if (idx >= line.length || line[idx] != ']') return null
+    idx++
+    if (idx >= line.length || line[idx] != '(') return null
+    val urlStart = idx + 1
+    val tail = line.substring(urlStart)
+    val lowered = tail.take(8).lowercase()
+    if (!lowered.startsWith("https://") && !lowered.startsWith("http://")) return null
+    var scan = urlStart
+    var parenDepth = 0
+    while (scan < line.length) {
+        val c = line[scan]
+        if (c.isWhitespace()) return null
+        when (c) {
+            '(' -> parenDepth++
+            ')' -> {
+                if (parenDepth == 0) {
+                    val url = line.substring(urlStart, scan)
+                    return if (url.isNotEmpty()) url to (scan + 1) else null
+                }
+                parenDepth--
+            }
+        }
+        scan++
+    }
+    return null
+}
+
+private fun trimBareUrlTrailingPunct(raw: String): Pair<String, String> {
+    var url = raw
+    while (url.isNotEmpty()) {
+        val last = url.last()
+        val drop = when (last) {
+            ')' -> url.count { it == ')' } > url.count { it == '(' }
+            ']' -> url.count { it == ']' } > url.count { it == '[' }
+            in CHAT_TRAILING_URL_PUNCT -> true
+            else -> false
+        }
+        if (!drop) break
+        url = url.dropLast(1)
+    }
+    return url to raw.substring(url.length)
+}
 
 internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
+    val normalized = normalizeEmptyWebLinks(text)
+    val linkStyles = TextLinkStyles(
+        style = SpanStyle(
+            color = ChatVisualPalette.Emerald,
+            textDecoration = TextDecoration.Underline,
+        ),
+    )
     var cursor = 0
-    for (match in INLINE_MD_TOKEN.findAll(text)) {
+    for (match in INLINE_MD_TOKEN.findAll(normalized)) {
         if (match.range.first > cursor) {
-            append(text.substring(cursor, match.range.first))
+            append(normalized.substring(cursor, match.range.first))
         }
         val token = match.value
         val start = length
@@ -1404,6 +1544,35 @@ internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotated
                     start,
                     length,
                 )
+            }
+            token.startsWith("[") && token.endsWith(")") -> {
+                val linkMatch = MD_LINK_REGEX.matchEntire(token)
+                if (linkMatch != null) {
+                    val label = linkMatch.groupValues[1].trim()
+                    val url = linkMatch.groupValues[2]
+                    withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                        append(label.ifEmpty { url })
+                    }
+                } else {
+                    append(token)
+                }
+            }
+            token.startsWith("<") && token.endsWith(">") -> {
+                val url = token.substring(1, token.length - 1)
+                withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                    append(url)
+                }
+            }
+            token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+                val (url, trailing) = trimBareUrlTrailingPunct(token)
+                if (url.length > "https://".length) {
+                    withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                        append(url)
+                    }
+                    if (trailing.isNotEmpty()) append(trailing)
+                } else {
+                    append(token)
+                }
             }
             token.startsWith("**") && token.endsWith("**") && token.length >= 4 -> {
                 append(token.substring(2, token.length - 2))
@@ -1428,8 +1597,8 @@ internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotated
         }
         cursor = match.range.last + 1
     }
-    if (cursor < text.length) {
-        append(text.substring(cursor))
+    if (cursor < normalized.length) {
+        append(normalized.substring(cursor))
     }
 }
 

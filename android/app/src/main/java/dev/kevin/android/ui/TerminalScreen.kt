@@ -58,7 +58,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -691,7 +693,40 @@ private fun renderCmuxGridLines(grid: CmuxGrid): List<AnnotatedString> {
         val cursorCol = if (cur != null && cur.visible && cur.row == r) cur.column else -1
         output.add(buildCmuxRow(spans, styleById, defaultFg, defaultBg, cursorCol, cursorColor))
     }
-    return output
+    return applyTerminalLinks(output, grid.columns)
+}
+
+private fun applyTerminalLinks(rows: List<AnnotatedString>, gridColumns: Int): List<AnnotatedString> {
+    if (rows.isEmpty()) return rows
+    val links = TerminalLinkResolver.findLinks(rows.map { it.text }, gridColumns)
+    if (links.isEmpty()) return rows
+
+    val segmentsByRow = HashMap<Int, MutableList<Pair<TerminalLinkResolver.RowSpanRange, String>>>()
+    for (link in links) {
+        for (seg in link.segments) {
+            segmentsByRow.getOrPut(seg.row) { mutableListOf() }.add(seg to link.url)
+        }
+    }
+    val linkStyles = TextLinkStyles(
+        style = SpanStyle(textDecoration = TextDecoration.Underline),
+    )
+    return rows.mapIndexed { rowIdx, base ->
+        val rowSegs = segmentsByRow[rowIdx] ?: return@mapIndexed base
+        buildAnnotatedString {
+            append(base)
+            for ((seg, url) in rowSegs) {
+                val start = seg.startCol.coerceIn(0, base.length)
+                val end = seg.endCol.coerceIn(0, base.length)
+                if (end > start) {
+                    addLink(
+                        url = LinkAnnotation.Url(url = url, styles = linkStyles),
+                        start = start,
+                        end = end,
+                    )
+                }
+            }
+        }
+    }
 }
 
 private fun buildCmuxRow(
@@ -758,7 +793,7 @@ private fun renderTerminalSnapshot(snapshot: TerminalSnapshot): List<AnnotatedSt
         val cCol = if (snapshot.showCursor && snapshot.cursorRow == r) snapshot.cursorCol else -1
         lines.add(renderTerminalLine(snapshot.screen[r], cursorCol = cCol))
     }
-    return lines
+    return applyTerminalLinks(lines, snapshot.cols)
 }
 
 private fun renderTerminalLine(line: TerminalLine, cursorCol: Int): AnnotatedString = buildAnnotatedString {

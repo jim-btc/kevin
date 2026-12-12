@@ -1,5 +1,6 @@
 package dev.kevin.android
 
+import androidx.compose.ui.text.LinkAnnotation
 import dev.kevin.android.model.ChatRowFilter
 import dev.kevin.android.model.ChatTimelineItem
 import dev.kevin.android.model.CmuxGrid
@@ -7,10 +8,14 @@ import dev.kevin.android.model.CmuxSpan
 import dev.kevin.android.model.CmuxStyle
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
+import dev.kevin.android.ui.TerminalLinkResolver
+import dev.kevin.android.ui.normalizeEmptyWebLinks
+import dev.kevin.android.ui.parseInlineMarkdown
 import dev.kevin.android.viewmodel.KevinViewModel
 import dev.kevin.android.viewmodel.PendingChatEcho
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -211,5 +216,79 @@ class V046ChatFixesTest {
         )
         assertEquals("", KevinViewModel.extractPromptDraftText(clearedGrid))
         assertFalse(KevinViewModel.isEchoAlreadyInPrompt(clearedGrid, "actually use option B instead"))
+    }
+
+    @Test
+    fun normalizeEmptyWebLinksAndParseInlineMarkdownMakeChatLinksClickable() {
+        val raw = """
+            Open [](https://example.com/auth?a=1) or [  ](https://example.com/wiki/Foo_(bar)).
+            Keep `[](https://ignored.example/inline)` and ![img](https://ignored.example/pic.png).
+            ```
+            [](https://ignored.example/fenced)
+            ```
+        """.trimIndent()
+        val normalized = normalizeEmptyWebLinks(raw)
+        assertTrue(normalized.contains("<https://example.com/auth?a=1>"))
+        assertTrue(normalized.contains("<https://example.com/wiki/Foo_(bar)>"))
+        assertTrue(normalized.contains("`[](https://ignored.example/inline)`"))
+        assertTrue(normalized.contains("![img](https://ignored.example/pic.png)"))
+        assertTrue(normalized.contains("[](https://ignored.example/fenced)"))
+
+        val parsed = parseInlineMarkdown("See [](https://a.test/one), [Docs](https://b.test/two), and https://c.test/three.")
+        assertEquals("See https://a.test/one, Docs, and https://c.test/three.", parsed.text)
+        val urls = parsed.getLinkAnnotations(0, parsed.length)
+            .mapNotNull { (it.item as? LinkAnnotation.Url)?.url }
+        assertEquals(
+            listOf("https://a.test/one", "https://b.test/two", "https://c.test/three"),
+            urls,
+        )
+    }
+
+    @Test
+    fun terminalLinkResolverJoinsOmpPaddedZeroIndentAndBoxBorderedWrappedUrls() {
+        val part1 = "https://eu-west-1.signin.aws/platform/authorize?request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3AAAAAADmt"
+        val part2 = "leS0xNTY2OTY3OTkzQQpJVy-dtdArhlSxoCjp-NpyS1vn3_pOt1RWDr_y7jhDp3ChqTQy4-lSANdlDzWlC3F8pl5UHPQNFFPvmuxbFLfxHi9kSf"
+        val part3 = "m1SZDJWhqYYiaiRh19VBQashg2RwvxarTbxvC29MvZv3Kxn8jL5VpUDJ4rVBQdlKZNBjeWurajOsA0Eckk1z7u6v8hIeYaho9qVWsPEPLjVMrVT"
+        val part4 = "tailSegment99"
+        val expected = part1 + part2 + part3 + part4
+
+        // 1. OMP padded layout (2-space left margin, right margin < gridColumns)
+        val paddedLines = listOf(
+            "  Fresh AWS SSO link:",
+            "",
+            "  $part1",
+            "  $part2",
+            "  $part3",
+            "  $part4",
+        )
+        for (row in 2..5) {
+            assertEquals(expected, TerminalLinkResolver.urlAt(paddedLines, row = row, column = 6, gridColumns = 116))
+        }
+        assertNull(TerminalLinkResolver.urlAt(paddedLines, row = 3, column = 0, gridColumns = 116))
+        assertNull(TerminalLinkResolver.urlAt(paddedLines, row = 5, column = 30, gridColumns = 116))
+
+        // 2. Zero-indent right-margined bare URL
+        val unindentedLines = listOf(part1, part2, part3, part4)
+        for (row in unindentedLines.indices) {
+            assertEquals(expected, TerminalLinkResolver.urlAt(unindentedLines, row = row, column = 5, gridColumns = 116))
+        }
+
+        // 3. Box-bordered TUI lines (`│ ` prefix)
+        val boxedLines = listOf("│ $part1", "│ $part2", "│ $part3", "│ $part4")
+        assertEquals(expected, TerminalLinkResolver.urlAt(boxedLines, row = 2, column = 10, gridColumns = 116))
+
+        // 4. Stacked independent URLs must never merge
+        val stacked = listOf(
+            "  https://first.example.com/some/very/long/path/that/nears/margin/item-one",
+            "  https://second.example.com/some/very/long/path/that/nears/margin/item-two",
+        )
+        assertEquals(
+            "https://first.example.com/some/very/long/path/that/nears/margin/item-one",
+            TerminalLinkResolver.urlAt(stacked, row = 0, column = 10, gridColumns = 76),
+        )
+        assertEquals(
+            "https://second.example.com/some/very/long/path/that/nears/margin/item-two",
+            TerminalLinkResolver.urlAt(stacked, row = 1, column = 10, gridColumns = 76),
+        )
     }
 }
