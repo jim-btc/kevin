@@ -197,6 +197,8 @@ fun KevinApp(
                             activeSwarm = activeSwarm,
                             snippets = snippetItems,
                             onStopAgent = { vm.stopAgent(sid) },
+                            onResendPendingEcho = { echo -> vm.resendPendingEcho(sid, echo.id) },
+                            onDismissPendingEcho = { echoId -> vm.dismissPendingEcho(sid, echoId) },
                             onUploadAttachment = { name, bytes -> vm.uploadChatAttachment(name, bytes) },
                             onClearAttachment = { vm.clearPendingAttachment() },
                             onAnswerInteractiveQuestion = { q, opt -> vm.answerInteractiveQuestion(sid, q, opt) },

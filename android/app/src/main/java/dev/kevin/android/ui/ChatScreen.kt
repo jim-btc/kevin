@@ -259,6 +259,8 @@ fun ChatScreen(
     activeSwarm: SwarmRoomSnapshot? = null,
     snippets: List<PromptSnippetItem> = emptyList(),
     onStopAgent: () -> Unit = {},
+    onResendPendingEcho: (PendingChatEcho) -> Unit = {},
+    onDismissPendingEcho: (String) -> Unit = {},
     onUploadAttachment: (fileName: String, bytes: ByteArray) -> Unit = { _, _ -> },
     onClearAttachment: () -> Unit = {},
     onAnswerInteractiveQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
@@ -495,6 +497,8 @@ fun ChatScreen(
                                 PendingEchoRow(
                                     echo = echo,
                                     agentWorking = agent?.status == AgentStatus.WORKING,
+                                    onResend = { onResendPendingEcho(echo) },
+                                    onDismiss = { onDismissPendingEcho(echo.id) },
                                 )
                             }
 
@@ -773,6 +777,8 @@ private fun resolveDisplayFileName(context: Context, uri: Uri): String {
 private fun PendingEchoRow(
     echo: PendingChatEcho,
     agentWorking: Boolean,
+    onResend: () -> Unit = {},
+    onDismiss: () -> Unit = {},
 ) {
     val bubbleShape = RoundedCornerShape(
         topStart = 18.dp,
@@ -781,8 +787,10 @@ private fun PendingEchoRow(
         bottomEnd = 5.dp,
     )
     val isQueuedNow = !echo.isSending && (echo.isQueued || agentWorking)
+    val showResendAction = !echo.isSending && !agentWorking && echo.isQueued
     val statusText = when {
         echo.isSending -> "Sending…"
+        showResendAction -> "Queued · Agent idle"
         isQueuedNow -> "Queued — agent will read next"
         else -> "Sent"
     }
@@ -846,6 +854,33 @@ private fun PendingEchoRow(
                             style = MaterialTheme.typography.labelSmall,
                             color = statusColor,
                         )
+                        if (showResendAction) {
+                            Surface(
+                                onClick = onResend,
+                                color = ChatVisualPalette.Emerald.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, ChatVisualPalette.Emerald.copy(alpha = 0.45f)),
+                            ) {
+                                Text(
+                                    text = "Resend",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatVisualPalette.Emerald,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                )
+                            }
+                            Surface(
+                                onClick = onDismiss,
+                                color = Color.Transparent,
+                                shape = RoundedCornerShape(999.dp),
+                            ) {
+                                Text(
+                                    text = "×",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatVisualPalette.MutedInk,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }

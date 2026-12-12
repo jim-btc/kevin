@@ -10,6 +10,7 @@ import dev.kevin.android.model.ToolSummaryWire
 import dev.kevin.android.viewmodel.KevinViewModel
 import dev.kevin.android.viewmodel.PendingChatEcho
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -169,5 +170,46 @@ class V046ChatFixesTest {
         assertEquals("#4A9EFF", row0.resolvedStyle?.foreground)
         assertEquals(true, row0.resolvedStyle?.bold)
         assertEquals("#FFD166", row3.resolvedStyle?.foreground)
+    }
+
+    @Test
+    fun isEchoAlreadyInPromptDetectsPoppedDraftAndIgnoresEarlierTurns() {
+        val poppedGrid = CmuxGrid(
+            rows = 8,
+            rowSpans = listOf(
+                CmuxSpan(row = 1, column = 0, text = "Interrupted · What should Claude do instead?"),
+                CmuxSpan(row = 2, column = 0, text = "────────────────────────────────────────"),
+                CmuxSpan(row = 3, column = 0, text = "> actually use option B instead and keep"),
+                CmuxSpan(row = 4, column = 0, text = "  existing unit tests green"),
+                CmuxSpan(row = 5, column = 0, text = "────────────────────────────────────────"),
+                CmuxSpan(row = 6, column = 0, text = "  Opus 5.5 | Ctx 6% | shift+tab to cycle"),
+            ),
+        )
+        assertEquals(
+            "actually use option B instead and keep existing unit tests green",
+            KevinViewModel.extractPromptDraftText(poppedGrid),
+        )
+        assertTrue(
+            KevinViewModel.isEchoAlreadyInPrompt(
+                poppedGrid,
+                "actually use option B instead and keep existing unit tests green",
+            ),
+        )
+
+        // When the CLI discarded the queued message and left an empty bottom prompt,
+        // an older user turn higher on screen must NOT trigger a false positive.
+        val clearedGrid = CmuxGrid(
+            rows = 8,
+            rowSpans = listOf(
+                CmuxSpan(row = 1, column = 0, text = "> actually use option B instead"),
+                CmuxSpan(row = 2, column = 0, text = "Interrupted"),
+                CmuxSpan(row = 3, column = 0, text = "────────────────────────────────────────"),
+                CmuxSpan(row = 4, column = 0, text = "> "),
+                CmuxSpan(row = 5, column = 0, text = "────────────────────────────────────────"),
+                CmuxSpan(row = 6, column = 0, text = "  Opus 5.5 | Ctx 6%"),
+            ),
+        )
+        assertEquals("", KevinViewModel.extractPromptDraftText(clearedGrid))
+        assertFalse(KevinViewModel.isEchoAlreadyInPrompt(clearedGrid, "actually use option B instead"))
     }
 }

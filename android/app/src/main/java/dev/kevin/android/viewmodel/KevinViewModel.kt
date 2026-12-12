@@ -149,6 +149,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _enrichingSurfaces = MutableStateFlow<Set<String>>(emptySet())
     private val _transcriptCache = MutableStateFlow<Map<String, CachedTranscriptPath>>(emptyMap())
     private val _pendingEchoesBySurface = MutableStateFlow<Map<String, List<PendingChatEcho>>>(emptyMap())
+    private val flushAfterStopJobs = ConcurrentHashMap<String, Job>()
     private val enrichSemaphore = Semaphore(MAX_CONCURRENT_ENRICHMENTS)
     private var prevBlockedSurfaceIds: Set<String> = emptySet()
 
@@ -727,6 +728,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         diffLoadJob = null
         skillsLoadJob?.cancel()
         skillsLoadJob = null
+        flushAfterStopJobs.values.forEach { it.cancel() }
+        flushAfterStopJobs.clear()
         collectorJobs.forEach { it.cancel() }
         collectorJobs.clear()
         closeFallbackShell()
@@ -907,6 +910,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopAgent(surfaceId: String) {
         val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        val displayName = agent?.displayName ?: "agent"
+        val hadQueuedEchoes = pendingEchoesFor(surfaceId).isNotEmpty()
         viewModelScope.launch(Dispatchers.IO) {
             val cClient = cmux
             if (cClient == null) {
@@ -915,14 +920,251 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
             runCatching { cClient.stopAgent(surfaceId, agent?.agentSource) }
                 .onSuccess {
-                    showToast("Sent interrupt to ${agent?.displayName ?: "agent"}")
-                    delay(250)
-                    cClient.refreshInventory()
+                    if (hadQueuedEchoes) {
+                        showToast("Stopping $displayName — will send queued message…")
+                        scheduleFlushQueuedEchoesAfterStop(surfaceId, displayName)
+                    } else {
+                        showToast("Sent interrupt to $displayName")
+                        delay(250)
+                        cClient.refreshInventory()
+                    }
                 }
                 .onFailure { err ->
                     showToast(err.message ?: "Failed to stop agent")
                 }
         }
+    }
+
+    /**
+     * When a user queues message(s) while an agent is busy and then interrupts the running turn,
+     * CLIs (Claude Code, agy, Codex) either discard the queued message or pop it back into the
+     * prompt box unsubmitted. Wait for the interrupt to settle, reconcile against kevind so we
+     * never duplicate an already-consumed message, then submit/resend whatever remains.
+     */
+    private fun scheduleFlushQueuedEchoesAfterStop(surfaceId: String, displayName: String) {
+        flushAfterStopJobs.remove(surfaceId)?.cancel()
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            val cClient = cmux ?: return@launch
+            // Give the CLI time to process the interrupt and abort the active command
+            delay(500L)
+            repeat(14) {
+                runCatching { cClient.refreshInventory() }
+                val status = agents.value.firstOrNull { it.surfaceId == surfaceId }?.status
+                if (status != AgentStatus.WORKING) return@repeat
+                delay(250L)
+            }
+            // Brief settle for idle prompt redraw after status leaves WORKING
+            delay(200L)
+
+            // Reconcile against the latest transcript tail first so we never resend a consumed message
+            val kClient = kevind
+            val activeChat = _chatState.value
+            val transcriptPath = when {
+                activeChat.surfaceId == surfaceId && !activeChat.transcriptPath.isNullOrBlank() -> activeChat.transcriptPath
+                else -> _transcriptCache.value[surfaceId]?.path
+                    ?: agents.value.firstOrNull { it.surfaceId == surfaceId }?.transcriptPath
+            }
+            if (kClient != null && kClient.connected.value && !transcriptPath.isNullOrBlank()) {
+                val isActiveChatPath = _chatState.value.surfaceId == surfaceId && _chatState.value.transcriptPath == transcriptPath
+                runCatching {
+                    val limit = if (isActiveChatPath) maxOf(200, _chatState.value.rows.size) else 60
+                    val tail = kClient.subscribeChat(transcriptPath, limit = limit)
+                    val remaining = updatePendingEchoes(surfaceId) { echoes ->
+                        reconcilePendingEchoes(echoes, tail.rows)
+                    }
+                    val latest = _chatState.value
+                    if (latest.surfaceId == surfaceId) {
+                        val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                        _chatState.value = latest.copy(
+                            rows = tail.rows,
+                            pendingEchoes = remaining,
+                            hasMoreOlder = oldestSeq > 0,
+                        )
+                    }
+                    if (!isActiveChatPath && _chatState.value.transcriptPath != transcriptPath) {
+                        runCatching { kClient.unsubscribeChat(transcriptPath) }
+                    }
+                }
+            }
+
+            val toFlush = pendingEchoesFor(surfaceId).filterNot { it.isSending }
+            if (toFlush.isEmpty()) return@launch
+            val toFlushIds = toFlush.map { it.id }.toSet()
+
+            // Mark queued echoes as actively sending while we flush them
+            val markedSending = updatePendingEchoes(surfaceId) { echoes ->
+                echoes.map { if (it.id in toFlushIds) it.copy(isSending = true, isQueued = false) else it }
+            }
+            syncActiveChatPendingEchoes(surfaceId, markedSending)
+
+            val grid = runCatching { cClient.readLiveGrid(surfaceId) }.getOrNull()
+            var submittedViaPromptEnter = false
+            var sentCount = 0
+            var failedError: Throwable? = null
+
+            for (echo in toFlush) {
+                val res = runCatching {
+                    if (isEchoAlreadyInPrompt(grid, echo.text)) {
+                        if (!submittedViaPromptEnter) {
+                            cClient.sendKey(surfaceId, "enter")
+                            submittedViaPromptEnter = true
+                            delay(120L)
+                        }
+                    } else {
+                        cClient.sendChatMessage(surfaceId, echo.text)
+                        delay(120L)
+                    }
+                }
+                if (res.isSuccess) {
+                    sentCount += 1
+                } else {
+                    failedError = res.exceptionOrNull()
+                    break
+                }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val afterFlush = updatePendingEchoes(surfaceId) { echoes ->
+                echoes.map {
+                    if (it.id in toFlushIds) {
+                        it.copy(isSending = false, isQueued = false, sentAtMs = nowMs)
+                    } else {
+                        it
+                    }
+                }
+            }
+            syncActiveChatPendingEchoes(surfaceId, afterFlush)
+
+            if (failedError != null) {
+                showToast(failedError.message ?: "Failed to send queued message")
+                return@launch
+            }
+
+            if (sentCount > 0) {
+                showToast(
+                    if (sentCount == 1) "Sent queued message to $displayName"
+                    else "Sent $sentCount queued messages to $displayName",
+                )
+                runCatching { cClient.refreshInventory() }
+                // Gentle reconcile after the agent begins processing the flushed message
+                delay(1_200L)
+                val cur = _chatState.value
+                if (_selectedSurfaceId.value == surfaceId && cur.surfaceId == surfaceId) {
+                    val path = cur.transcriptPath
+                    val client = kevind
+                    if (!path.isNullOrBlank() && client != null && client.connected.value &&
+                        pendingEchoesFor(surfaceId).any { it.id in toFlushIds }
+                    ) {
+                        runCatching { client.subscribeChat(path, limit = maxOf(200, cur.rows.size)) }
+                            .onSuccess { tail ->
+                                val remainingEchoes = updatePendingEchoes(surfaceId) { echoes ->
+                                    reconcilePendingEchoes(echoes, tail.rows)
+                                }
+                                val latest = _chatState.value
+                                if (latest.surfaceId == surfaceId) {
+                                    val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                                    _chatState.value = latest.copy(
+                                        rows = tail.rows,
+                                        pendingEchoes = remainingEchoes,
+                                        hasMoreOlder = oldestSeq > 0,
+                                    )
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        flushAfterStopJobs[surfaceId] = job
+        job.invokeOnCompletion {
+            flushAfterStopJobs.remove(surfaceId, job)
+        }
+    }
+
+    private fun syncActiveChatPendingEchoes(surfaceId: String, echoes: List<PendingChatEcho>) {
+        val cur = _chatState.value
+        if (cur.surfaceId == surfaceId) {
+            _chatState.value = cur.copy(pendingEchoes = echoes)
+        }
+    }
+
+    fun resendPendingEcho(surfaceId: String, echoId: String) {
+        val echo = pendingEchoesFor(surfaceId).firstOrNull { it.id == echoId } ?: return
+        if (echo.isSending) return
+        val agentWorking = agents.value.firstOrNull { it.surfaceId == surfaceId }?.status == AgentStatus.WORKING
+        val markedSending = updatePendingEchoes(surfaceId) { echoes ->
+            echoes.map { if (it.id == echoId) it.copy(isSending = true, isQueued = agentWorking) else it }
+        }
+        syncActiveChatPendingEchoes(surfaceId, markedSending)
+        viewModelScope.launch(Dispatchers.IO) {
+            val cClient = cmux
+            if (cClient == null) {
+                val restored = updatePendingEchoes(surfaceId) { echoes ->
+                    echoes.map { if (it.id == echoId) it.copy(isSending = false) else it }
+                }
+                syncActiveChatPendingEchoes(surfaceId, restored)
+                showToast("cmux not connected")
+                return@launch
+            }
+            val grid = runCatching { cClient.readLiveGrid(surfaceId) }.getOrNull()
+            runCatching {
+                if (isEchoAlreadyInPrompt(grid, echo.text)) {
+                    cClient.sendKey(surfaceId, "enter")
+                } else {
+                    cClient.sendChatMessage(surfaceId, echo.text)
+                }
+            }.onSuccess {
+                val nowMs = System.currentTimeMillis()
+                val updated = updatePendingEchoes(surfaceId) { echoes ->
+                    val marked = echoes.map {
+                        if (it.id == echoId) it.copy(isSending = false, isQueued = agentWorking, sentAtMs = nowMs) else it
+                    }
+                    val cur = _chatState.value
+                    if (cur.surfaceId == surfaceId && cur.rows.isNotEmpty()) {
+                        reconcilePendingEchoes(marked, cur.rows)
+                    } else {
+                        marked
+                    }
+                }
+                syncActiveChatPendingEchoes(surfaceId, updated)
+                delay(1_200L)
+                val cur = _chatState.value
+                val path = cur.transcriptPath
+                val kClient = kevind
+                if (_selectedSurfaceId.value == surfaceId && cur.surfaceId == surfaceId &&
+                    !path.isNullOrBlank() && kClient != null && kClient.connected.value &&
+                    pendingEchoesFor(surfaceId).any { it.id == echoId }
+                ) {
+                    runCatching { kClient.subscribeChat(path, limit = maxOf(200, cur.rows.size)) }
+                        .onSuccess { tail ->
+                            val remaining = updatePendingEchoes(surfaceId) { echoes ->
+                                reconcilePendingEchoes(echoes, tail.rows)
+                            }
+                            val latest = _chatState.value
+                            if (latest.surfaceId == surfaceId) {
+                                val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                                _chatState.value = latest.copy(
+                                    rows = tail.rows,
+                                    pendingEchoes = remaining,
+                                    hasMoreOlder = oldestSeq > 0,
+                                )
+                            }
+                        }
+                }
+            }.onFailure { err ->
+                val restored = updatePendingEchoes(surfaceId) { echoes ->
+                    echoes.map { if (it.id == echoId) it.copy(isSending = false) else it }
+                }
+                syncActiveChatPendingEchoes(surfaceId, restored)
+                showToast(err.message ?: "Failed to resend message")
+            }
+        }
+    }
+
+    fun dismissPendingEcho(surfaceId: String, echoId: String) {
+        val remaining = updatePendingEchoes(surfaceId) { echoes ->
+            echoes.filterNot { it.id == echoId }
+        }
+        syncActiveChatPendingEchoes(surfaceId, remaining)
     }
 
     fun clearCreateAgentError() {
@@ -1831,8 +2073,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendTerminalKey(surfaceId: String, key: String) {
+        val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        val shouldFlushQueued = (key == "escape" || key == "ctrl-c") &&
+            agent?.status == AgentStatus.WORKING &&
+            pendingEchoesFor(surfaceId).isNotEmpty()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { cmux?.sendKey(surfaceId, key) }
+                .onSuccess {
+                    if (shouldFlushQueued) {
+                        scheduleFlushQueuedEchoesAfterStop(surfaceId, agent?.displayName ?: "agent")
+                    }
+                }
                 .onFailure { showToast(it.message ?: "Key send failed") }
         }
     }
@@ -2380,6 +2631,55 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             dev.kevin.android.model.ChatRowFilter.stripInternalScaffolding(text)
                 .replace(Regex("\\s+"), " ")
                 .trim()
+
+        private val PROMPT_LINE_REGEX = Regex("^\\s*[❯›>]\\s*(.*)$")
+        private val HORIZONTAL_RULE_REGEX = Regex("^\\s*[─━═\\-_]{6,}\\s*$")
+        private val STATUS_FOOTER_REGEX = Regex(
+            "(shift\\+tab|ctrl\\+[a-z]|esc to interrupt|\\? for shortcuts|\\bctx\\b)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Extracts the current unsubmitted input draft from the bottom prompt box of a live CLI grid.
+         * Looks only at the LAST prompt glyph (`❯`, `›`, `>`) near the bottom so earlier user turns
+         * higher in the viewport are never mistaken for an active draft.
+         */
+        fun extractPromptDraftText(grid: CmuxGrid?): String {
+            if (grid == null) return ""
+            val nonBlank = grid.extractScreenLines()
+                .map { it.trimEnd() }
+                .filter { it.isNotBlank() }
+                .takeLast(12)
+            if (nonBlank.isEmpty()) return ""
+            val promptIdx = nonBlank.indexOfLast { PROMPT_LINE_REGEX.containsMatchIn(it) }
+            if (promptIdx < 0) return ""
+            val firstLine = PROMPT_LINE_REGEX.find(nonBlank[promptIdx])?.groupValues?.getOrNull(1).orEmpty().trim()
+            val parts = mutableListOf<String>()
+            if (firstLine.isNotEmpty()) parts.add(firstLine)
+            for (i in (promptIdx + 1) until nonBlank.size) {
+                val line = nonBlank[i].trim()
+                if (HORIZONTAL_RULE_REGEX.matches(line) || STATUS_FOOTER_REGEX.containsMatchIn(line)) break
+                if (PROMPT_LINE_REGEX.containsMatchIn(line)) break
+                parts.add(line)
+            }
+            return parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
+        }
+
+        /**
+         * Returns true if [echoText] is already sitting unsubmitted in the CLI's live prompt input box
+         * (e.g., Claude Code popped a queued message back into the draft box on Escape), so callers
+         * can press Enter instead of pasting duplicate text.
+         */
+        fun isEchoAlreadyInPrompt(grid: CmuxGrid?, echoText: String): Boolean {
+            val draft = normalizeEchoText(extractPromptDraftText(grid))
+            val target = normalizeEchoText(echoText)
+            if (draft.isEmpty() || target.isEmpty()) return false
+            if (draft == target || draft.contains(target)) return true
+            if (target.length >= 24) {
+                return draft.contains(target.take(24)) || draft.contains(target.takeLast(24))
+            }
+            return false
+        }
 
         fun reconcilePendingEchoes(
             echoes: List<PendingChatEcho>,
