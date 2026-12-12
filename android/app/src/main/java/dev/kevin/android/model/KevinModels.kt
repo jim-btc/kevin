@@ -3,6 +3,7 @@ package dev.kevin.android.model
 import dev.kevin.android.ssh.CmuxClient
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 enum class AuthType {
@@ -464,6 +465,7 @@ data class CmuxSpan(
     val text: String = "",
     @SerialName("style_id") val styleId: Int = 0,
     @SerialName("cell_width") val cellWidth: Int = 0,
+    @Transient val resolvedStyle: CmuxStyle? = null,
 )
 
 @Serializable
@@ -501,44 +503,70 @@ data class CmuxGrid(
     fun hasBracketedPaste(): Boolean =
         modes.any { it.code == 2004 && !it.ansi && it.on }
 
+    private fun resolveSpans(spans: List<CmuxSpan>, styleMap: Map<Int, CmuxStyle>): List<CmuxSpan> {
+        if (spans.isEmpty() || styleMap.isEmpty()) return spans
+        return spans.map { span ->
+            if (span.resolvedStyle != null) span
+            else span.copy(resolvedStyle = styleMap[span.styleId])
+        }
+    }
+
     fun mergeWith(previous: CmuxGrid?): CmuxGrid {
-        if (previous == null) return this
+        val incomingStyleMap = styles.associateBy { it.id }
+        val resolvedIncomingRowSpans = resolveSpans(rowSpans, incomingStyleMap)
+        val resolvedIncomingScrollback = resolveSpans(scrollbackSpans, incomingStyleMap)
+
+        if (previous == null) {
+            return copy(
+                rowSpans = resolvedIncomingRowSpans,
+                scrollbackSpans = resolvedIncomingScrollback,
+                rowSpansDelta = false,
+                dirtyRows = emptyList(),
+                scrollbackSpansDelta = false,
+                scrollbackPushed = 0,
+            )
+        }
+
+        val prevStyleMap = previous.styles.associateBy { it.id }
+        val prevRowSpans = resolveSpans(previous.rowSpans, prevStyleMap)
+        val prevScrollbackSpans = resolveSpans(previous.scrollbackSpans, prevStyleMap)
+
         val mergedModes = if (modesUnchanged) previous.modes else modes
         val mergedTheme = if (themeUnchanged) previous.terminalTheme else terminalTheme
         val mergedScrollback: List<CmuxSpan>
         val mergedScrollbackRows: Int
         when {
             scrollbackUnchanged -> {
-                mergedScrollback = previous.scrollbackSpans
+                mergedScrollback = prevScrollbackSpans
                 mergedScrollbackRows = previous.scrollbackRows
             }
             scrollbackSpansDelta -> {
                 val kept = scrollbackRows - scrollbackPushed
                 if (scrollbackPushed >= 0 && kept >= 0 && kept <= previous.scrollbackRows) {
                     val offset = previous.scrollbackRows - kept
-                    val shifted = previous.scrollbackSpans
+                    val shifted = prevScrollbackSpans
                         .asSequence()
                         .filter { it.row in offset until previous.scrollbackRows }
                         .map { it.copy(row = it.row - offset) }
                         .toList()
-                    mergedScrollback = shifted + scrollbackSpans
+                    mergedScrollback = shifted + resolvedIncomingScrollback
                     mergedScrollbackRows = scrollbackRows
                 } else {
-                    mergedScrollback = scrollbackSpans
+                    mergedScrollback = resolvedIncomingScrollback
                     mergedScrollbackRows = scrollbackRows
                 }
             }
             else -> {
-                mergedScrollback = scrollbackSpans
+                mergedScrollback = resolvedIncomingScrollback
                 mergedScrollbackRows = scrollbackRows
             }
         }
         val mergedSpans = if (rowSpansDelta) {
             val dirtySet = dirtyRows.toSet()
-            val kept = previous.rowSpans.filterNot { it.row in dirtySet }
-            (kept + rowSpans).sortedWith(compareBy<CmuxSpan> { it.row }.thenBy { it.column })
+            val kept = prevRowSpans.filterNot { it.row in dirtySet }
+            (kept + resolvedIncomingRowSpans).sortedWith(compareBy<CmuxSpan> { it.row }.thenBy { it.column })
         } else {
-            rowSpans
+            resolvedIncomingRowSpans
         }
         val mergedStyles = if (styles.isEmpty() && previous.styles.isNotEmpty()) previous.styles else styles
         return copy(

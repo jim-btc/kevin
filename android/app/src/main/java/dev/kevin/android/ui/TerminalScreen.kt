@@ -709,7 +709,7 @@ private fun buildCmuxRow(
             append(" ".repeat(gap))
             col += gap
         }
-        val st = styleById[span.styleId]
+        val st = span.resolvedStyle ?: styleById[span.styleId]
         val fg = parseHexColor(st?.foreground) ?: defaultFg
         val bg = parseHexColor(st?.background) ?: defaultBg
         val finalFg = if (st?.inverse == true) (if (bg == Color.Transparent) KevinColors.CodeBackground else bg) else fg

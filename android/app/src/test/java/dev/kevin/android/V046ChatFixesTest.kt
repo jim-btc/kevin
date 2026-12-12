@@ -2,6 +2,9 @@ package dev.kevin.android
 
 import dev.kevin.android.model.ChatRowFilter
 import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.CmuxGrid
+import dev.kevin.android.model.CmuxSpan
+import dev.kevin.android.model.CmuxStyle
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
 import dev.kevin.android.viewmodel.KevinViewModel
@@ -101,5 +104,38 @@ class V046ChatFixesTest {
         val remaining = KevinViewModel.reconcilePendingEchoes(echoes, rows, nowMs = now + 2_000L)
         assertEquals(1, remaining.size)
         assertEquals("e2", remaining[0].id)
+    }
+
+    @Test
+    fun cmuxGridDeltaPreservesResolvedSpanColorsWhenProducerRenumbersStyleIds() {
+        val blue = CmuxStyle(id = 1, foreground = "#4A9EFF", bold = true)
+        val spinnerYellow = CmuxStyle(id = 1, foreground = "#FFD166", bold = false)
+
+        val frame1 = CmuxGrid(
+            rows = 4,
+            styles = listOf(blue),
+            rowSpans = listOf(
+                CmuxSpan(row = 0, column = 0, text = "Main.kt", styleId = 1),
+                CmuxSpan(row = 3, column = 0, text = "Working...", styleId = 0),
+            ),
+        ).mergeWith(null)
+
+        // Frame 2 delta only updates row 3, and cmux re-numbers styleId=1 to yellow!
+        val frame2Delta = CmuxGrid(
+            rows = 4,
+            styles = listOf(spinnerYellow),
+            rowSpansDelta = true,
+            dirtyRows = listOf(3),
+            rowSpans = listOf(
+                CmuxSpan(row = 3, column = 0, text = "Thinking...", styleId = 1),
+            ),
+        )
+
+        val merged = frame2Delta.mergeWith(frame1)
+        val row0 = merged.rowSpans.first { it.row == 0 }
+        val row3 = merged.rowSpans.first { it.row == 3 }
+        assertEquals("#4A9EFF", row0.resolvedStyle?.foreground)
+        assertEquals(true, row0.resolvedStyle?.bold)
+        assertEquals("#FFD166", row3.resolvedStyle?.foreground)
     }
 }
