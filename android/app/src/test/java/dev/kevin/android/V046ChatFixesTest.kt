@@ -107,6 +107,38 @@ class V046ChatFixesTest {
     }
 
     @Test
+    fun prunePendingEchoesBySurfaceKeepsActiveSessionsAndDropsClosedOrExpiredOnes() {
+        val now = 100_000L
+        val bySurface = mapOf(
+            "surface-a" to listOf(
+                PendingChatEcho(id = "a1", text = "still queued", sentAtMs = now - 60_000L, minSeqExclusive = 4, isSending = false, isQueued = true),
+            ),
+            "surface-b" to listOf(
+                PendingChatEcho(id = "b1", text = "closed pane msg", sentAtMs = now - 5_000L, minSeqExclusive = 1, isSending = false, isQueued = true),
+            ),
+            "surface-c" to listOf(
+                PendingChatEcho(id = "c1", text = "expired msg", sentAtMs = now - 20 * 60_000L, minSeqExclusive = 1, isSending = false, isQueued = true),
+            ),
+        )
+
+        val pruned = KevinViewModel.prunePendingEchoesBySurface(
+            current = bySurface,
+            activeSurfaceIds = setOf("surface-a", "surface-c"),
+            nowMs = now,
+        )
+        assertEquals(setOf("surface-a"), pruned.keys)
+        assertEquals("a1", pruned["surface-a"]?.single()?.id)
+
+        // Transient empty inventory during reconnect should never wipe pending echoes
+        val preserved = KevinViewModel.prunePendingEchoesBySurface(
+            current = bySurface,
+            activeSurfaceIds = emptySet(),
+            nowMs = now,
+        )
+        assertEquals(bySurface, preserved)
+    }
+
+    @Test
     fun cmuxGridDeltaPreservesResolvedSpanColorsWhenProducerRenumbersStyleIds() {
         val blue = CmuxStyle(id = 1, foreground = "#4A9EFF", bold = true)
         val spinnerYellow = CmuxStyle(id = 1, foreground = "#FFD166", bold = false)

@@ -324,8 +324,8 @@ fun ChatScreen(
     }
 
     // Auto-scroll flush to the bottom anchor on open (instant), when a newer turn arrives, or when sending a message
-    LaunchedEffect(chatState.surfaceId, newestSeq, chatState.pendingEchoes.size, bottomAnchorIndex, timelineItems.isEmpty()) {
-        if (timelineItems.isEmpty() && chatState.pendingEchoes.isEmpty()) {
+    LaunchedEffect(chatState.surfaceId, chatState.isLoading, newestSeq, chatState.pendingEchoes.size, bottomAnchorIndex, timelineItems.isEmpty()) {
+        if ((chatState.isLoading && timelineItems.isEmpty()) || (timelineItems.isEmpty() && chatState.pendingEchoes.isEmpty())) {
             initialScrollSettled = false
             lastAutoScrolledSeq = -1
             lastAutoScrolledEchoCount = 0
