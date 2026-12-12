@@ -101,6 +101,7 @@ import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.ChatSessionState
 import dev.kevin.android.viewmodel.DetailSurface
+import dev.kevin.android.viewmodel.PendingChatEcho
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -274,8 +275,9 @@ fun ChatScreen(
     val timelineItems = remember(chatState.rows) { ChatRowFilter.buildTimeline(chatState.rows) }
     var initialScrollSettled by remember(chatState.surfaceId) { mutableStateOf(false) }
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
+    var lastAutoScrolledEchoCount by remember(chatState.surfaceId) { mutableStateOf(0) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
-    val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) + timelineItems.size
+    val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) + timelineItems.size + chatState.pendingEchoes.size
     var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
 
@@ -321,13 +323,16 @@ fun ChatScreen(
         }
     }
 
-    // Auto-scroll flush to the bottom anchor on open (instant) and when a newer turn arrives — never when loading older turns
-    LaunchedEffect(chatState.surfaceId, newestSeq, bottomAnchorIndex, timelineItems.isEmpty()) {
-        if (timelineItems.isEmpty()) {
+    // Auto-scroll flush to the bottom anchor on open (instant), when a newer turn arrives, or when sending a message
+    LaunchedEffect(chatState.surfaceId, newestSeq, chatState.pendingEchoes.size, bottomAnchorIndex, timelineItems.isEmpty()) {
+        if (timelineItems.isEmpty() && chatState.pendingEchoes.isEmpty()) {
             initialScrollSettled = false
             lastAutoScrolledSeq = -1
+            lastAutoScrolledEchoCount = 0
             return@LaunchedEffect
         }
+        val echoAdded = chatState.pendingEchoes.size > lastAutoScrolledEchoCount
+        lastAutoScrolledEchoCount = chatState.pendingEchoes.size
         if (!initialScrollSettled) {
             listState.scrollToItem(bottomAnchorIndex)
             kotlinx.coroutines.yield()
@@ -336,8 +341,8 @@ fun ChatScreen(
             }
             lastAutoScrolledSeq = newestSeq
             initialScrollSettled = true
-        } else if (newestSeq > lastAutoScrolledSeq) {
-            lastAutoScrolledSeq = newestSeq
+        } else if (newestSeq > lastAutoScrolledSeq || echoAdded) {
+            lastAutoScrolledSeq = maxOf(lastAutoScrolledSeq, newestSeq)
             listState.animateScrollToItem(bottomAnchorIndex)
         }
     }
@@ -484,6 +489,13 @@ fun ChatScreen(
                                     is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                                     is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
                                 }
+                            }
+
+                            items(chatState.pendingEchoes, key = { it.id }) { echo ->
+                                PendingEchoRow(
+                                    echo = echo,
+                                    agentWorking = agent?.status == AgentStatus.WORKING,
+                                )
                             }
 
                             item(key = "bottom-anchor") {
@@ -757,6 +769,90 @@ private fun resolveDisplayFileName(context: Context, uri: Uri): String {
  * Asymmetric bordered charcoal user prompt bubble (`#18191D` fill + `#2A2D34` border,
  * smaller bottom-trailing accent radius) with crisp emerald `❯` prompt.
  */
+@Composable
+private fun PendingEchoRow(
+    echo: PendingChatEcho,
+    agentWorking: Boolean,
+) {
+    val bubbleShape = RoundedCornerShape(
+        topStart = 18.dp,
+        topEnd = 18.dp,
+        bottomStart = 18.dp,
+        bottomEnd = 5.dp,
+    )
+    val isQueuedNow = !echo.isSending && (echo.isQueued || agentWorking)
+    val statusText = when {
+        echo.isSending -> "Sending…"
+        isQueuedNow -> "Queued — agent will read next"
+        else -> "Sent"
+    }
+    val statusColor = when {
+        echo.isSending -> KevinColors.TextMuted
+        isQueuedNow -> ChatVisualPalette.AmberInk
+        else -> ChatVisualPalette.Emerald
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 36.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Surface(
+            color = ChatVisualPalette.UserBubbleFill.copy(alpha = 0.85f),
+            shape = bubbleShape,
+            border = BorderStroke(
+                1.dp,
+                if (isQueuedNow) ChatVisualPalette.AmberInk.copy(alpha = 0.45f)
+                else ChatVisualPalette.Emerald.copy(alpha = 0.45f),
+            ),
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 9.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    text = "❯",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = statusColor,
+                )
+                Column(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = echo.text,
+                            style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                            color = ChatVisualPalette.TextPrimary.copy(alpha = 0.92f),
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (echo.isSending) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = statusColor,
+                            )
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColor,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun UserPromptRow(
     item: ChatTimelineItem.UserMessage,

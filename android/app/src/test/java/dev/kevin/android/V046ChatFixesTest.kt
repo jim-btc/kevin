@@ -1,0 +1,105 @@
+package dev.kevin.android
+
+import dev.kevin.android.model.ChatRowFilter
+import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.ProjectedTranscriptRow
+import dev.kevin.android.model.ToolSummaryWire
+import dev.kevin.android.viewmodel.KevinViewModel
+import dev.kevin.android.viewmodel.PendingChatEcho
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class V046ChatFixesTest {
+
+    @Test
+    fun backgroundTaskCompletionFoldsIntoAdjacentToolGroupInsteadOfChatProse() {
+        val rows = listOf(
+            ProjectedTranscriptRow(
+                seq = 1,
+                role = "assistant",
+                tools = listOf(ToolSummaryWire(name = "run_command", summary = "python3 build.py")),
+            ),
+            ProjectedTranscriptRow(
+                seq = 2,
+                role = "system",
+                type = "system_message",
+                text = """
+                    Task id "9e89c91f-c7a0-42be-91a7-7598be17c43c/task-2413" finished with result:
+                    Duration: 17s
+                    Command exited with code 0.
+
+                    Command output:
+                    {"status": "ok"}
+
+                    Log: file:///Users/dev/.gemini/brain/abc/.system_generated/tasks/task-2413.log
+                """.trimIndent(),
+            ),
+            ProjectedTranscriptRow(
+                seq = 3,
+                role = "assistant",
+                tools = listOf(ToolSummaryWire(name = "read_file", summary = "output.json")),
+            ),
+            ProjectedTranscriptRow(
+                seq = 4,
+                role = "assistant",
+                text = "Build finished cleanly.",
+            ),
+        )
+
+        val timeline = ChatRowFilter.buildTimeline(rows)
+        assertEquals(2, timeline.size)
+        val group = timeline[0] as ChatTimelineItem.ToolGroup
+        assertEquals(3, group.entries.size)
+        assertEquals("Background task", group.entries[1].name)
+        assertEquals("exit 0 · 17s", group.entries[1].summary)
+        assertTrue(group.entries[1].isResult)
+
+        val reply = timeline[1] as ChatTimelineItem.AssistantMessage
+        assertEquals("Build finished cleanly.", reply.text)
+    }
+
+    @Test
+    fun internalQuotaAndSwarmSystemMessagesAreSuppressed() {
+        val rows = listOf(
+            ProjectedTranscriptRow(
+                seq = 1,
+                role = "system",
+                type = "system",
+                text = "<SYSTEM_MESSAGE>\n[quota] model gemini-4 is low on quota (17% remaining)\n</SYSTEM_MESSAGE>",
+            ),
+            ProjectedTranscriptRow(
+                seq = 2,
+                role = "system",
+                type = "system",
+                text = "[Message] timestamp=2026-12-12T05:00:00Z sender=system priority=HIGH content=[swarm] new board message #8",
+            ),
+            ProjectedTranscriptRow(
+                seq = 3,
+                role = "assistant",
+                text = "Ready to proceed.",
+            ),
+        )
+
+        val timeline = ChatRowFilter.buildTimeline(rows)
+        assertEquals(1, timeline.size)
+        assertEquals("Ready to proceed.", (timeline[0] as ChatTimelineItem.AssistantMessage).text)
+    }
+
+    @Test
+    fun reconcilePendingEchoesDropsConfirmedMessagesAndKeepsQueuedOnes() {
+        val now = 10_000L
+        val echoes = listOf(
+            PendingChatEcho(id = "e1", text = "first message", sentAtMs = now, minSeqExclusive = 5, isSending = false),
+            PendingChatEcho(id = "e2", text = "queued follow up", sentAtMs = now, minSeqExclusive = 5, isSending = false, isQueued = true),
+        )
+        val rows = listOf(
+            ProjectedTranscriptRow(seq = 5, role = "assistant", text = "Working..."),
+            ProjectedTranscriptRow(seq = 6, role = "user", text = "first   message"),
+        )
+
+        val remaining = KevinViewModel.reconcilePendingEchoes(echoes, rows, nowMs = now + 2_000L)
+        assertEquals(1, remaining.size)
+        assertEquals("e2", remaining[0].id)
+    }
+}

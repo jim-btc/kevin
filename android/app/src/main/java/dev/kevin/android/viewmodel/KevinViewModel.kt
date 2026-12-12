@@ -77,10 +77,20 @@ enum class DetailSurface {
     DIFFS,
 }
 
+data class PendingChatEcho(
+    val id: String,
+    val text: String,
+    val sentAtMs: Long,
+    val minSeqExclusive: Int = -1,
+    val isSending: Boolean = true,
+    val isQueued: Boolean = false,
+)
+
 data class ChatSessionState(
     val surfaceId: String = "",
     val transcriptPath: String? = null,
     val rows: List<ProjectedTranscriptRow> = emptyList(),
+    val pendingEchoes: List<PendingChatEcho> = emptyList(),
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
     val hasMoreOlder: Boolean = false,
@@ -574,7 +584,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                             val existingSeqs = cur.rows.map { it.seq }.toHashSet()
                             cur.rows + update.rows.filterNot { it.seq in existingSeqs }
                         }
-                        _chatState.value = cur.copy(rows = mergedRows)
+                        val remainingEchoes = reconcilePendingEchoes(cur.pendingEchoes, mergedRows)
+                        _chatState.value = cur.copy(
+                            rows = mergedRows,
+                            pendingEchoes = remainingEchoes,
+                        )
                     }
                 }
             }
@@ -1197,6 +1211,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 surfaceId = surfaceId,
                 transcriptPath = retainedPath,
                 rows = if (prevChat.surfaceId == surfaceId) prevChat.rows else emptyList(),
+                pendingEchoes = if (prevChat.surfaceId == surfaceId) prevChat.pendingEchoes else emptyList(),
                 isLoading = prevChat.surfaceId != surfaceId || prevChat.rows.isEmpty(),
                 isRefreshing = prevChat.surfaceId == surfaceId && prevChat.rows.isNotEmpty(),
             )
@@ -1262,10 +1277,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { tail ->
                     if (_selectedSurfaceId.value != surfaceId) return@onSuccess
                     val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                    val remainingEchoes = reconcilePendingEchoes(_chatState.value.pendingEchoes, tail.rows)
                     _chatState.value = ChatSessionState(
                         surfaceId = surfaceId,
                         transcriptPath = path,
                         rows = tail.rows,
+                        pendingEchoes = remainingEchoes,
                         isLoading = false,
                         isRefreshing = false,
                         hasMoreOlder = oldestSeq > 0,
@@ -1342,10 +1359,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     runCatching { kClient.subscribeChat(path, limit = limit) }
                         .onSuccess { tail ->
                             val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                            val remainingEchoes = reconcilePendingEchoes(_chatState.value.pendingEchoes, tail.rows)
                             _chatState.value = _chatState.value.copy(
                                 surfaceId = surfaceId,
                                 transcriptPath = path,
                                 rows = tail.rows,
+                                pendingEchoes = remainingEchoes,
                                 hasMoreOlder = oldestSeq > 0,
                                 error = null,
                             )
@@ -1397,17 +1416,70 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             else -> trimmed
         }
         if (finalMessage.isEmpty()) return
+        val echoId = "echo-${UUID.randomUUID()}"
+        val agentWorking = agents.value.firstOrNull { it.surfaceId == surfaceId }?.status == AgentStatus.WORKING
+        val curBefore = _chatState.value
+        val echo = PendingChatEcho(
+            id = echoId,
+            text = finalMessage,
+            sentAtMs = System.currentTimeMillis(),
+            minSeqExclusive = if (curBefore.surfaceId == surfaceId) (curBefore.rows.lastOrNull()?.seq ?: -1) else -1,
+            isSending = true,
+            isQueued = agentWorking,
+        )
+        if (curBefore.surfaceId == surfaceId) {
+            _chatState.value = curBefore.copy(
+                pendingEchoes = curBefore.pendingEchoes + echo,
+                isSending = true,
+            )
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _chatState.value = _chatState.value.copy(isSending = true)
             runCatching { cmux?.sendChatMessage(surfaceId, finalMessage) }
                 .onSuccess {
-                    _chatState.value = _chatState.value.copy(isSending = false)
+                    val after = _chatState.value
+                    if (after.surfaceId == surfaceId) {
+                        val updatedEchoes = after.pendingEchoes.map {
+                            if (it.id == echoId) it.copy(isSending = false) else it
+                        }
+                        _chatState.value = after.copy(
+                            pendingEchoes = reconcilePendingEchoes(updatedEchoes, after.rows),
+                            isSending = false,
+                        )
+                    } else {
+                        _chatState.value = after.copy(isSending = false)
+                    }
                     if (remotePath != null) {
                         clearPendingAttachment()
                     }
+                    // Gently reconcile transcript tail in case kevind didn't push an immediate delta
+                    launch {
+                        delay(1_200L)
+                        val cur = _chatState.value
+                        if (_selectedSurfaceId.value != surfaceId || cur.surfaceId != surfaceId) return@launch
+                        if (cur.pendingEchoes.none { it.id == echoId }) return@launch
+                        val path = cur.transcriptPath ?: return@launch
+                        val kClient = kevind ?: return@launch
+                        if (!kClient.connected.value) return@launch
+                        runCatching { kClient.subscribeChat(path, limit = maxOf(200, cur.rows.size)) }
+                            .onSuccess { tail ->
+                                val latest = _chatState.value
+                                if (latest.surfaceId == surfaceId) {
+                                    val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                                    _chatState.value = latest.copy(
+                                        rows = tail.rows,
+                                        pendingEchoes = reconcilePendingEchoes(latest.pendingEchoes, tail.rows),
+                                        hasMoreOlder = oldestSeq > 0,
+                                    )
+                                }
+                            }
+                    }
                 }
                 .onFailure { err ->
-                    _chatState.value = _chatState.value.copy(isSending = false)
+                    val after = _chatState.value
+                    _chatState.value = after.copy(
+                        pendingEchoes = after.pendingEchoes.filterNot { it.id == echoId },
+                        isSending = false,
+                    )
                     showToast(err.message ?: "Failed to send message")
                 }
         }
@@ -2236,6 +2308,32 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         ): String? {
             val entry = cache[agent.surfaceId] ?: return null
             return if (entry.key == transcriptCacheKey(agent)) entry.path else null
+        }
+
+        private const val PENDING_ECHO_TTL_MS = 5 * 60_000L
+
+        private fun normalizeEchoText(text: String): String =
+            dev.kevin.android.model.ChatRowFilter.stripInternalScaffolding(text)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+
+        fun reconcilePendingEchoes(
+            echoes: List<PendingChatEcho>,
+            rows: List<ProjectedTranscriptRow>,
+            nowMs: Long = System.currentTimeMillis(),
+        ): List<PendingChatEcho> {
+            if (echoes.isEmpty()) return emptyList()
+            val userRows = rows.filter {
+                it.role.equals("user", ignoreCase = true) || it.type.equals("USER_INPUT", ignoreCase = true)
+            }
+            return echoes.filterNot { echo ->
+                if (nowMs - echo.sentAtMs > PENDING_ECHO_TTL_MS) return@filterNot true
+                val target = normalizeEchoText(echo.text)
+                if (target.isEmpty()) return@filterNot true
+                userRows.any { row ->
+                    row.seq > echo.minSeqExclusive && normalizeEchoText(row.text) == target
+                }
+            }
         }
     }
 }

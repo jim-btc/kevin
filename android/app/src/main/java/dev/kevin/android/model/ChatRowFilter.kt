@@ -195,6 +195,83 @@ object ChatRowFilter {
     private val WRITE_TOOL_NAMES = setOf("write", "write_file", "write_to_file")
     private const val WRITE_PREVIEW_MAX_LINES = 40
 
+    private val SYSTEM_MESSAGE_TAG_REGEX = Regex("""</?SYSTEM_MESSAGE>""", RegexOption.IGNORE_CASE)
+    private val MESSAGE_ENVELOPE_REGEX = Regex(
+        """^\s*\[Message]\s+timestamp=\S+\s+sender=\S+\s+priority=\S+\s+content=([\s\S]*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TASK_FINISHED_REGEX = Regex(
+        """^Task id "[^"]+" (finished|was canceled) with result:""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TASK_RUNNING_REGEX = Regex(
+        """^Background command is still running after ([^:\n]+):""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TASK_DURATION_REGEX = Regex("""^Duration:\s*([^\n]+)""", RegexOption.MULTILINE)
+    private val TASK_EXIT_REGEX = Regex("""^Command exited with code\s+(-?\d+)\.?""", RegexOption.MULTILINE)
+
+    private fun unwrapSystemEnvelope(text: String): String {
+        val noTags = SYSTEM_MESSAGE_TAG_REGEX.replace(text, "").trim()
+        val m = MESSAGE_ENVELOPE_REGEX.matchEntire(noTags) ?: return noTags
+        return m.groupValues[1].trim()
+    }
+
+    internal fun isInternalSystemNoise(text: String): Boolean {
+        val unwrapped = unwrapSystemEnvelope(text)
+        if (unwrapped.isBlank()) return false
+        return unwrapped.startsWith("[quota] model ", ignoreCase = true) ||
+            unwrapped.startsWith("[board] the latest message is #", ignoreCase = true) ||
+            unwrapped.startsWith("[swarm] new board message #", ignoreCase = true) ||
+            unwrapped.startsWith("The following is a <SYSTEM_MESSAGE> not actually sent by the user", ignoreCase = true)
+    }
+
+    /**
+     * Recognizes Antigravity / agent CLI background-task completion & heartbeat notifications
+     * (e.g. `Task id "..." finished with result: ...`) so they fold cleanly into collapsed
+     * tool groups instead of flooding the main chat conversation with raw stdout/log paths.
+     */
+    internal fun parseBackgroundTaskNotification(text: String): ToolActivityEntry? {
+        val unwrapped = unwrapSystemEnvelope(text)
+        if (unwrapped.isBlank()) return null
+
+        val finishMatch = TASK_FINISHED_REGEX.find(unwrapped)
+        if (finishMatch != null) {
+            val action = finishMatch.groupValues[1].lowercase()
+            val exitCode = TASK_EXIT_REGEX.find(unwrapped)?.groupValues?.get(1)
+            val duration = TASK_DURATION_REGEX.find(unwrapped)?.groupValues?.get(1)?.trim()
+            val parts = buildList {
+                if (action.contains("cancel")) {
+                    add("canceled")
+                } else if (exitCode != null) {
+                    add("exit $exitCode")
+                } else {
+                    add("finished")
+                }
+                if (!duration.isNullOrBlank()) add(duration)
+            }
+            return ToolActivityEntry(
+                name = "Background task",
+                summary = parts.joinToString(" · "),
+                detail = unwrapped,
+                isResult = true,
+            )
+        }
+
+        val runningMatch = TASK_RUNNING_REGEX.find(unwrapped)
+        if (runningMatch != null) {
+            val elapsed = runningMatch.groupValues[1].trim()
+            return ToolActivityEntry(
+                name = "Background task",
+                summary = "Still running ($elapsed)",
+                detail = unwrapped,
+                isResult = true,
+            )
+        }
+
+        return null
+    }
+
     fun stripInternalScaffolding(text: String): String {
         if (text.isBlank()) return ""
         var cleaned = text
@@ -213,9 +290,10 @@ object ChatRowFilter {
         if (isCompactionRow(row)) return true
 
         val cleanText = stripInternalScaffolding(row.text)
-        val hasText = cleanText.isNotBlank()
         val hasTools = row.tools.isNotEmpty()
         val hasImages = row.images.isNotEmpty()
+        if (!hasTools && !hasImages && isInternalSystemNoise(cleanText)) return false
+        val hasText = cleanText.isNotBlank()
         if (!hasText && !hasTools && !hasImages) return false
 
         if (row.role.equals("system", ignoreCase = true) && !isErrorRow(row)) {
@@ -339,6 +417,16 @@ object ChatRowFilter {
                     )
                 }
                 continue
+            }
+
+            // 2b. Antigravity / agent background-task completion & heartbeat notifications
+            // Fold cleanly into adjacent ToolGroup instead of dumping raw stdout/log paths in chat prose.
+            if (row.tools.isEmpty()) {
+                val bgTaskEntry = parseBackgroundTaskNotification(cleanText)
+                if (bgTaskEntry != null) {
+                    addToolEntry(row.seq, bgTaskEntry)
+                    continue
+                }
             }
 
             // 3. Human user turn
