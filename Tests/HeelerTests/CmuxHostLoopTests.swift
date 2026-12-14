@@ -206,6 +206,9 @@ import Testing
         #expect(program.contains("was_policy_set = attachment.policy_set"))
         #expect(program.contains("if not was_policy_set:"))
         #expect(program.contains("attachment.mismatch_nudges"))
+        #expect(program.contains("attachment.nudge_deadline = max(attachment.nudge_deadline, attachment.nudge_restore_at + 0.5)"))
+        #expect(program.contains("and got_cols == want_cols"))
+        #expect(program.contains("and target[1] != prev_size[1]"))
     }
 
     @Test func hostLoopNormalizesSpinnerTitlesAndTracksLiveProgramStatusAndOmpOutput() {
@@ -214,6 +217,8 @@ import Testing
         #expect(program.contains("def title_has_spinner("))
         #expect(program.contains("def note_program_status_event("))
         #expect(program.contains("def track_omp_output_working("))
+        #expect(program.contains(#""codex", "claude""#))
+        #expect(program.contains(#"OUTPUT_ACTIVITY_PROGRAMS = OMP_PROGRAMS | frozenset({"codex"})"#))
     }
 
     @Test func readerReassemblesScrollbackAppendDeltaAndWindowShrink() throws {

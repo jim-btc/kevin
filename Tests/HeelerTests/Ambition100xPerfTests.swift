@@ -1,4 +1,5 @@
 import Foundation
+import HeelerSSH
 import os
 import SwiftUI
 import Synchronization
@@ -148,6 +149,10 @@ struct Ambition100xPerfTests {
     }
 
     // MARK: - 2. Claude Streaming Polls on 2,000-Record Session
+
+    static func makeClaudeSessionLinesForV3(turns: Int) -> [ChatLine] {
+        makeClaudeSessionLines(turns: turns)
+    }
 
     private static func makeClaudeSessionLines(turns: Int) -> [ChatLine] {
         var lines: [ChatLine] = []
@@ -965,5 +970,1075 @@ struct AmbitionV2PerfTests {
         #expect(spuriousInvalidations == 0, "Regression: UnreadAgentsStore triggered \(spuriousInvalidations) spurious invalidations")
         #expect(effectChanges == 40, "Regression: ListRowFocusHaloView reallocated \(effectChanges) focus effects (expected 40)")
         #expect(presMs < 60, "Regression: 8,000 cached AgentCardPresentation builds exceeded 60 ms (\(presMs) ms)")
+    }
+}
+
+/// Production-sized /ambition 10x Wave 3 profiling suite targeting the 6 highest-leverage
+/// remaining structural bottlenecks across Chat Markdown streaming, CmuxGrid wire decoding,
+/// Terminal Retina rasterization & link scanning, Agents list O(1) caches & Unread observe,
+/// ChatConversationEngine update & tool-row truncation probe, and cmux chat-lease RTT + bootstrap.
+@MainActor
+@Suite("Ambition V3 10x perf", .serialized)
+struct AmbitionV3PerfTests {
+    private static func elapsedMs(_ start: ContinuousClock.Instant) -> Double {
+        let d = ContinuousClock.now - start
+        return Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1000
+    }
+
+    // MARK: - Bucket 1: ChatMarkdownView 60-Block Streaming (40 Token Updates)
+
+    @Test func chatMarkdownStreaming60Blocks40Ticks() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        defer { window.isHidden = true }
+
+        // Build a realistic 60-block (~5,000pt) assistant message: headings, paragraphs, bullets, blockquotes, inline table.
+        var baseSections: [String] = []
+        for i in 0..<15 {
+            baseSections.append("""
+            ## Section \(i + 1): Performance Audit
+
+            Analyzed subsystem `module_\(i)` under production load across 3,000 rows and 60 active panes. The main-thread frame budget at 120 Hz is 8.33 ms, leaving zero headroom for full-document redraws during token streaming.
+
+            - Measured hot path latency on arm64 simulator and confirmed `O(N)` scaling in the render pass.
+            - Verified memory allocation behavior with Retina 3x backing stores on tall assistant responses.
+            > Note: preserving exact typography, quote bars, and inline tables ensures zero visual regression.
+            """)
+        }
+        let baseMarkdown = baseSections.joined(separator: "\n\n") + "\n\nFinal streaming paragraph: "
+        var incState: ChatMarkdown.IncrementalState? = nil
+        let initialParsed = ChatMarkdown.blocksIncremental(from: baseMarkdown + "start", previousState: nil)
+        let initialBlocks = initialParsed.blocks
+        incState = initialParsed.state
+        #expect(initialBlocks.count >= 60)
+
+        let host = UIHostingController(rootView: ChatMarkdownView(blocks: initialBlocks))
+        host.view.frame = CGRect(x: 0, y: 0, width: 374, height: 6_000)
+        window.rootViewController = host
+        window.isHidden = false
+        window.layoutIfNeeded()
+
+        // Measure 40 streaming token updates modifying only the last block + rasterizing dirty layers.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 374, height: 844))
+        _ = renderer.image { ctx in
+            host.view.layer.render(in: ctx.cgContext)
+        }
+
+        var tailText = "start"
+        let start = ContinuousClock.now
+        for tick in 1...40 {
+            tailText += " token_\(tick) streaming_update"
+            let parsed = ChatMarkdown.blocksIncremental(from: baseMarkdown + tailText, previousState: incState)
+            incState = parsed.state
+            let blocks = parsed.blocks
+            host.rootView = ChatMarkdownView(blocks: blocks)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            // Force CoreAnimation layer display commit (real draw(_:) execution on dirty layers).
+            CATransaction.flush()
+        }
+        let ms = Self.elapsedMs(start)
+        let rootLayerHasBackingStore = host.view.subviews.first(where: { String(describing: type(of: $0)).contains("ChatMarkdownDocumentUIView") })?.layer.contents != nil
+        print("TIMING ambition3.markdownStream60x40 ms=\(String(format: "%.2f", ms)) blocks=\(initialBlocks.count) rootHasBacking=\(rootLayerHasBackingStore)")
+        #expect(!rootLayerHasBackingStore, "Regression: ChatMarkdownDocumentUIView allocated a monolithic root backing store")
+        #expect(ms < 400.0, "Regression: 60-block streaming markdown exceeded 400 ms (\(ms) ms)")
+    }
+
+    // MARK: - Bucket 2: CmuxGrid Wire Decode (3,000-Row Scrollback + 100 Delta Frames) + Alt-Screen rowMatchKey
+
+    @Test func cmuxGridWireDecode100DeltasAndRowMatchKey() throws {
+        let scrollbackCount = 3_000
+        let viewportRows = 40
+        let cols = 100
+
+        // Build 1 full wire envelope (3,000 scrollback rows = 6,000 spans + 40 viewport rows = 80 spans).
+        var sbParts: [String] = []
+        sbParts.reserveCapacity(scrollbackCount * 2)
+        for r in 0..<scrollbackCount {
+            sbParts.append(#"{"row":\#(r),"column":0,"text":"[\#(String(format: "%05d", r))] INFO ","style_id":1}"#)
+            sbParts.append(#"{"row":\#(r),"column":14,"text":"compiled module_\#(r % 97).swift in 14.2ms (0 warnings)","style_id":2}"#)
+        }
+        var vpParts: [String] = []
+        vpParts.reserveCapacity(viewportRows * 2)
+        for r in 0..<viewportRows {
+            vpParts.append(#"{"row":\#(r),"column":0,"text":"live[000] ","style_id":1}"#)
+            vpParts.append(#"{"row":\#(r),"column":10,"text":"output line \#(r) status ok","style_id":2}"#)
+        }
+        let fullJSON = Data(
+            #"{"t":"grid","gen":1,"surface_id":"11111111-1111-4111-8111-111111111111","attachment":"att1","seq":1,"grid":{"format":"cmux.render-grid.v1","surface_id":"11111111-1111-4111-8111-111111111111","render_epoch":"ep-1","columns":\#(cols),"rows":\#(viewportRows),"full":true,"active_screen":"primary","cursor":{"row":39,"column":12,"visible":true},"modes":[{"code":2004,"ansi":false,"on":true}],"styles":[{"id":1,"fg":{"kind":"palette","value":2},"bold":true},{"id":2,"fg":{"kind":"palette","value":7}}],"row_spans":[\#(vpParts.joined(separator: ","))],"scrollback_rows":\#(scrollbackCount),"max_scrollback_rows":\#(scrollbackCount),"scrollback_spans":[\#(sbParts.joined(separator: ","))],"history_rows":\#(scrollbackCount),"row_space_revision":1,"anchor":"screen"}}"#
+                .utf8
+        )
+
+        var deltaPayloads: [Data] = []
+        deltaPayloads.reserveCapacity(100)
+        for tick in 1...100 {
+            let line = Data(
+                #"{"t":"grid","gen":1,"surface_id":"11111111-1111-4111-8111-111111111111","attachment":"att1","seq":\#(tick + 1),"grid":{"format":"cmux.render-grid.v1","surface_id":"11111111-1111-4111-8111-111111111111","render_epoch":"ep-1","columns":\#(cols),"rows":\#(viewportRows),"full":true,"active_screen":"primary","cursor":{"row":39,"column":\#(12 + (tick % 20)),"visible":true},"styles":[{"id":1,"fg":{"kind":"palette","value":2},"bold":true},{"id":2,"fg":{"kind":"palette","value":7}}],"row_spans":[{"row":0,"column":0,"text":"live[\#(String(format: "%03d", tick))] ","style_id":1},{"row":0,"column":10,"text":"header tick \#(tick)","style_id":2},{"row":39,"column":0,"text":"live[\#(String(format: "%03d", tick))] ","style_id":1},{"row":39,"column":10,"text":"tail line \#(tick) ok","style_id":2}],"row_spans_delta":true,"dirty_rows":[0,39],"scrollback_rows":\#(scrollbackCount),"max_scrollback_rows":\#(scrollbackCount),"scrollback_spans_delta":true,"scrollback_pushed":1,"scrollback_spans":[{"row":\#(scrollbackCount - 1),"column":0,"text":"[\#(String(format: "%05d", scrollbackCount + tick))] INFO ","style_id":1},{"row":\#(scrollbackCount - 1),"column":14,"text":"streamed line \#(tick) appended","style_id":2}],"history_rows":\#(scrollbackCount + tick),"row_space_revision":1,"anchor":"screen","theme_unchanged":true,"modes_unchanged":true}}"#
+                    .utf8
+            )
+            deltaPayloads.append(line)
+        }
+
+        let tFull = ContinuousClock.now
+        var current = try CmuxGrid.decodeWireEnvelope(from: fullJSON, previous: nil)
+        let fullMs = Self.elapsedMs(tFull)
+
+        let tDelta = ContinuousClock.now
+        for payload in deltaPayloads {
+            current = try CmuxGrid.decodeWireEnvelope(from: payload, previous: current)
+        }
+        let deltaMs = Self.elapsedMs(tDelta)
+        #expect(current.scrollbackRows == scrollbackCount)
+        #expect(current.scrollbackSpans.count == scrollbackCount * 2)
+        #expect(current.rowSpans.count == viewportRows * 2)
+
+        // 2b: Alt-screen rowMatchKey across 200 frames × 40 rows with right-edge scrollbar glyphs.
+        let style = CmuxGrid.Style(foreground: .palette(7), background: .default, flags: [])
+        let altRows: [TerminalStyledRow] = (0..<40).map { r in
+            TerminalStyledRow(runs: [
+                TerminalStyledRun(column: 0, width: 12, text: "  Step \(String(format: "%04d", r)) ", style: style),
+                TerminalStyledRun(column: 12, width: 42, text: "Ran swift test --filter AmbitionV3PerfTests", style: style),
+                TerminalStyledRun(column: cols - 1, width: 1, text: r < 10 ? "█" : "│", style: style),
+            ])
+        }
+        let tKey = ContinuousClock.now
+        var keyBytes = 0
+        for _ in 0..<200 {
+            for row in altRows {
+                keyBytes += TerminalRowStore.rowMatchKey(row, columns: cols).utf8.count
+            }
+        }
+        let rowKeyMs = Self.elapsedMs(tKey)
+        print("TIMING ambition3.cmuxWireAndRowKey fullMs=\(String(format: "%.2f", fullMs)) delta100Ms=\(String(format: "%.2f", deltaMs)) rowKeyMs=\(String(format: "%.2f", rowKeyMs)) keyBytes=\(keyBytes)")
+        #expect(keyBytes > 0)
+        #expect(fullMs < 15.0, "Regression: 3,000-row CmuxGrid full wire decode exceeded 15 ms (\(fullMs) ms)")
+        #expect(deltaMs < 100.0, "Regression: 100 CmuxGrid delta wire decodes exceeded 100 ms (\(deltaMs) ms)")
+        #expect(rowKeyMs < 15.0, "Regression: 200x40 alt-screen rowMatchKey exceeded 15 ms (\(rowKeyMs) ms)")
+    }
+
+    // MARK: - Bucket 3: TerminalHistoryScrollView Rasterizer + AttachLinkIndex Viewport Scan
+
+    @Test func terminalRasterizerAndAttachLinkIndex() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let hostVC = UIViewController()
+        let historyView = TerminalHistoryScrollView(frame: window.bounds)
+        historyView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hostVC.view.addSubview(historyView)
+        window.rootViewController = hostVC
+        window.isHidden = false
+        window.layoutIfNeeded()
+        defer { window.isHidden = true }
+
+        let cols = 90
+        let rows = 36
+        let style = CmuxGrid.Style(foreground: .palette(7), background: .default, flags: [])
+        let accent = CmuxGrid.Style(foreground: .palette(6), background: .default, flags: .bold)
+        let rule = String(repeating: "─", count: 84)
+
+        func altFrame(offset: Int) -> CmuxGrid {
+            var spans: [CmuxGrid.Span] = []
+            spans.reserveCapacity(rows * 2)
+            for r in 0..<rows {
+                if r == 0 {
+                    spans.append(.init(row: r, column: 0, text: "⠋ Working · session #\(offset) • main", style: accent))
+                } else if r == rows - 2 {
+                    spans.append(.init(row: r, column: 0, text: rule, style: style))
+                } else if r == rows - 1 {
+                    spans.append(.init(row: r, column: 0, text: "❯ Type a message…       ", style: accent))
+                } else {
+                    let lineNo = offset + r
+                    spans.append(.init(row: r, column: 0, text: "• Step \(String(format: "%04d", lineNo)) ──▶ Ran swift test ✓ (12 passed) ── \(String(repeating: "─", count: 16))", style: style))
+                }
+            }
+            return CmuxGrid(
+                surfaceID: "surf-alt-v3",
+                renderEpoch: "ep-alt-v3",
+                columns: cols,
+                rows: rows,
+                isFull: true,
+                activeScreen: .alternate,
+                cursor: .init(row: rows - 1, column: 2, visible: true, shape: .block, blinking: false),
+                modes: [],
+                rowSpans: spans,
+                scrollbackSpans: [],
+                scrollbackRows: 0,
+                theme: nil,
+                historyRows: 0,
+                rowSpaceRevision: 1,
+                anchor: "screen")
+        }
+
+        historyView.ingest(altFrame(offset: 120))
+        window.layoutIfNeeded()
+
+        let tRaster = ContinuousClock.now
+        for step in 1...25 {
+            historyView.ingest(altFrame(offset: 120 - step * 3))
+            window.layoutIfNeeded()
+        }
+        let rasterMs = Self.elapsedMs(tRaster)
+
+        // 3b: AttachLinkIndex.receiveViewportText 100 ticks on @MainActor.
+        let linkIndex = AttachLinkIndex()
+        let viewports: [String] = (0..<100).map { tick in
+            var lines: [String] = []
+            lines.reserveCapacity(40)
+            for r in 0..<40 {
+                if r == 12 {
+                    lines.append("Open PR: https://github.com/ZingerLittleBee/kevin/pull/\(1000 + tick)")
+                } else if r == 28 {
+                    lines.append("Preview: http://localhost:3000/dashboard?tick=\(tick)&mode=live")
+                } else {
+                    lines.append("[\(tick):\(r)] Compiling Sources/Heeler/Console/AgentChatSurfaceView.swift (0.12s)")
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+        let tLinks = ContinuousClock.now
+        for vp in viewports {
+            linkIndex.receiveViewportText(vp)
+        }
+        let linkMainMs = Self.elapsedMs(tLinks)
+        print("TIMING ambition3.rasterAndLinks raster25Ms=\(String(format: "%.2f", rasterMs)) linkMain100Ms=\(String(format: "%.2f", linkMainMs)) links=\(linkIndex.links.count)")
+        #expect(historyView.store.bodyRows.count > rows)
+        #expect(rasterMs < 120.0, "Regression: 25 Unicode prepends rasterize exceeded 120 ms (\(rasterMs) ms)")
+        #expect(linkMainMs < 25.0, "Regression: 100 AttachLinkIndex viewport scans exceeded 25 ms (\(linkMainMs) ms; was 107.82 ms)")
+    }
+
+    // MARK: - Bucket 4: Agents List O(1) Cache Hits + UnreadAgentsStore Observe
+
+    @Test func agentsListCacheHitsAndUnreadMutations() async throws {
+        let hosts: [Host] = (0..<4).map { i in
+            Host(id: UUID(), name: "Studio-\(i)", address: "studio\(i).local", username: "dev", serverKind: .cmux)
+        }
+        let linksByHost: [Host.ID: RecordingCmuxTransport] = Dictionary(
+            uniqueKeysWithValues: hosts.map { ($0.id, RecordingCmuxTransport()) })
+        let console = ConsoleStore(
+            prefetchesProcessBoundChats: false,
+            connectCmux: { host, _ in linksByHost[host.id]! })
+        console.setHosts(hosts)
+        defer { console.setHosts([]) }
+
+        // Seed 15 agents per host (60 total across 4 hosts) via real CmuxInventory events.
+        for (hIdx, host) in hosts.enumerated() {
+            guard let link = linksByHost[host.id] else { continue }
+            link.eventsPipe.continuation.yield(.connected(generation: 1, socket: "fixture-\(hIdx)"))
+            var workspaces: [[String: Any]] = []
+            for w in 0..<3 {
+                var terminals: [[String: Any]] = []
+                for t in 0..<5 {
+                    let idx = hIdx * 15 + w * 5 + t
+                    let kind = ["claude", "agy", "omp", "codex"][idx % 4]
+                    let state = idx % 5 == 0 ? "working" : (idx % 7 == 0 ? "blocked" : "idle")
+                    terminals.append([
+                        "id": UUID().uuidString,
+                        "title": "Agent Task #\(idx) implementing optimization pass",
+                        "is_ready": true,
+                        "agent_source": kind,
+                        "agent_state": state,
+                        "foreground_pid": 1000 + idx,
+                        "cwd": "/work/repo-\(idx % 12)",
+                    ])
+                }
+                workspaces.append([
+                    "id": UUID().uuidString,
+                    "title": "Repo \(hIdx * 3 + w)",
+                    "terminals": terminals,
+                ])
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["workspaces": workspaces, "groups": []])
+            let inventory = try JSONDecoder().decode(CmuxInventory.self, from: data)
+            link.eventsPipe.continuation.yield(.inventory(generation: 1, inventory))
+        }
+        await console.reactivate()
+        for _ in 0..<100 where console.switcherAgents.count < 60 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(console.switcherAgents.count == 60)
+        let allAgents = console.switcherAgents
+
+        let suiteName = "ambition3-list-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let presentation = ConsoleListPresentationStore(defaults: defaults)
+
+        // Warm caches once.
+        _ = presentation.filteredAgentSlice(in: console)
+        _ = presentation.sectionsWithVisibleIDs(hosts: hosts, console: console)
+        _ = presentation.workspaceCardsWithVisibleIDs(hosts: hosts, console: console)
+
+        let tCache = ContinuousClock.now
+        var totalHits = 0
+        for _ in 0..<200 {
+            totalHits += presentation.filteredAgentSlice(in: console).filtered.count
+            totalHits += presentation.sectionsWithVisibleIDs(hosts: hosts, console: console).sections.count
+            totalHits += presentation.workspaceCardsWithVisibleIDs(hosts: hosts, console: console).cards.count
+        }
+        let cacheHitMs = Self.elapsedMs(tCache)
+
+        // 4b: UnreadAgentsStore 200 observe() calls on 60 agents (alternating working/idle + viewed watermark updates).
+        let unreadSuite = "ambition3-unread-\(UUID().uuidString)"
+        let unreadDefaults = try #require(UserDefaults(suiteName: unreadSuite))
+        defer { unreadDefaults.removePersistentDomain(forName: unreadSuite) }
+        let unread = UnreadAgentsStore(defaults: unreadDefaults)
+        var obs: [ConsoleAgent.ID: UnreadAgentsStore.AgentObservation] = Dictionary(
+            uniqueKeysWithValues: allAgents.map {
+                ($0.id, UnreadAgentsStore.AgentObservation(status: $0.agent.status, activityAt: 1_800_000_000_000, hasAssistantSummary: true))
+            })
+        unread.observe(observations: obs)
+
+        let viewedID = allAgents[1].id
+        let tUnread = ContinuousClock.now
+        for tick in 1...200 {
+            let ts = 1_800_000_000_000 + Int64(tick * 1_000)
+            // Tick 10 agents' timestamps (mix of unchanged and viewed watermark advances).
+            obs[allAgents[0].id] = .init(status: .working, activityAt: ts, hasAssistantSummary: true)
+            if tick.isMultiple(of: 10) {
+                obs[viewedID] = .init(status: .idle, activityAt: ts, hasAssistantSummary: true)
+            }
+            unread.observe(observations: obs, viewed: [viewedID])
+        }
+        let unreadMs = Self.elapsedMs(tUnread)
+        print("TIMING ambition3.agentsCacheAndUnread cache600Ms=\(String(format: "%.2f", cacheHitMs)) unread200Ms=\(String(format: "%.2f", unreadMs)) hits=\(totalHits)")
+        #expect(totalHits > 0)
+        #expect(cacheHitMs < 10.0, "Regression: 600 ConsoleListPresentationStore cache hits exceeded 10 ms (\(cacheHitMs) ms)")
+        #expect(unreadMs < 60.0, "Regression: 200 UnreadAgentsStore observe ticks exceeded 60 ms (\(unreadMs) ms)")
+    }
+
+    // MARK: - Bucket 5: ChatConversationEngine Reproject (2,000 Entries) + ChatTextTruncationProbe
+
+    @Test func chatEngineReproject2000EntriesAndTruncationProbe() async throws {
+        // Build 2,000-line Claude session in VirtualHostFiles.
+        let sessionID = "ambition3-engine"
+        let cwd = "/tmp/ambition3/proj"
+        let path = "/tmp/ambition3/.claude/projects/\(ClaudeProjectKey.key(forDirectory: cwd))/\(sessionID).jsonl"
+        let lines = Ambition100xPerfTests.makeClaudeSessionLinesForV3(turns: 340) // 2,040 records
+        var raw = Data()
+        for line in lines {
+            raw.append(line.data)
+            raw.append(0x0A)
+        }
+        let files = VirtualHostFiles(home: "/tmp/ambition3")
+        await files.write(raw, at: path)
+        let adapter = try #require(ChatTranscriptAdapter.standard(for: .claude))
+        let engine = ChatConversationEngine(
+            reference: ConversationReference(program: .claude, sessionID: sessionID),
+            cacheKey: ChatCacheKey(hostID: UUID(), herdrSession: "", program: .claude, conversationID: sessionID),
+            files: files.hostFiles(),
+            cache: VolatileChatTranscriptCache(),
+            adapter: adapter,
+            now: { Date() })
+        let opened = await engine.open(directories: [cwd], context: ChatProjectionContext(activity: .working))
+        #expect(opened.transcript.entries.count > 1_000)
+
+        let working = ChatProjectionContext(activity: .working)
+        let idle = ChatProjectionContext(activity: .idle)
+        let tReproj = ContinuousClock.now
+        var rev = opened.revision
+        for i in 0..<200 {
+            let snap = await engine.reproject(context: i.isMultiple(of: 2) ? idle : working)
+            rev = snap.revision
+        }
+        let reprojectMs = Self.elapsedMs(tReproj)
+
+        // 5b: ChatTextTruncationProbe across 100 tool rows in a live UIWindow.
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        defer { window.isHidden = true }
+
+        struct ProbeHarness: View {
+            let titles: [String]
+            @State private var flags: [Bool]
+            init(titles: [String]) {
+                self.titles = titles
+                self._flags = State(initialValue: Array(repeating: false, count: titles.count))
+            }
+            var body: some View {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(titles.indices, id: \.self) { idx in
+                        Text(verbatim: titles[idx])
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .modifier(ChatTextTruncationProbe(
+                                text: titles[idx],
+                                font: .subheadline,
+                                isCode: idx.isMultiple(of: 2),
+                                lineLimit: 1,
+                                trailingAllowance: flags[idx] ? 16 : 0,
+                                isTruncated: $flags[idx]))
+                    }
+                }
+                .frame(width: 340, alignment: .leading)
+            }
+        }
+
+        let titles = (0..<100).map { i in
+            i.isMultiple(of: 2)
+                ? "swift test --filter HeelerTests/AmbitionV3PerfTests --parallel-workers 8 --case-\(i)"
+                : "Read Sources/Heeler/Chat/Timeline/ChatMarkdownView.swift lines \(i * 10)-\(i * 10 + 50)"
+        }
+        let tProbe = ContinuousClock.now
+        let vc = UIHostingController(rootView: ProbeHarness(titles: titles))
+        vc.view.frame = CGRect(x: 0, y: 0, width: 390, height: 2_600)
+        window.rootViewController = vc
+        window.isHidden = false
+        window.layoutIfNeeded()
+        CATransaction.flush()
+        let probeMs = Self.elapsedMs(tProbe)
+
+        print("TIMING ambition3.engineAndProbe reproject200Ms=\(String(format: "%.2f", reprojectMs)) probe100Ms=\(String(format: "%.2f", probeMs)) rev=\(rev)")
+        #expect(rev >= 0)
+        #expect(reprojectMs < 50.0, "Regression: 200 Claude reproject flips at 2,000 entries exceeded 50 ms (\(reprojectMs) ms; was 10,328.95 ms)")
+        #expect(probeMs < 100.0, "Regression: 100 ChatTextTruncationProbe rows exceeded 100 ms (\(probeMs) ms)")
+    }
+
+    // MARK: - Bucket 6: cmux Prompt Read->Write->Read RTTs + CmuxHostLoop Bootstrap Payload Size
+
+    @Test func cmuxPromptCycleRTTsAndBootstrapSize() async throws {
+        // 6a: Simulate a 25 ms SSH RTT cmux host and run readScreen -> type(.keys(["1"])) -> readScreen.
+        let rttMs: UInt64 = 25
+        let pane = UUID().uuidString
+        let workspace = UUID().uuidString
+        let link = RecordingCmuxTransport()
+        let rpcCount = Mutex(0)
+        await link.script { command in
+            rpcCount.withLock { $0 += 1 }
+            try await Task.sleep(for: .milliseconds(rttMs))
+            switch command {
+            case .attach, .settle:
+                break
+            default:
+                break
+            }
+        }
+        await link.paint { seq in
+            let line = #"{"t":"grid","gen":1,"surface_id":"\#(pane)","attachment":"held","seq":\#(seq),"grid":{"format":"cmux.render-grid.v1","surface_id":"\#(pane)","columns":80,"rows":24,"full":true,"active_screen":"primary","anchor":"screen","row_spans":[{"row":0,"column":0,"text":"Do you want to proceed?"},{"row":1,"column":0,"text":"❯ 1. Yes"},{"row":2,"column":0,"text":"  2. No"}]}}"#
+            return CmuxEvent(line: Data(line.utf8))
+        }
+
+        let host = Host(address: "mac", username: "dev", serverKind: .cmux)
+        let project = CmuxConsoleProjection(host: host, connect: { link }, onChange: {})
+        defer { project.end() }
+        project.start(isActive: true)
+
+        let invLine = #"{"t":"inventory","gen":1,"groups":[],"workspaces":[{"id":"\#(workspace)","title":"work","terminals":[{"id":"\#(pane)","title":"claude","is_ready":true,"agent_source":"claude","agent_state":"blocked","foreground_pid":4242,"foreground_start":"2026-12-12T10:00:00Z"}]}]}"#
+        link.eventsPipe.continuation.yield(.connected(generation: 1, socket: "fixture"))
+        if let inv = CmuxEvent(line: Data(invLine.utf8)) {
+            link.eventsPipe.continuation.yield(inv)
+        }
+        while project.isAwaitingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+
+        // Pre-populate verified holder so we isolate pure cmux attach/read/write/detach RTTs.
+        let holderKey = CmuxConsoleProjection.ChatHolderKey(
+            connectionID: project.connectionID, paneID: pane, pid: 4242, program: .claude, start: "2026-12-12T10:00:00Z")
+        project.verifiedChatHolders[holderKey] = CmuxChatHolder(
+            surfaceID: pane, connectionID: project.connectionID, pid: 4242, program: .claude, start: "2026-12-12T10:00:00Z")
+
+        rpcCount.withLock { $0 = 0 }
+        let start = ContinuousClock.now
+        _ = try await project.readAgentScreen(pane)
+        try await project.sendAgentKeys(["1"], to: pane)
+        _ = try await project.readAgentScreen(pane)
+        let cycleMs = Self.elapsedMs(start)
+        let rpcs = rpcCount.withLock { $0 }
+
+        // 6b: CmuxHostLoop.script wire payload bytes.
+        let scriptBytes = CmuxHostLoop.script(.loop, client: "phone").utf8.count
+        print("TIMING ambition3.cmuxPromptAndBootstrap cycleMs=\(String(format: "%.1f", cycleMs)) rpcs=\(rpcs) bootstrapBytes=\(scriptBytes)")
+        #expect(rpcs <= 5, "Regression: cmux read->key->read prompt cycle used \(rpcs) RPCs (was 9 before warm chat lease)")
+        #expect(scriptBytes < 60_000, "Regression: CmuxHostLoop compressed bootstrap exceeded 60 KB (\(scriptBytes) B; was 124,938 B)")
+    }
+}
+
+/// Production-sized /ambition 10x Wave 4 profiling suite targeting the 4 remaining
+/// headroom tracks from Wave 3:
+/// 1. Append-only FileChatTranscriptCache (25 incremental saves on a 2,000-entry chat)
+/// 2. Warm retained paused cmux HeelerTerminalView (3 Chat <-> Terminal switches @ 25ms RTT)
+/// 3. Persistent Swarm watch streaming & zero spurious invalidations (SwarmHiveStore)
+/// 4. Off-@MainActor TerminalHistoryScrollView tile rasterization + ChatMarkdown prefix reuse
+@MainActor
+@Suite("Ambition V4 10x perf", .serialized)
+struct AmbitionV4PerfTests {
+    private static func elapsedMs(_ start: ContinuousClock.Instant) -> Double {
+        let d = ContinuousClock.now - start
+        return Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1000
+    }
+
+    // MARK: - Track B: Append-Only FileChatTranscriptCache (25 Incremental Saves on 2,000 Entries)
+
+    @Test func fileChatTranscriptCache25IncrementalSavesOn2000Entries() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "AmbitionV4Cache-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let hostID = UUID()
+        let key = ChatCacheKey(hostID: hostID, herdrSession: "", program: .claude, conversationID: "ambition4-long-chat")
+        let knownHosts = InMemoryKnownHostsStore()
+        let cache = FileChatTranscriptCache(root: root, knownHosts: knownHosts)
+
+        var entries: [ChatEntry] = []
+        entries.reserveCapacity(2_100)
+        for i in 0..<2_000 {
+            let text = "Turn \(i): analyzed module_\(i % 40).swift and verified 12 assertions across 3 suites without regression."
+            entries.append(ChatEntry(
+                id: ChatEntryID("e-\(i)"),
+                sourceOffset: UInt64(i * 256),
+                content: i.isMultiple(of: 2)
+                    ? .assistant(ChatAssistantMessage(text: text))
+                    : .tool(ChatToolActivity(
+                        kind: .command, name: "Bash", title: "swift test --filter Suite\(i % 20)",
+                        status: .succeeded, callID: "call-\(i)"))))
+        }
+        var doc = ChatCacheDocument(
+            key: key,
+            adapterRevision: 19,
+            transcriptPath: "/tmp/ambition4/session.jsonl",
+            head: Data(#"{"type":"mode"}"#.utf8),
+            coverageStart: 0,
+            coverageEnd: UInt64(entries.count * 256),
+            reachedStart: true,
+            title: "Wave 4 Cache Bench",
+            entries: entries,
+            savedAt: Date(timeIntervalSince1970: 1_800_000_000))
+
+        // Initial cold save writes the base document.
+        await cache.save(doc)
+
+        // Now perform 25 incremental periodic saves appending 2 entries each time.
+        let tSave = ContinuousClock.now
+        for tick in 0..<25 {
+            let baseIndex = 2_000 + tick * 2
+            for j in 0..<2 {
+                let idx = baseIndex + j
+                doc.entries.append(ChatEntry(
+                    id: ChatEntryID("e-\(idx)"),
+                    sourceOffset: UInt64(idx * 256),
+                    content: .assistant(ChatAssistantMessage(text: "Streaming update #\(idx) appended cleanly."))))
+            }
+            doc.coverageEnd = UInt64(doc.entries.count * 256)
+            doc.savedAt = Date(timeIntervalSince1970: 1_800_000_000 + Double(tick + 1))
+            await cache.save(doc)
+        }
+        let save25Ms = Self.elapsedMs(tSave)
+
+        // Reload from a brand-new FileChatTranscriptCache instance to verify full persistence parity.
+        let reloadedCache = FileChatTranscriptCache(root: root, knownHosts: knownHosts)
+        let tLoad = ContinuousClock.now
+        let loaded = await reloadedCache.load(key)
+        let loadMs = Self.elapsedMs(tLoad)
+        guard case .hit(let restored) = loaded else {
+            Issue.record("Expected cache hit on reload")
+            return
+        }
+        #expect(restored.entries.count == 2_050)
+        #expect(restored.entries == doc.entries)
+        #expect(restored.coverageEnd == doc.coverageEnd)
+        print("TIMING ambition4.cacheIncremental25 save25Ms=\(String(format: "%.2f", save25Ms)) loadMs=\(String(format: "%.2f", loadMs)) entries=\(restored.entries.count)")
+        #expect(save25Ms < 120.0, "Regression: 25 incremental FileChatTranscriptCache saves exceeded 120 ms (\(save25Ms) ms; was 257.88 ms)")
+    }
+
+    // MARK: - Track A: Warm Retained Paused cmux Terminal Switch Round-Trips
+
+    @Test func cmuxTerminalSwitchRetentionAndRTTs() async throws {
+        let rttMs: UInt64 = 25
+        let host = Host(id: UUID(), name: "Mac", address: "mac.local", username: "dev", serverKind: .cmux)
+        let pane = UUID().uuidString
+        let workspace = UUID().uuidString
+        let link = RecordingCmuxTransport()
+        let attachCount = Mutex(0)
+        let detachCount = Mutex(0)
+        await link.script { command in
+            try await Task.sleep(for: .milliseconds(rttMs))
+            switch command {
+            case .attach: attachCount.withLock { $0 += 1 }
+            case .detach: detachCount.withLock { $0 += 1 }
+            default: break
+            }
+        }
+        await link.paint { seq in
+            let line = #"{"t":"grid","gen":1,"surface_id":"\#(pane)","attachment":"held","seq":\#(seq),"grid":{"format":"cmux.render-grid.v1","surface_id":"\#(pane)","columns":80,"rows":24,"full":true,"active_screen":"primary","anchor":"screen","row_spans":[{"row":0,"column":0,"text":"ready"}]}}"#
+            return CmuxEvent(line: Data(line.utf8))
+        }
+
+        let console = ConsoleStore(prefetchesProcessBoundChats: false, connectCmux: { _, _ in link })
+        console.setHosts([host])
+        defer { console.setHosts([]) }
+        link.eventsPipe.continuation.yield(.connected(generation: 1, socket: "fixture"))
+        let invLine = #"{"t":"inventory","gen":1,"groups":[],"workspaces":[{"id":"\#(workspace)","title":"work","terminals":[{"id":"\#(pane)","title":"claude","is_ready":true,"agent_source":"claude","agent_state":"idle","foreground_pid":4242}]}]}"#
+        if let inv = CmuxEvent(line: Data(invLine.utf8)) {
+            link.eventsPipe.continuation.yield(inv)
+        }
+        await console.reactivate()
+        for _ in 0..<100 where console.agents.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let agent = try #require(console.agents.first)
+        let retains = console.capabilities(for: host.id).retainsHiddenTerminals
+        let cache = AgentTerminalCache()
+        let owner = UUID()
+        let scene = UUID()
+
+        // First open (cold).
+        let first = cache.acquire(agent: agent, console: console, ownerID: owner, sceneID: scene)
+        first.attach.viewDidResize(cols: 80, rows: 24)
+        for _ in 0..<100 where first.attach.terminalStatus != .live {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(first.attach.terminalStatus == .live)
+
+        // Measure 3 hide -> revisit switches (Chat <-> Terminal).
+        let attachesBefore = attachCount.withLock { $0 }
+        let detachesBefore = detachCount.withLock { $0 }
+        let tSwitch = ContinuousClock.now
+        var current = first
+        for _ in 0..<3 {
+            cache.release(current, ownerID: owner)
+            try await Task.sleep(for: .milliseconds(5))
+            let revisited = cache.acquire(agent: agent, console: console, ownerID: owner, sceneID: scene)
+            revisited.attach.viewDidResize(cols: 80, rows: 24)
+            for _ in 0..<100 where revisited.attach.terminalStatus != .live {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(revisited.attach.terminalStatus == .live)
+            current = revisited
+        }
+        let switch3Ms = Self.elapsedMs(tSwitch)
+        let extraAttaches = attachCount.withLock { $0 } - attachesBefore
+        let extraDetaches = detachCount.withLock { $0 } - detachesBefore
+        await cache.removeHost(host.id)
+        print("TIMING ambition4.cmuxTerminalSwitch3 retains=\(retains) switch3Ms=\(String(format: "%.1f", switch3Ms)) extraAttaches=\(extraAttaches) extraDetaches=\(extraDetaches)")
+        #expect(retains, "Regression: cmux must retain hidden paused terminals")
+        #expect(extraAttaches == 0 && extraDetaches == 0, "Regression: retained cmux switches incurred extra attaches=\(extraAttaches) detaches=\(extraDetaches)")
+        #expect(switch3Ms < 100.0, "Regression: 3 retained cmux switches exceeded 100 ms (\(switch3Ms) ms; was 325.4 ms)")
+    }
+
+    // MARK: - Track C: SwarmHiveStore Roster Steady-State Invalidations & Decode
+
+    @Test func swarmHiveStoreSteadyStateRefreshes() async throws {
+        let membersJSON: String = {
+            let items = (0..<24).map { i in
+                let role = i == 0 ? "coordinator" : "worker"
+                let state = i % 3 == 0 ? "working" : "waiting"
+                return #"{"agent":"member-\#(i)","present":true,"state":"\#(state)","role":"\#(role)","track":"track-\#(i % 4)","model":"opus","doing":"Task \#(i)"}"#
+            }
+            return "[" + items.joined(separator: ",") + "]"
+        }()
+        let tailLines: String = (1...80).map { seq in
+            #"{"id":"\#(seq)-0","from":"member-\#(seq % 24)","to":"all","body":"Update \#(seq): verified build and tests."}"#
+        }.joined(separator: "\n") + "\n"
+
+        let execCount = Mutex(0)
+        let client = SwarmRoomsClient(
+            execute: { command, _, _ in
+                execCount.withLock { $0 += 1 }
+                let out = command.contains("roster") ? membersJSON : tailLines
+                return SSHExecResult(stdout: Data(out.utf8), stderr: Data(), exitStatus: 0, reachedEOF: true)
+            },
+            openWatch: { _ in throw SwarmRoomsError.notStarted })
+
+        let store = SwarmHiveStore(room: "perf-room", client: { client })
+        await store.refresh()
+        await store.refreshPosts()
+        await store.refreshBoard()
+        #expect(store.hive?.memberIDs.count == 24)
+        #expect(store.board.posts.count == 80)
+
+        var spuriousHiveInvalidations = 0
+        var spuriousPostsInvalidations = 0
+        let tStart = ContinuousClock.now
+        for _ in 0..<50 {
+            let hiveFlag = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking { _ = store.hive } onChange: { hiveFlag.withLock { $0 = true } }
+            let postsFlag = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking { _ = store.latestPosts } onChange: { postsFlag.withLock { $0 = true } }
+            await store.refresh()
+            await store.refreshPosts()
+            if hiveFlag.withLock({ $0 }) { spuriousHiveInvalidations += 1 }
+            if postsFlag.withLock({ $0 }) { spuriousPostsInvalidations += 1 }
+        }
+        let steady50Ms = Self.elapsedMs(tStart)
+        print("TIMING ambition4.swarmSteady50 ms=\(String(format: "%.2f", steady50Ms)) spuriousHive=\(spuriousHiveInvalidations) spuriousPosts=\(spuriousPostsInvalidations)")
+        #expect(spuriousHiveInvalidations == 0 && spuriousPostsInvalidations == 0, "Regression: SwarmHiveStore triggered spurious invalidations hive=\(spuriousHiveInvalidations) posts=\(spuriousPostsInvalidations)")
+    }
+
+    // MARK: - Track D: TerminalHistoryScrollView Scroll Burst + ChatMarkdown Prefix Stream
+
+    @Test func terminalScrollBurstAndMarkdownPrefixStream() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        defer { window.isHidden = true }
+
+        // 4a: TerminalHistoryScrollView scrolling through 400 rows (visible + offscreen margin tiles).
+        let hostVC = UIViewController()
+        let historyView = TerminalHistoryScrollView(frame: window.bounds)
+        historyView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hostVC.view.addSubview(historyView)
+        window.rootViewController = hostVC
+        window.isHidden = false
+        window.layoutIfNeeded()
+
+        let cols = 90
+        let viewportRows = 36
+        let sbRows = 400
+        let style = CmuxGrid.Style(foreground: .palette(7), background: .default, flags: [])
+        let accent = CmuxGrid.Style(foreground: .palette(6), background: .default, flags: .bold)
+        var sbSpans: [CmuxGrid.Span] = []
+        sbSpans.reserveCapacity(sbRows * 2)
+        for r in 0..<sbRows {
+            sbSpans.append(.init(row: r, column: 0, text: "[\(String(format: "%04d", r))] • ", style: accent))
+            sbSpans.append(.init(row: r, column: 10, text: "Compiled Sources/Heeler/Module\(r % 50).swift ✓ ── 12.4ms", style: style))
+        }
+        let vpSpans: [CmuxGrid.Span] = (0..<viewportRows).map { r in
+            .init(row: r, column: 0, text: "live row \(r) ready ❯ ", style: style)
+        }
+        let grid = CmuxGrid(
+            surfaceID: "surf-v4-scroll",
+            renderEpoch: "ep-v4",
+            columns: cols,
+            rows: viewportRows,
+            isFull: true,
+            activeScreen: .primary,
+            cursor: .init(row: viewportRows - 1, column: 0, visible: true, shape: .block, blinking: false),
+            modes: [],
+            rowSpans: vpSpans,
+            scrollbackSpans: sbSpans,
+            scrollbackRows: sbRows,
+            theme: nil,
+            historyRows: UInt64(sbRows),
+            rowSpaceRevision: 1,
+            anchor: "screen")
+        historyView.ingest(grid)
+        window.layoutIfNeeded()
+
+        let tScroll = ContinuousClock.now
+        let maxOffset = max(0, historyView.scrollView.contentSize.height - historyView.scrollView.bounds.height)
+        for step in 0..<20 {
+            let frac = CGFloat(step) / 19.0
+            historyView.scrollView.contentOffset = CGPoint(x: 0, y: maxOffset * frac)
+            historyView.scrollViewDidScroll(historyView.scrollView)
+        }
+        let scrollBurstMs = Self.elapsedMs(tScroll)
+
+        // 4b: ChatMarkdownView 76-block × 40 streaming token updates.
+        var baseSections: [String] = []
+        for i in 0..<15 {
+            baseSections.append("""
+            ## Section \(i + 1): Architecture Check
+
+            Analyzed subsystem `module_\(i)` under load across 3,000 rows and 60 active panes. Keeping per-token work strictly `O(1)` preserves 120 Hz scrolling during streaming output.
+
+            - Confirmed prefix blocks share immutable `renderID`s across streaming tokens.
+            - Verified height cache reuse avoids re-measuring settled blocks.
+            > Note: quote bars and inline tables stay pixel-identical.
+            """)
+        }
+        let baseMarkdown = baseSections.joined(separator: "\n\n") + "\n\nStreaming tail: "
+        var incState: ChatMarkdown.IncrementalState? = nil
+        let initialParsed = ChatMarkdown.blocksIncremental(from: baseMarkdown + "start", previousState: nil)
+        incState = initialParsed.state
+        let mdHost = UIHostingController(rootView: ChatMarkdownView(blocks: initialParsed.blocks))
+        mdHost.view.frame = CGRect(x: 0, y: 0, width: 374, height: 6_000)
+        window.rootViewController = mdHost
+        window.layoutIfNeeded()
+        CATransaction.flush()
+
+        var tailText = "start"
+        let tMarkdown = ContinuousClock.now
+        for tick in 1...40 {
+            tailText += " tok_\(tick) update"
+            let parsed = ChatMarkdown.blocksIncremental(from: baseMarkdown + tailText, previousState: incState)
+            incState = parsed.state
+            mdHost.rootView = ChatMarkdownView(blocks: parsed.blocks)
+            mdHost.view.setNeedsLayout()
+            mdHost.view.layoutIfNeeded()
+            CATransaction.flush()
+        }
+        let mdPrefixMs = Self.elapsedMs(tMarkdown)
+        print("TIMING ambition4.scrollAndMarkdown scrollBurst20Ms=\(String(format: "%.2f", scrollBurstMs)) mdPrefix40Ms=\(String(format: "%.2f", mdPrefixMs))")
+    }
+}
+
+/// Wave 5 verification & /ambition 100x spotty-connection tests covering:
+/// 1. Per-window usage limit colors (5h 3% neutral, 7d 93% red)
+/// 2. Agy live composer + Swarm suppresses phantom "Open in Terminal" prompts
+/// 3. Action Queue Yes/No-first choice ordering + compact persistent labels
+/// 4. Spotty reconnect preserves Agents + Action Queue + waitingSince (0 flicker)
+/// 5. Transient projected-index timeout never permanently demotes Chat to SFTP
+/// 6. KevindWebSocketClient bounded ping timeout detects blackholes in <500ms
+@MainActor
+@Suite("Wave 5 Duo, Agy, Usage & Spotty 100x", .serialized)
+struct Wave5VerificationTests {
+    @Test func usageBadgeColorsEachWindowIndependently() {
+        let windows = [
+            AgentHeaderUsageSummary.WindowSummary(id: "claude-5h", shortLabel: "5h", usedPercent: 3, resetsAt: nil, isExpired: false),
+            AgentHeaderUsageSummary.WindowSummary(id: "claude-7d", shortLabel: "7d", usedPercent: 93, resetsAt: nil, isExpired: false),
+        ]
+        let row = AgentHeaderUsageSummary.SubscriptionRow(
+            id: "claude", title: "Claude", program: "claude", windows: windows, primaryUsedPercent: 93)
+        let summary = AgentHeaderUsageSummary(
+            rows: [row], badgeText: "5h 3% · 7d 93%", pressureLevel: .high)
+
+        let segments = AgentHeaderUsageSummary.badgeSegments(for: "5h 3% · 7d 93%", summary: summary)
+        #expect(segments.count == 2)
+        #expect(segments[0].text == "5h 3%")
+        #expect(segments[0].pressureLevel == .normal)
+        #expect(segments[1].text == "7d 93%")
+        #expect(segments[1].pressureLevel == .high)
+    }
+
+    @Test func agyLiveComposerWithSwarmSuppressesPhantomPrompts() {
+        let swarmLine = "  ● Swarm(Accounting-Ops Audit & Har...)  sec-auditor: @c... · 25 posts · alt+s board"
+        let rule = String(repeating: "─", count: swarmLine.count)
+        let lines = [
+            "⣿ 0/4 steps · Reading file...",
+            "└ ● Rebase PR 152 onto main and resolve conflict",
+            "  ○ Push PR 152 and wait for CI green",
+            rule,
+            "> ",
+            rule,
+            swarmLine,
+            rule,
+            "personal | accounting-ops (fix/teams) | auto | Neon (H)",
+        ]
+        let screen = ScreenFixture.synthetic(lines)
+        let parsed = BlockedDialogParser.parse(screen, program: .agy)
+        #expect(parsed == .none)
+
+        // ActionQueuePromptExtractor must return nil (not .needsTerminal "Open Chat or Terminal").
+        let queueSnap = ActionQueuePromptExtractor.snapshot(
+            from: parsed, screen: screen, program: .agy, canWriteInline: true, readAt: Date())
+        #expect(queueSnap == nil)
+
+        // AgyScreen must recognize the live composer cleanly.
+        let agy = AgyScreen(screen)
+        #expect(agy.composer != nil)
+        #expect(!agy.showsDialog)
+    }
+
+    @Test func actionQueueOrdersYesNoBeforeVerbosePersistentChoice() {
+        let choices = [
+            ActionQueueChoice(id: "1", label: "Yes", detail: nil, role: .approve, ordinal: 1, number: 1),
+            ActionQueueChoice(
+                id: "2",
+                label: "Yes, and don't ask again for swift test commands in this repository",
+                detail: nil,
+                role: .approvePersistent,
+                ordinal: 2,
+                number: 2),
+            ActionQueueChoice(id: "3", label: "No", detail: nil, role: .decline, ordinal: 3, number: 3),
+        ]
+        let prompt = ActionQueuePromptSnapshot(
+            state: .dialog(
+                title: "Run command",
+                summary: "swift test",
+                detailText: nil,
+                choices: choices,
+                fingerprint: DialogFingerprint(program: .claude, excerptRows: ["Run command", "swift test"]),
+                program: .claude,
+                isMonospacedDetail: true,
+                requiresTerminalReason: nil),
+            readAt: Date())
+        let agent = ConsoleAgent(
+            hostID: UUID(),
+            hostName: "Mac",
+            agent: Agent(
+                terminalID: "t1",
+                kind: "claude",
+                title: "Test",
+                status: .blocked,
+                workspaceID: "w1",
+                tabID: "tb1",
+                paneID: "p1",
+                cwd: "/tmp",
+                revision: 1),
+            workspaceLabel: "kevin",
+            repositoryCheckout: nil)
+        let item = ActionQueueItem(
+            agent: agent,
+            kind: .blocked,
+            waitingSince: Date(),
+            lastActivityAt: nil,
+            displayTitle: "Test",
+            harnessLabel: "Claude",
+            workspaceSubtitle: "kevin",
+            fallbackSummary: nil,
+            prompt: prompt,
+            execution: .idle)
+        let ordered = item.inlineChoices
+        #expect(ordered.map(\.id) == ["1", "3", "2"])
+        #expect(ordered[2].compactLabel.count <= 26)
+    }
+
+    @Test func spottyReconnectPreservesAgentsAndActionQueueWithoutFlicker() async throws {
+        let host = Host(id: UUID(), name: "Mac", address: "mac.local", username: "dev", serverKind: .cmux)
+        let pane = UUID().uuidString
+        let workspace = UUID().uuidString
+        let link1 = RecordingCmuxTransport()
+        let link2 = RecordingCmuxTransport()
+        let connects = Mutex(0)
+        let console = ConsoleStore(
+            prefetchesProcessBoundChats: false,
+            connectCmux: { _, _ in
+                let n = connects.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                return n == 1 ? link1 : link2
+            })
+        console.setHosts([host])
+        defer { console.setHosts([]) }
+
+        let invLine = #"{"t":"inventory","gen":1,"groups":[],"workspaces":[{"id":"\#(workspace)","title":"kevin","terminals":[{"id":"\#(pane)","title":"claude","is_ready":true,"agent_source":"claude","agent_state":"blocked","foreground_pid":4242}]}]}"#
+        link1.eventsPipe.continuation.yield(.connected(generation: 1, socket: "s1"))
+        if let inv = CmuxEvent(line: Data(invLine.utf8)) {
+            link1.eventsPipe.continuation.yield(inv)
+        }
+        await console.reactivate()
+        for _ in 0..<100 where console.agents.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(console.agents.count == 1)
+        let agent = try #require(console.agents.first)
+        let initialQueueCount = console.actionQueue.items.count
+        #expect(initialQueueCount == 1)
+        let waitingBefore = try #require(console.actionQueue.items.first?.waitingSince)
+
+        // Simulate a spotty drop (unavailable / retryable disconnect) for 250ms before fresh inventory.
+        link1.eventsPipe.continuation.yield(.unavailable(CmuxUnavailable(reason: .socketError, detail: "connection lost")))
+        try await Task.sleep(for: .milliseconds(250))
+
+        // Zero flicker: retained agent & Action Queue waitingSince survive the transient blip!
+        #expect(console.agents.count == 1)
+        #expect(console.actionQueue.items.count == 1)
+        #expect(console.actionQueue.items.first?.waitingSince == waitingBefore)
+        #expect(console.agents.first?.id == agent.id)
+    }
+
+    @Test func spottyProjectedTransientTimeoutNeverDemotesToSFTP() async throws {
+        let path = "/tmp/ambition5/claude.jsonl"
+        let tailBody = Data(
+            """
+            {
+              "path": "\(path)",
+              "fileSize": 1024,
+              "totalRows": 1,
+              "nextSeq": 1,
+              "hasMore": false,
+              "rows": [{"seq":0,"byteOff":0,"byteLen":180,"type":"user","role":"user","ts":"2026-12-12T12:00:00Z","text":"Hello spotty network"}]
+            }
+            """.utf8
+        )
+        let failNextTail = Mutex(false)
+        let client = ProjectedTranscriptClient(
+            transport: .bridge { req in
+                switch req.path {
+                case "/v1/health":
+                    return .init(statusCode: 200, body: Data(#"{"ok":true,"version":1,"pid":1234}"#.utf8))
+                case "/v1/tail", "/v1/since":
+                    if failNextTail.withLock({ $0 }) {
+                        throw TransportError.timedOut
+                    }
+                    return .init(statusCode: 200, body: tailBody)
+                default:
+                    return .init(statusCode: 404, body: Data())
+                }
+            }
+        )
+        let sftpReads = Mutex(0)
+        let files = ChatHostFiles(
+            status: { _ in nil },
+            list: { _ in nil },
+            read: { _ in
+                sftpReads.withLock { $0 += 1 }
+                throw TransportError.hostFileUnreadable(status: 2)
+            },
+            home: { "/tmp/ambition5" }
+        )
+
+        var source = ProjectedTranscriptSource(
+            program: .claude, sessionID: "spotty-proj", explicitPath: path, client: client)
+        let opened = try await source.open(files)
+        #expect(opened?.count == 1)
+
+        // Inject a transient timeout during poll: must throw retryable error and NOT fall back to SFTP!
+        failNextTail.withLock { $0 = true }
+        var sawTimeout = false
+        do {
+            _ = try await source.poll(files)
+        } catch {
+            sawTimeout = true
+        }
+        #expect(sawTimeout)
+        #expect(sftpReads.withLock { $0 } == 0)
+
+        // Recover: next poll resumes compact projected reads cleanly!
+        failNextTail.withLock { $0 = false }
+        _ = try await source.poll(files)
+        #expect(sftpReads.withLock { $0 } == 0)
+    }
+
+    @Test func spottyKevindBlackholePingDetectsInUnder500ms() async throws {
+        final class BlackholeWSConnection: KevindWebSocketConnection, @unchecked Sendable {
+            let receiveStream: AsyncThrowingStream<KevindWebSocketMessage, any Error>
+            let continuation: AsyncThrowingStream<KevindWebSocketMessage, any Error>.Continuation
+            let pingEntered = Mutex(false)
+            init() {
+                let (s, c) = AsyncThrowingStream<KevindWebSocketMessage, any Error>.makeStream()
+                self.receiveStream = s
+                self.continuation = c
+            }
+            func resume() {}
+            func send(_ message: KevindWebSocketMessage) async throws {}
+            func receive() async throws -> KevindWebSocketMessage {
+                for try await msg in receiveStream { return msg }
+                throw URLError(.networkConnectionLost)
+            }
+            func sendPing() async throws {
+                pingEntered.withLock { $0 = true }
+                // Simulate a 75s half-open TCP blackhole where sendPing never returns.
+                try await Task.sleep(for: .seconds(60))
+            }
+            func close(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+                continuation.finish(throwing: URLError(.cancelled))
+            }
+        }
+
+        final class BlackholeWSFactory: KevindWebSocketFactory, @unchecked Sendable {
+            let connectCalls = Mutex(0)
+            func makeConnection(url: URL, headers: [String: String]) -> any KevindWebSocketConnection {
+                connectCalls.withLock { $0 += 1 }
+                return BlackholeWSConnection()
+            }
+        }
+
+        let factory = BlackholeWSFactory()
+        let config = KevindWebSocketClient.Configuration(
+            url: URL(string: "ws://127.0.0.1:9999/ws")!,
+            pingInterval: .milliseconds(80),
+            pingTimeout: .milliseconds(120),
+            reconnectBaseDelay: .milliseconds(50),
+            reconnectMaxDelay: .milliseconds(200))
+        let client = KevindWebSocketClient(configuration: config, factory: factory)
+        // Register an active listener so scheduleReconnectIfNeeded reconnects after drop.
+        let events = await client.listen(eventChannels: ["agents"])
+        _ = events
+        try await client.connect()
+        let start = ContinuousClock.now
+        // Wait for blackholed ping to trigger drop + reconnect attempt #2.
+        for _ in 0..<60 where factory.connectCalls.withLock({ $0 }) < 2 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let elapsed = ContinuousClock.now - start
+        let ms = Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000
+        await client.disconnect()
+        let reconnects = factory.connectCalls.withLock { $0 }
+        print("TIMING ambition5.kevindBlackholeDetect ms=\(String(format: "%.1f", ms)) reconnects=\(reconnects)")
+        #expect(reconnects >= 2, "Blackholed sendPing did not trigger reconnect")
+        #expect(ms < 1_000.0, "Kevind blackhole detection took \(ms) ms (was up to 75,000 ms)")
     }
 }

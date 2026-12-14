@@ -116,6 +116,8 @@ struct AgentChatSurfaceView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.portPreviewOpener) private var portPreview
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.fitsAgentDetailToWindow) private var fitsAgentDetailToWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sceneWindow) private var sceneWindow
     @Environment(\.detailCrossfade) private var detailCrossfade
@@ -126,6 +128,7 @@ struct AgentChatSurfaceView: View {
     @Environment(\.detailTopChromeInset) private var topChromeInset
     @Environment(\.detailBarRow) private var barRow
     @Environment(\.portraitCoverHeaderFrame) private var portraitCoverHeaderFrame
+    @Environment(\.isDuoInnerPortrait) private var isDuoInnerPortrait
     @State private var nextPillMaxX: CGFloat? = nil
     @State private var typingPromptPause = TypingPromptPause()
     @Environment(\.noteUserTyping) private var noteUserTyping
@@ -354,17 +357,13 @@ struct AgentChatSurfaceView: View {
             let earlier = Set(previous.map(\.id))
             if messages.contains(where: { !earlier.contains($0.id) }) { followRequest += 1 }
         }
-        .onChange(of: composer.composedDraft) { _, draft in
-            chat?.draftDidChange(to: draft)
-        }
-        .onChange(of: composer.draft) { oldDraft, newDraft in
-            guard oldDraft != newDraft else { return }
-            if newDraft.isEmpty {
-                typingPromptPause.cancel()
-            } else {
-                typingPromptPause.noteTyping()
-                noteUserTyping?()
-            }
+        .background {
+            ChatComposerDraftObserver(
+                composer: composer,
+                chat: chat,
+                skills: skills,
+                typingPromptPause: typingPromptPause,
+                noteUserTyping: noteUserTyping)
         }
         .onChange(of: chat.map(ObjectIdentifier.init)) {
             ChatStageEntry.chatDidChange(to: chat, viewer: viewerID, isOnStage: isOnStage())
@@ -389,15 +388,16 @@ struct AgentChatSurfaceView: View {
             guard let statuses else { return }
             composer.settleUnknownOutcomes(recorded: Set(statuses.filter { $0.value == .recorded }.keys))
         }
+        .onChange(of: sharedModals.isPresenting) { _, isPresenting in
+            if !isPresenting, composerKeyboardPresentation == .hidden {
+                keyboardInset.reconcileDismissedIfNeeded()
+            }
+        }
         .onChange(of: showsBlockedCard) { _, isReplaced in
             if isReplaced { composer.voice.cancel() }
             guard isReplaced, composerKeyboardPresentation == .tools else { return }
             prepareComposerKeyboardPresentation(.hidden)
             composerKeyboardPresentation = .hidden
-        }
-        .onChange(of: composer.draft.hasPrefix("/"), initial: true) { _, opensMenu in
-            guard opensMenu, let skills else { return }
-            Task { await skills.loadIfNeeded() }
         }
         .task(id: "\(agent.hostID)-\(console.hostConnectionGenerations[agent.hostID] ?? 0)-\(isHostConnected)") {
             guard isHostConnected, let skills else { return }
@@ -546,6 +546,14 @@ struct AgentChatSurfaceView: View {
             }
         }
         .padding(.top, topInset)
+        .overlay(alignment: .top) {
+            AgentStatusBarScrim(
+                color: chatThemeColors.background,
+                style: AgentStatusBarScrimStyle.resolve(
+                    statusBarInset: statusBarInset,
+                    isDuoInnerPortrait: isDuoInnerPortrait,
+                    isDuoOuterDisplay: fitsAgentDetailToWindow))
+        }
         .agentDetailNavigationChrome(
             keyboardInset: keyboardInset,
             mountedWindow: mountedWindow,
@@ -1361,10 +1369,7 @@ struct AgentChatSurfaceView: View {
 
     private var composerChromeKey: ComposerChromeKey {
         let showsBlocked = showsBlockedCard
-        let blockedAllowance: CGFloat =
-            showsBlocked
-            ? max(120, (surfaceHeight - composerKeyboardLayout.contentInset) * 0.4 - backgroundWorkHeight)
-            : 0
+        let blockedAllowance: CGFloat = showsBlocked ? blockedCardMaxHeight : 0
         return ComposerChromeKey(
             agent: agent,
             program: program,
@@ -2278,6 +2283,30 @@ struct AgentChatSurfaceView: View {
             && console.chatDeparture(of: agent.id) == nil
     }
 
+    /// Total card height budget for the active Blocked prompt. Standard tall
+    /// screens keep a generous ~45% share; compact landscape and Duo outer
+    /// displays grant a larger modal fraction while keeping conversation
+    /// context visible above the card.
+    private var blockedCardMaxHeight: CGFloat {
+        let bottomBarEstimate: CGFloat = 64
+        let keyboardInsetHeight = composerKeyboardLayout.contentInset
+        let available = max(0, surfaceHeight - keyboardInsetHeight - topInset - bottomBarEstimate - backgroundWorkHeight)
+        let isCompactLandscape = verticalSizeClass == .compact || (surfaceHeight > 0 && surfaceHeight <= 520)
+        let isDuoOuterOrShort = fitsAgentDetailToWindow || (surfaceHeight > 0 && surfaceHeight <= 700)
+        let share: CGFloat =
+            if isCompactLandscape {
+                0.68
+            } else if isDuoOuterOrShort {
+                0.56
+            } else {
+                0.45
+            }
+        let minTopReserve: CGFloat = keyboardInsetHeight > 0 ? 12 : 56
+        let cap = max(120, available - minTopReserve)
+        let desired = (surfaceHeight - keyboardInsetHeight) * share - backgroundWorkHeight
+        return min(cap, max(120, desired)).rounded()
+    }
+
     /// A Blocked Agent's dialog, answered in the Composer's place, or a sign
     /// that Chat is reading it (`showsBlockedCard`).
     private var blockedCard: BlockedCardView? {
@@ -2286,8 +2315,7 @@ struct AgentChatSurfaceView: View {
             store: chat.blocked,
             // Leaves the conversation room above, keyboard up or not;
             // the Background Work line comes out of the card's share.
-            maxHeight: max(
-                120, (surfaceHeight - composerKeyboardLayout.contentInset) * 0.4 - backgroundWorkHeight),
+            maxHeight: blockedCardMaxHeight,
             openTerminal: { showAgentTerminal() })
     }
 
@@ -2437,6 +2465,7 @@ struct AgentChatSurfaceView: View {
             keyboardInset.pauseHeightCapture()
         case .hidden:
             keyboardInset.resumeHeightCapture()
+            keyboardInset.reconcileDismissedIfNeeded()
         case .system:
             keyboardInset.resumeHeightCapture()
             keyboardInset.expectSoftwareKeyboard()
@@ -2541,8 +2570,9 @@ struct AgentChatSurfaceView: View {
             usageSummary: headerUsageSummary,
             onRefreshUsage: refreshHeaderUsage,
             onOpenFiles: onOpenFilesAction,
-            sessionContextText: chat?.conversation.transcript.contextTokens.map(AgentSessionUsage.compactTokens)
-                ?? console.terminalStatusContextText(for: agent.id))
+            sessionContextText: AgentSessionContextText.resolve(
+                terminalStatusText: console.terminalStatusContextText(for: agent.id),
+                transcriptContextTokens: chat?.conversation.transcript.contextTokens))
     }
 
     /// At the same height as the terminal's, so swapping surfaces leaves
@@ -3423,6 +3453,38 @@ private struct ComposerFollowWatch: ViewModifier {
             guard let generation else { return }
             composer.conversationDidChange(to: generation)
         }
+    }
+}
+
+/// Observes `composer.draft` and `composer.composedDraft` in a leaf view so
+/// keystrokes never invalidate `AgentChatSurfaceView.body` or update the timeline.
+private struct ChatComposerDraftObserver: View {
+    let composer: AgentComposerStore
+    let chat: AgentChatStore?
+    let skills: SkillsPaneStore?
+    let typingPromptPause: TypingPromptPause
+    let noteUserTyping: (@MainActor () -> Void)?
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: composer.composedDraft) { _, draft in
+                chat?.draftDidChange(to: draft)
+            }
+            .onChange(of: composer.draft) { oldDraft, newDraft in
+                guard oldDraft != newDraft else { return }
+                if newDraft.isEmpty {
+                    typingPromptPause.cancel()
+                } else {
+                    typingPromptPause.noteTyping()
+                    noteUserTyping?()
+                }
+            }
+            .onChange(of: composer.draft.hasPrefix("/"), initial: true) { _, opensMenu in
+                guard opensMenu, let skills else { return }
+                Task { await skills.loadIfNeeded() }
+            }
     }
 }
 

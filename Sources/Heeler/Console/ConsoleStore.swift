@@ -23,7 +23,23 @@ final class ConsoleStore {
         var isWorkingInBackgroundOnly = false
     }
 
+    /// Per-Agent focus metadata observed by an open `AgentDetailView` so
+    /// status or title ticks on sibling Agents do not invalidate it.
+    @MainActor
+    @Observable
+    final class AgentFocusCell {
+        var terminalID: String?
+        var status: AgentStatus?
+
+        init(terminalID: String? = nil, status: AgentStatus? = nil) {
+            self.terminalID = terminalID
+            self.status = status
+        }
+    }
+
     private(set) var agents: [ConsoleAgent] = []
+    @ObservationIgnored private var liveFocusByAgent: [ConsoleAgent.ID: (terminalID: String, status: AgentStatus)] = [:]
+    @ObservationIgnored private var agentFocusCells: [ConsoleAgent.ID: AgentFocusCell] = [:]
     /// Who `agents` lists. A view that only asks whether an Agent is there
     /// reads this, and is left alone by every change to what an Agent is doing.
     private(set) var listedAgentIDs: Set<ConsoleAgent.ID> = []
@@ -117,6 +133,15 @@ final class ConsoleStore {
     private(set) var chatDisplayAgents: [ConsoleAgent] = []
     /// Shared order for the Agents list and switcher, with global pins first.
     private(set) var switcherAgents: [ConsoleAgent] = []
+    /// Monotonic revision bumped on every change to `switcherAgents` or `switcherOrder`
+    /// so list presentation caches can validate in O(1) without scanning every Agent.
+    private(set) var switcherAgentsRevision: UInt64 = 0
+    /// Monotonic revision bumped on every change to `catalog`, `hostStatuses`,
+    /// `hostStandingFailures`, `hostsAwaitingSnapshot`, `hostSyncErrors`,
+    /// `hostIssues`, or `machineIssues`.
+    private(set) var hostListStateRevision: UInt64 = 0
+    /// Monotonic revision bumped on every change to `savedWorkspaceStructures`.
+    private(set) var savedWorkspaceStructuresRevision: UInt64 = 0
     private(set) var switcherOrder: AgentSwitcherOrder
     @ObservationIgnored private let switcherDefaults: UserDefaults
     private(set) var attentionAgentIDs: Set<ConsoleAgent.ID> = []
@@ -648,6 +673,9 @@ final class ConsoleStore {
             saveAgyProjectPermissionRules: { [weak self] rules, context, agent in
                 guard let self else { throw TransportError.cancelled }
                 return try await self.saveAgyProjectPermissionRules(rules, context: context, on: agent.hostID)
+            },
+            hostLatency: { [weak self] hostID in
+                self?.hostLatencies[hostID]
             }
         )
     }
@@ -684,7 +712,25 @@ final class ConsoleStore {
             over: HostServicesAgyProjectFileAccess(services: services))
     }
 
-    private func syncActionQueue(displayedLive: [ConsoleAgent]) {
+    private func currentReconnectingHostIDs() -> Set<Host.ID> {
+        var ids: Set<Host.ID> = []
+        for host in catalog {
+            switch hostStatuses[host.id] {
+            case .connecting, .reconnecting:
+                ids.insert(host.id)
+            case .connected where hostsAwaitingSnapshot.contains(host.id):
+                ids.insert(host.id)
+            default:
+                break
+            }
+        }
+        return ids
+    }
+
+    private func syncActionQueue(
+        displayedLive: [ConsoleAgent],
+        reconnectingHostIDs: Set<Host.ID>
+    ) {
         var activityDates: [ConsoleAgent.ID: Date] = [:]
         var summaries: [ConsoleAgent.ID: String] = [:]
         for row in displayedLive where row.agent.status != .working {
@@ -700,7 +746,8 @@ final class ConsoleStore {
         actionQueue.sync(
             agents: displayedLive,
             activityDates: activityDates,
-            messageSummaries: summaries)
+            messageSummaries: summaries,
+            reconnectingHostIDs: reconnectingHostIDs)
     }
 
     /// Pins or unpins the Agent and re-sorts the published list in the same
@@ -720,7 +767,11 @@ final class ConsoleStore {
     func setHosts(_ catalogHosts: [Host], hostsOutOfSight: Set<Host.ID>? = []) {
         let hosts = catalogHosts.filter(\.serverKind.isConfirmed)
         let incoming = Dictionary(hosts.map { ($0.id, $0) }) { _, last in last }
+        let catalogChanged = catalog != hosts
         catalog = hosts
+        if catalogChanged {
+            hostListStateRevision &+= 1
+        }
         updateSwarmTab()
         applyUsageChoices()
         // A tmux Host's stored paths are what a connection last resolved (ADR
@@ -2293,13 +2344,15 @@ final class ConsoleStore {
             let socketPath = layout.file(named: "transcript-index.sock")
             let pool = TranscriptIndexChannelPool()
             let client = ProjectedTranscriptClient(
-                transport: .httpOverSocketBridge(keepAlive: true) { [weak self] requestData in
+                transport: .httpOverSocketBridge(keepAlive: true) { [weak self] requestData, timeout in
                     guard let self,
                         let bridge = await self.liveTranscriptIndexSocketHost(for: hostID)
                     else {
-                        throw ProjectedTranscriptClientError.unavailable
+                        throw TransportError.sshUnreachable(
+                            detail: String(localized: "The Host is not connected."))
                     }
-                    return try await pool.exchange(requestData, socketPath: socketPath, over: bridge)
+                    return try await pool.exchange(
+                        requestData, timeout: timeout, socketPath: socketPath, over: bridge)
                 }
             )
             guard await client.isAvailable() else { return nil }
@@ -4034,12 +4087,16 @@ final class ConsoleStore {
         // activation, not gone. Publish that pending connection to every
         // surface, including the list and saved Chat banners. Removed Hosts
         // have no projection; explicit ended and suspended states stay intact.
+        var hostListStateChanged = false
         let previousStatuses = hostStatuses
         let nextStatuses = Dictionary(
             uniqueKeysWithValues: current.map { projection in
                 (projection.host.id, projection.status ?? .connecting)
             })
-        if hostStatuses != nextStatuses { hostStatuses = nextStatuses }
+        if hostStatuses != nextStatuses {
+            hostStatuses = nextStatuses
+            hostListStateChanged = true
+        }
         revalidateHostsLosingAServer(from: previousStatuses, to: nextStatuses, among: current)
         for (id, store) in agentUsageStores
         where nextStatuses[id] == .connected && previousStatuses[id] != .connected {
@@ -4062,6 +4119,7 @@ final class ConsoleStore {
             })
         if hostStandingFailures != nextStandingFailures {
             hostStandingFailures = nextStandingFailures
+            hostListStateChanged = true
         }
         let nextLatencies = Dictionary(
             uniqueKeysWithValues: current.compactMap { projection in
@@ -4081,7 +4139,10 @@ final class ConsoleStore {
             uniqueKeysWithValues: current.compactMap { projection in
                 projection.syncError.map { (projection.host.id, $0) }
             })
-        if hostSyncErrors != nextSyncErrors { hostSyncErrors = nextSyncErrors }
+        if hostSyncErrors != nextSyncErrors {
+            hostSyncErrors = nextSyncErrors
+            hostListStateChanged = true
+        }
         let nextEnvironmentNotices = Dictionary(
             uniqueKeysWithValues: current.compactMap { projection in
                 HerdrCoreEnvironmentNotice(names: projection.leakedEnvironmentNames)
@@ -4118,6 +4179,7 @@ final class ConsoleStore {
             current.lazy.filter(\.isAwaitingSnapshot).map(\.host.id))
         if hostsAwaitingSnapshot != nextAwaitingSnapshot {
             hostsAwaitingSnapshot = nextAwaitingSnapshot
+            hostListStateChanged = true
         }
         if !dismissedLaunchNotices.isEmpty {
             for projection in targetProjections {
@@ -4143,7 +4205,12 @@ final class ConsoleStore {
             hostsAwaitingFreshSnapshot = nextAwaitingFreshSnapshot
         }
         rebuildCapabilities()
-        rebuildHostIssues()
+        if rebuildHostIssues() {
+            hostListStateChanged = true
+        }
+        if hostListStateChanged {
+            hostListStateRevision &+= 1
+        }
         for (id, session) in composerSessions where scopedHostIDs == nil || scopedHostIDs?.contains(id.hostID) == true {
             let ready = isHostReadyForInput(id.hostID)
             if session.composer.isConnectionAvailable != ready {
@@ -4769,10 +4836,51 @@ final class ConsoleStore {
                 .map { (agent.id, $0) }
         })
         let nextAgents = unsorted.consoleSorted(serverOrder: serverOrder) { pinRanks[$0.id] }
-        if agents != nextAgents { agents = nextAgents }
+        if agents != nextAgents {
+            agents = nextAgents
+            updateAgentFocusCells(for: nextAgents)
+        }
         let listed = Set(unsorted.map(\.id))
         if listedAgentIDs != listed { listedAgentIDs = listed }
         rebuildChatDisplayAgents()
+    }
+
+    /// Per-Agent focus metadata cell for `AgentDetailView.focusViewingState`.
+    /// Reading this subscribes only to this Agent's `terminalID` and `status`,
+    /// leaving the detail untouched by sibling Agent updates.
+    func focusCell(for id: ConsoleAgent.ID) -> AgentFocusCell {
+        if let existing = agentFocusCells[id] {
+            return existing
+        }
+        let live = liveFocusByAgent[id]
+        let cell = AgentFocusCell(terminalID: live?.terminalID, status: live?.status)
+        agentFocusCells[id] = cell
+        return cell
+    }
+
+    private func updateAgentFocusCells(for nextAgents: [ConsoleAgent]) {
+        var nextLiveFocus: [ConsoleAgent.ID: (terminalID: String, status: AgentStatus)] = [:]
+        nextLiveFocus.reserveCapacity(nextAgents.count)
+        for row in nextAgents {
+            nextLiveFocus[row.id] = (row.agent.terminalID, row.agent.status)
+        }
+        liveFocusByAgent = nextLiveFocus
+        guard !agentFocusCells.isEmpty else { return }
+        for (id, cell) in agentFocusCells {
+            if let live = nextLiveFocus[id] {
+                if cell.terminalID != live.terminalID { cell.terminalID = live.terminalID }
+                if cell.status != live.status { cell.status = live.status }
+            } else {
+                if cell.terminalID != nil { cell.terminalID = nil }
+                if cell.status != nil { cell.status = nil }
+            }
+        }
+        if agentFocusCells.count > 128 {
+            let shownIDs = Set(agentViewers.values.map(\.agent))
+            agentFocusCells = agentFocusCells.filter { id, _ in
+                nextLiveFocus[id] != nil || shownIDs.contains(id)
+            }
+        }
     }
 
     private func rebuildCapabilities() {
@@ -4803,7 +4911,9 @@ final class ConsoleStore {
         }
     }
 
-    private func rebuildHostIssues() {
+    @discardableResult
+    private func rebuildHostIssues() -> Bool {
+        var changed = false
         let next = PerfTrace.span("console.host-issues") {
             catalog.compactMap { host in
                 ConsoleHostStatusPresentation(
@@ -4816,17 +4926,31 @@ final class ConsoleStore {
         }
         if hostIssues != next {
             hostIssues = next
+            changed = true
         }
         let nextMachines = perHostIssues(for: catalog)
         if machineIssues != nextMachines {
             machineIssues = nextMachines
+            changed = true
+        }
+        return changed
+    }
+
+    private static func sameHostBuffer(_ lhs: [Host], _ rhs: [Host]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs.isEmpty { return true }
+        return lhs.withUnsafeBufferPointer { lBuf in
+            rhs.withUnsafeBufferPointer { rBuf in
+                guard let lBase = lBuf.baseAddress, let rBase = rBuf.baseAddress else { return false }
+                return lBase == rBase
+            }
         }
     }
 
     /// One condition for each Host among `hosts`, reusing `machineIssues`
     /// when `hosts` matches the synced `catalog`.
     func machineIssues(for hosts: [Host]) -> [ConsoleHostStatusPresentation] {
-        hosts == catalog ? machineIssues : perHostIssues(for: hosts)
+        (Self.sameHostBuffer(hosts, catalog) || hosts == catalog) ? machineIssues : perHostIssues(for: hosts)
     }
 
     private func perHostIssues(for hosts: [Host]) -> [ConsoleHostStatusPresentation] {
@@ -4840,7 +4964,7 @@ final class ConsoleStore {
     /// Actionable status presentations for `hosts`, reusing `hostIssues` when
     /// `hosts` matches the synced `catalog`.
     func hostIssues(for hosts: [Host]) -> [ConsoleHostStatusPresentation] {
-        if hosts == catalog {
+        if Self.sameHostBuffer(hosts, catalog) || hosts == catalog {
             return hostIssues
         }
         return PerfTrace.span("console.host-issues") {
@@ -4945,30 +5069,31 @@ final class ConsoleStore {
         }
         if savedWorkspaceStructures != nextStructures {
             savedWorkspaceStructures = nextStructures
+            savedWorkspaceStructuresRevision &+= 1
         }
         let line = cachedOrOrderedSwitcherAgents(nextDisplay, savedStructures: nextStructures)
+        let reconnectingHostIDs = currentReconnectingHostIDs()
         let nextObservations = Dictionary(
             displayedLive.map { ($0.id, unreadObservation(for: $0)) },
             uniquingKeysWith: { first, _ in first })
         let unreadChanged = nextObservations != lastObservedUnreadObservations
-        let attention: Set<ConsoleAgent.ID>
-        if unreadChanged {
-            var nextAttention: Set<ConsoleAgent.ID> = []
-            for row in displayedLive {
-                switch row.agent.status.rawValue {
-                case "blocked", "done", "error": nextAttention.insert(row.id)
-                default: break
-                }
+        var liveAttention: Set<ConsoleAgent.ID> = []
+        for row in displayedLive {
+            switch row.agent.status.rawValue {
+            case "blocked", "done", "error": liveAttention.insert(row.id)
+            default: break
             }
+        }
+        if unreadChanged {
             lastObservedUnreadObservations = nextObservations
-            attention = nextAttention
             let viewed = Set(agentViewers.values.map(\.agent))
             unread.observe(observations: nextObservations, viewed: viewed)
-        } else {
-            attention = attentionAgentIDs
         }
+        let attention = liveAttention.union(
+            attentionAgentIDs.filter { reconnectingHostIDs.contains($0.hostID) }
+        )
         for viewer in agentViewers.values { unread.acknowledgeObservedViewer(viewer.agent) }
-        syncActionQueue(displayedLive: displayedLive)
+        syncActionQueue(displayedLive: displayedLive, reconnectingHostIDs: reconnectingHostIDs)
         let displayChanged = chatDisplayAgents != nextDisplay
         let switcherChanged = switcherAgents != line
         if displayChanged || switcherChanged || attentionAgentIDs != attention {
@@ -4979,9 +5104,14 @@ final class ConsoleStore {
                     chatDisplayPublicationCount += 1
                 #endif
             }
-            if switcherChanged { switcherAgents = line }
+            if switcherChanged {
+                switcherAgents = line
+                switcherAgentsRevision &+= 1
+            }
             if attentionAgentIDs != attention {
-                let cleared = attentionAgentIDs.subtracting(attention)
+                let cleared = attentionAgentIDs
+                    .subtracting(attention)
+                    .filter { !reconnectingHostIDs.contains($0.hostID) }
                 attentionAgentIDs = attention
                 if !cleared.isEmpty {
                     AgentNotificationCleaner.removeDelivered(for: cleared)
@@ -5031,6 +5161,7 @@ final class ConsoleStore {
     func setSwitcherOrder(_ order: AgentSwitcherOrder) {
         guard switcherOrder != order else { return }
         switcherOrder = order
+        switcherAgentsRevision &+= 1
         ConsoleListPresentationStore.saveSwitcherOrder(order, in: switcherDefaults)
         nextChatDisplayPublication = nil
         rebuildChatDisplayAgents()
@@ -6749,93 +6880,249 @@ extension ConsoleStore {
 }
 
 protocol TranscriptIndexSocketHost: Sendable {
+    var isConnected: Bool { get async }
     func openTranscriptIndexChannel(socketPath: String) async throws -> any HeelerSSHAPIChannel
 }
 
-/// Reuses a single persistent HTTP/1.1 keep-alive `direct-streamlocal` channel per
-/// live transport + socket path, eliminating per-poll SSH channel open/close RTTs
-/// and automatically retrying once on a fresh channel if the socket closes.
+extension TranscriptIndexSocketHost {
+    var isConnected: Bool {
+        get async { true }
+    }
+}
+
+/// Reuses up to two concurrent persistent HTTP/1.1 keep-alive `direct-streamlocal`
+/// channels per live transport + socket path, eliminating per-poll SSH channel
+/// open/close RTTs, bounding every exchange (open + write + read loop + retry)
+/// to one shared deadline, and preventing a slow `/v1/blob` from blocking
+/// `/v1/health` or `/v1/since`.
 actor TranscriptIndexChannelPool {
-    private struct Slot {
+    private static let maxConcurrentChannels = 2
+    private static let minimumRetryRemaining: Duration = .milliseconds(500)
+
+    private struct Slot: Sendable {
         let bridgeID: ObjectIdentifier?
         let socketPath: String
         let channel: any HeelerSSHAPIChannel
         var leftover: Data
     }
 
-    private var slot: Slot?
+    private struct PermitWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private var idleSlots: [Slot] = []
+    private var activeCount = 0
+    private var waiters: [PermitWaiter] = []
 
     func exchange(
         _ requestData: Data,
+        timeout: Duration = .seconds(10),
         socketPath: String,
         over bridge: any TranscriptIndexSocketHost
     ) async throws -> Data {
+        let deadline = ContinuousClock.now + max(timeout, .zero)
+        try await acquirePermit(until: deadline)
+        defer { releasePermit() }
+
         let bridgeID: ObjectIdentifier? = (type(of: bridge) is AnyClass)
             ? ObjectIdentifier(bridge as AnyObject)
             : nil
 
-        if let existing = slot,
-            existing.bridgeID == bridgeID,
-            existing.socketPath == socketPath,
-            bridgeID != nil
-        {
-            slot = nil
+        let (existing, stale) = popMatchingSlot(bridgeID: bridgeID, socketPath: socketPath)
+        for staleSlot in stale {
+            Task { try? await staleSlot.channel.close(timeout: .seconds(1)) }
+        }
+
+        if let existing {
             do {
                 return try await sendOnChannel(
                     existing.channel,
                     initialBuffer: existing.leftover,
                     requestData: requestData,
+                    deadline: deadline,
                     bridgeID: bridgeID,
                     socketPath: socketPath)
+            } catch is CancellationError {
+                try? await existing.channel.close(timeout: .milliseconds(250))
+                throw CancellationError()
+            } catch TransportError.timedOut {
+                try? await existing.channel.close(timeout: .milliseconds(250))
+                throw TransportError.timedOut
             } catch {
-                try? await existing.channel.close(timeout: .seconds(1))
-                // Fall through and retry once on a brand-new channel.
+                try? await existing.channel.close(timeout: .milliseconds(250))
+                let remaining = deadline - ContinuousClock.now
+                guard remaining >= Self.minimumRetryRemaining else {
+                    throw TransportError.timedOut
+                }
+                guard await bridge.isConnected else {
+                    throw TransportError.sshUnreachable(
+                        detail: String(localized: "The Host is not connected."))
+                }
+                // Fall through and retry once on a brand-new channel within the shared deadline.
             }
-        } else if let stale = slot {
-            slot = nil
-            try? await stale.channel.close(timeout: .seconds(1))
         }
 
-        let fresh = try await bridge.openTranscriptIndexChannel(socketPath: socketPath)
+        let openRemaining = deadline - ContinuousClock.now
+        guard openRemaining > .zero else {
+            throw TransportError.timedOut
+        }
+        let fresh: any HeelerSSHAPIChannel
+        do {
+            fresh = try await AsyncDeadline.run(for: openRemaining) {
+                let channel = try await bridge.openTranscriptIndexChannel(socketPath: socketPath)
+                if Task.isCancelled {
+                    try? await channel.close(timeout: .milliseconds(250))
+                    throw CancellationError()
+                }
+                return channel
+            }
+        } catch is AsyncDeadlineError {
+            throw TransportError.timedOut
+        }
         do {
             return try await sendOnChannel(
                 fresh,
                 initialBuffer: Data(),
                 requestData: requestData,
+                deadline: deadline,
                 bridgeID: bridgeID,
                 socketPath: socketPath)
         } catch {
-            try? await fresh.close(timeout: .seconds(1))
+            try? await fresh.close(timeout: .milliseconds(250))
             throw error
         }
+    }
+
+    private func acquirePermit(until deadline: ContinuousClock.Instant) async throws {
+        try Task.checkCancellation()
+        let remaining = deadline - ContinuousClock.now
+        guard remaining > .zero else {
+            throw TransportError.timedOut
+        }
+        if activeCount < Self.maxConcurrentChannels {
+            activeCount += 1
+            return
+        }
+        let waiterID = UUID()
+        let granted = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if activeCount < Self.maxConcurrentChannels {
+                    activeCount += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                let timeoutTask = Task { [weak self] in
+                    guard (try? await Task.sleep(for: remaining)) != nil else { return }
+                    await self?.cancelWaiter(waiterID)
+                }
+                waiters.append(PermitWaiter(id: waiterID, continuation: continuation, timeoutTask: timeoutTask))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID) }
+        }
+        if !granted {
+            try Task.checkCancellation()
+            throw TransportError.timedOut
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let removed = waiters.remove(at: index)
+        removed.timeoutTask?.cancel()
+        removed.continuation.resume(returning: false)
+    }
+
+    private func releasePermit() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.timeoutTask?.cancel()
+            next.continuation.resume(returning: true)
+            return
+        }
+        if activeCount > 0 {
+            activeCount -= 1
+        }
+    }
+
+    private func popMatchingSlot(
+        bridgeID: ObjectIdentifier?,
+        socketPath: String
+    ) -> (matched: Slot?, stale: [Slot]) {
+        var matched: Slot?
+        var stale: [Slot] = []
+        var kept: [Slot] = []
+        for slot in idleSlots {
+            if bridgeID != nil, slot.bridgeID == bridgeID, slot.socketPath == socketPath {
+                if matched == nil {
+                    matched = slot
+                } else {
+                    kept.append(slot)
+                }
+            } else {
+                stale.append(slot)
+            }
+        }
+        idleSlots = kept
+        return (matched, stale)
+    }
+
+    private func returnSlot(_ slot: Slot) -> (any HeelerSSHAPIChannel)? {
+        if idleSlots.count < Self.maxConcurrentChannels {
+            idleSlots.append(slot)
+            return nil
+        }
+        return slot.channel
     }
 
     private func sendOnChannel(
         _ channel: any HeelerSSHAPIChannel,
         initialBuffer: Data,
         requestData: Data,
+        deadline: ContinuousClock.Instant,
         bridgeID: ObjectIdentifier?,
         socketPath: String
     ) async throws -> Data {
-        try await channel.write(requestData, timeout: .seconds(10))
+        let writeRemaining = deadline - ContinuousClock.now
+        guard writeRemaining > .zero else {
+            try? await channel.close(timeout: .milliseconds(250))
+            throw TransportError.timedOut
+        }
+        try await channel.write(requestData, timeout: writeRemaining)
         var buffer = initialBuffer
         while true {
             if let responseLength = ProjectedTranscriptClient.completeHTTP1ResponseLength(buffer) {
                 let response = Data(buffer.prefix(responseLength))
                 let remainder = Data(buffer.dropFirst(responseLength))
                 if bridgeID != nil, !ProjectedTranscriptClient.http1ResponseRequestsClose(response) {
-                    slot = Slot(bridgeID: bridgeID, socketPath: socketPath, channel: channel, leftover: remainder)
+                    if let overflow = returnSlot(
+                        Slot(bridgeID: bridgeID, socketPath: socketPath, channel: channel, leftover: remainder))
+                    {
+                        try? await overflow.close(timeout: .seconds(1))
+                    }
                 } else {
-                    try? await channel.close(timeout: .seconds(2))
+                    try? await channel.close(timeout: .seconds(1))
                 }
                 return response
             }
-            guard let chunk = try await channel.read(maximumBytes: 64 * 1024, timeout: .seconds(10)),
+            let readRemaining = deadline - ContinuousClock.now
+            guard readRemaining > .zero else {
+                try? await channel.close(timeout: .milliseconds(250))
+                throw TransportError.timedOut
+            }
+            guard let chunk = try await channel.read(maximumBytes: 64 * 1024, timeout: readRemaining),
                 !chunk.isEmpty
             else {
-                try? await channel.close(timeout: .seconds(1))
+                try? await channel.close(timeout: .milliseconds(500))
                 if buffer.isEmpty {
-                    throw ProjectedTranscriptClientError.invalidResponse
+                    throw TransportError.sshUnreachable(
+                        detail: String(localized: "The transcript index socket closed."))
                 }
                 return buffer
             }
@@ -6844,8 +7131,9 @@ actor TranscriptIndexChannelPool {
     }
 
     func close() async {
-        if let existing = slot {
-            slot = nil
+        let slotsToClose = idleSlots
+        idleSlots.removeAll()
+        for existing in slotsToClose {
             try? await existing.channel.close(timeout: .seconds(1))
         }
     }

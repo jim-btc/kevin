@@ -1065,6 +1065,67 @@ struct AgentDetailHeaderUsageTests {
         #expect(AgentTerminalTopInset.resolve(statusBarInset: 59, windowControlsHeight: 0, isDuoInnerPortrait: false) == 59)
         #expect(AgentTerminalTopInset.resolve(statusBarInset: 82, windowControlsHeight: 0, isDuoInnerPortrait: true) == 4)
         #expect(AgentTerminalTopInset.resolve(statusBarInset: 82, windowControlsHeight: 38, isDuoInnerPortrait: true) == 38)
+        #expect(
+            AgentTerminalTopInset.resolve(
+                statusBarInset: 64, windowControlsHeight: 0, isDuoInnerPortrait: false, isDuoOuterDisplay: true) == 4)
+        #expect(
+            AgentTerminalTopInset.resolve(
+                statusBarInset: 64, windowControlsHeight: 38, isDuoInnerPortrait: false, isDuoOuterDisplay: true) == 38)
+    }
+
+    @MainActor @Test func sessionContextTextPrefersTerminalPercentageOverRawTokenCount() {
+        #expect(AgentSessionContextText.resolve(terminalStatusText: "87%", transcriptContextTokens: 454_334) == "87%")
+        #expect(AgentSessionContextText.resolve(terminalStatusText: nil, transcriptContextTokens: 454_334) == "454K")
+        #expect(AgentSessionContextText.resolve(terminalStatusText: "", transcriptContextTokens: 454_334) == "454K")
+        #expect(AgentSessionContextText.resolve(terminalStatusText: nil, transcriptContextTokens: nil) == nil)
+    }
+
+    @MainActor @Test func duoInnerPanelMatchesBothPhoneAndPadIdiomsWhileCoverStaysPhoneOnly() {
+        let innerPortrait = CGSize(width: 2007, height: 2853)
+        let innerLandscape = CGSize(width: 2853, height: 2007)
+        let outerCover = CGSize(width: 1398, height: 2034)
+        let regularIPad = CGSize(width: 2064, height: 2752)
+
+        #expect(AgentDuoDisplay.isInnerDisplay(nativePixelSize: innerPortrait, idiom: .phone))
+        #expect(AgentDuoDisplay.isInnerDisplay(nativePixelSize: innerPortrait, idiom: .pad))
+        #expect(AgentDuoDisplay.isInnerDisplay(nativePixelSize: innerLandscape, idiom: .pad))
+        #expect(!AgentDuoDisplay.isInnerDisplay(nativePixelSize: regularIPad, idiom: .pad))
+        #expect(!AgentDuoDisplay.isInnerDisplay(nativePixelSize: outerCover, idiom: .phone))
+
+        #expect(AgentDuoDisplay.isOuterDisplay(nativePixelSize: outerCover, idiom: .phone))
+        #expect(!AgentDuoDisplay.isOuterDisplay(nativePixelSize: innerPortrait, idiom: .phone))
+    }
+
+    @MainActor @Test func statusBarScrimStyleAdaptsBetweenRegularPhoneAndDuo() {
+        // Regular iPhone / iPad: full-width frosted top band over the status bar.
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 59, isDuoInnerPortrait: false, isDuoOuterDisplay: false)
+                == .topBand(height: 59, fadeTail: AgentStatusBarScrimStyle.defaultFadeTail))
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 24, isDuoInnerPortrait: false, isDuoOuterDisplay: false)
+                == .topBand(height: 24, fadeTail: AgentStatusBarScrimStyle.defaultFadeTail))
+
+        // iPhone Duo portrait & cover panels: compact top-trailing corner cluster only.
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 82, isDuoInnerPortrait: true, isDuoOuterDisplay: false)
+                == .trailingCorner(width: AgentStatusBarScrimStyle.duoCornerWidth, height: 92))
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 36, isDuoInnerPortrait: false, isDuoOuterDisplay: true)
+                == .trailingCorner(
+                    width: AgentStatusBarScrimStyle.duoCornerWidth,
+                    height: AgentStatusBarScrimStyle.duoCornerMinHeight))
+
+        // Duo unfolded landscape or zero top inset: no top scrim.
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 0, isDuoInnerPortrait: false, isDuoOuterDisplay: false) == .none)
+        #expect(
+            AgentStatusBarScrimStyle.resolve(
+                statusBarInset: 0, isDuoInnerPortrait: true, isDuoOuterDisplay: false) == .none)
     }
 
     @MainActor @Test func statusLocationResolvesRepoNameAndFolderAcrossCheckoutShapes() throws {

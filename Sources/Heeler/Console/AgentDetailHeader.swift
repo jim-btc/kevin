@@ -1329,6 +1329,11 @@ struct AgentHeaderUsageSummary: Equatable, Sendable {
         }
     }
 
+    struct BadgeSegment: Equatable, Sendable {
+        let text: String
+        let pressureLevel: PressureLevel
+    }
+
     struct WindowSummary: Equatable, Sendable, Identifiable {
         let id: String
         let shortLabel: String
@@ -1615,6 +1620,47 @@ struct AgentHeaderUsageSummary: Equatable, Sendable {
         }
         return window.id.isEmpty ? "Quota" : window.id
     }
+
+    static func badgeSegments(for text: String, summary: AgentHeaderUsageSummary) -> [BadgeSegment] {
+        let parts = text.split(separator: "·").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return [] }
+        return parts.map { part in
+            if let percent = parsedTrailingPercent(in: part) {
+                return BadgeSegment(text: part, pressureLevel: PressureLevel(usedPercent: percent))
+            }
+            for row in summary.rows {
+                for window in row.windows {
+                    if window.compactText == part
+                        || badgeWindowText(window, program: row.program) == part
+                    {
+                        return BadgeSegment(
+                            text: part,
+                            pressureLevel: PressureLevel(usedPercent: window.usedPercent))
+                    }
+                }
+            }
+            return BadgeSegment(text: part, pressureLevel: summary.pressureLevel)
+        }
+    }
+
+    private static func parsedTrailingPercent(in segment: String) -> Int? {
+        let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("%") else { return nil }
+        let beforePercent = trimmed.dropLast()
+        var digitStart = beforePercent.endIndex
+        while digitStart > beforePercent.startIndex {
+            let prev = beforePercent.index(before: digitStart)
+            if beforePercent[prev].isASCII, beforePercent[prev].isNumber {
+                digitStart = prev
+            } else {
+                break
+            }
+        }
+        guard digitStart < beforePercent.endIndex else { return nil }
+        return Int(beforePercent[digitStart..<beforePercent.endIndex])
+    }
 }
 
 /// Subscription Usage submenu embedded in both the title pill menu and More menu.
@@ -1667,36 +1713,100 @@ private struct AgentHeaderUsageMenuContent: View {
     }
 }
 
-/// Compact glass capsule shown opportunistically beside the title pill on wide
-/// bars, tinted by subscription pressure and opening the full usage breakdown.
-private struct AgentHeaderUsageBadge: View {
-    let summary: AgentHeaderUsageSummary
-    let badgeText: String
-    let palette: TerminalThemePalette
-    let onRefresh: (@MainActor () -> Void)?
+/// Renders per-window usage segments (`5h 3% · 7d 93%`) so each window carries
+/// its own pressure dot and tint instead of applying the maximum pressure across
+/// every window.
+private struct AgentUsageBadgeSegmentsView: View {
+    let segments: [AgentHeaderUsageSummary.BadgeSegment]
+    let fallbackText: String
+    let fontSize: CGFloat
+    let dotSize: CGFloat
+    let spacing: CGFloat
+    let successColor: Color
+    let primaryNeutralColor: Color
+    let secondaryNeutralColor: Color
+    let separatorColor: Color
 
-    private var tintColor: Color {
-        switch summary.pressureLevel {
-        case .normal: palette.success
+    private var hasPressuredSegment: Bool {
+        segments.contains { $0.pressureLevel != .normal }
+    }
+
+    private func pressureColor(for level: AgentHeaderUsageSummary.PressureLevel) -> Color {
+        switch level {
+        case .normal: successColor
         case .elevated: Color(uiColor: .systemOrange)
         case .high: Color(uiColor: .systemRed)
         }
     }
 
     var body: some View {
+        HStack(spacing: spacing) {
+            if segments.isEmpty {
+                Circle()
+                    .fill(successColor)
+                    .frame(width: dotSize, height: dotSize)
+                    .accessibilityHidden(true)
+                Text(verbatim: fallbackText)
+                    .font(.system(size: fontSize, weight: .medium).monospacedDigit())
+                    .foregroundStyle(primaryNeutralColor)
+            } else {
+                if !hasPressuredSegment {
+                    Circle()
+                        .fill(successColor)
+                        .frame(width: dotSize, height: dotSize)
+                        .accessibilityHidden(true)
+                }
+                ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                    if index > 0 {
+                        Text(verbatim: "·")
+                            .font(.system(size: fontSize, weight: .medium))
+                            .foregroundStyle(separatorColor)
+                    }
+                    if segment.pressureLevel != .normal {
+                        HStack(spacing: spacing) {
+                            Circle()
+                                .fill(pressureColor(for: segment.pressureLevel))
+                                .frame(width: dotSize, height: dotSize)
+                                .accessibilityHidden(true)
+                            Text(verbatim: segment.text)
+                                .font(.system(size: fontSize, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(pressureColor(for: segment.pressureLevel))
+                        }
+                    } else {
+                        Text(verbatim: segment.text)
+                            .font(.system(size: fontSize, weight: .medium).monospacedDigit())
+                            .foregroundStyle(index == 0 ? primaryNeutralColor : secondaryNeutralColor)
+                    }
+                }
+            }
+        }
+        .lineLimit(1)
+    }
+}
+
+/// Compact glass capsule shown opportunistically beside the title pill on wide
+/// bars, tinted per window by subscription pressure and opening the full usage breakdown.
+private struct AgentHeaderUsageBadge: View {
+    let summary: AgentHeaderUsageSummary
+    let badgeText: String
+    let palette: TerminalThemePalette
+    let onRefresh: (@MainActor () -> Void)?
+
+    var body: some View {
+        let segments = AgentHeaderUsageSummary.badgeSegments(for: badgeText, summary: summary)
         Menu {
             AgentHeaderUsageMenuContent(summary: summary, onRefresh: onRefresh)
         } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(tintColor)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-                Text(verbatim: badgeText)
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(summary.pressureLevel == .normal ? palette.foreground : tintColor)
-                    .lineLimit(1)
-            }
+            AgentUsageBadgeSegmentsView(
+                segments: segments,
+                fallbackText: badgeText,
+                fontSize: 12,
+                dotSize: 7,
+                spacing: 5,
+                successColor: palette.success,
+                primaryNeutralColor: palette.foreground,
+                secondaryNeutralColor: palette.foreground,
+                separatorColor: palette.foreground.opacity(0.55))
             .padding(.horizontal, 11)
             .frame(height: AgentDetailHeader.controlSize)
             .contentShape(.capsule)
@@ -1977,20 +2087,148 @@ extension EnvironmentValues {
 }
 
 /// Computes the top inset for `AgentTerminalView` so compact notched phones and
-/// windowed iPads keep full status/control clearance while Duo Large Portrait
-/// reclaims the ~82 pt dead band above line 1 (matching Chat mode).
+/// windowed iPads keep full status/control clearance while Duo portrait and
+/// outer cover panels reclaim the dead band above line 1 (matching Chat mode).
 enum AgentTerminalTopInset {
     static let duoInnerPortraitInset: CGFloat = 4
 
     static func resolve(
         statusBarInset: CGFloat,
         windowControlsHeight: CGFloat,
-        isDuoInnerPortrait: Bool
+        isDuoInnerPortrait: Bool,
+        isDuoOuterDisplay: Bool = false
     ) -> CGFloat {
-        if isDuoInnerPortrait {
+        if isDuoInnerPortrait || isDuoOuterDisplay {
             return max(windowControlsHeight, duoInnerPortraitInset)
         }
         return max(statusBarInset, windowControlsHeight)
+    }
+}
+
+/// Resolves the compact context meter text for Chat so it stays in sync with
+/// Terminal: prefers live terminal-scraped context percentages (e.g. `87%`)
+/// over raw unnormalized transcript token counts (e.g. `454K`), which also
+/// go stale on projected transcripts where only gated tool calls hydrate.
+enum AgentSessionContextText {
+    static func resolve(terminalStatusText: String?, transcriptContextTokens: Int?) -> String? {
+        if let terminalStatusText, !terminalStatusText.isEmpty {
+            return terminalStatusText
+        }
+        return transcriptContextTokens.map(AgentSessionUsage.compactTokens)
+    }
+}
+
+/// Selects the frosted status-bar backdrop treatment for Agent detail surfaces.
+/// Regular iPhones and iPads have a full-width top status bar, while iPhone Duo
+/// portrait/cover panels place only a compact status cluster in the top-trailing
+/// corner (and unfolded Duo landscape puts it in the system side rail).
+enum AgentStatusBarScrimStyle: Equatable, Sendable {
+    case none
+    case topBand(height: CGFloat, fadeTail: CGFloat)
+    case trailingCorner(width: CGFloat, height: CGFloat)
+
+    static let defaultFadeTail: CGFloat = 20
+    static let duoCornerWidth: CGFloat = 148
+    static let duoCornerMinHeight: CGFloat = 54
+
+    static func resolve(
+        statusBarInset: CGFloat,
+        isDuoInnerPortrait: Bool,
+        isDuoOuterDisplay: Bool
+    ) -> Self {
+        guard statusBarInset > 0 else { return .none }
+        if isDuoInnerPortrait || isDuoOuterDisplay {
+            return .trailingCorner(
+                width: duoCornerWidth,
+                height: max(statusBarInset + 10, duoCornerMinHeight))
+        }
+        return .topBand(height: statusBarInset, fadeTail: defaultFadeTail)
+    }
+}
+
+/// Subtle frosted material + theme-colored fade behind the system status bar so
+/// scrolling Chat messages (or Duo top-right terminal cells) stay legible under
+/// the clock and status icons without adding a hard bar.
+struct AgentStatusBarScrim: View {
+    let color: Color
+    let style: AgentStatusBarScrimStyle
+
+    var body: some View {
+        switch style {
+        case .none:
+            EmptyView()
+        case let .topBand(height, fadeTail):
+            let total = height + fadeTail
+            let solidStop = total > 0 ? min(0.95, height / total) : 0.75
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .opacity(0.35)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0),
+                                .init(color: .black.opacity(0.55), location: solidStop),
+                                .init(color: .clear, location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom)
+                    )
+                LinearGradient(
+                    stops: [
+                        .init(color: color, location: 0),
+                        .init(color: color.opacity(0.92), location: solidStop * 0.72),
+                        .init(color: color.opacity(0.68), location: solidStop),
+                        .init(color: color.opacity(0), location: 1),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: total)
+            .ignoresSafeArea(.container, edges: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        case let .trailingCorner(width, height):
+            let mask = RadialGradient(
+                stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black.opacity(0.85), location: 0.55),
+                    .init(color: .clear, location: 1),
+                ],
+                center: .topTrailing,
+                startRadius: 8,
+                endRadius: max(width, height))
+            ZStack {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask(mask)
+                Rectangle()
+                    .fill(color.opacity(0.58))
+                    .mask(mask)
+            }
+            .frame(width: width, height: height)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .ignoresSafeArea(.container, edges: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Pure hardware-panel checks for iPhone Duo's unique native resolutions
+/// (`1398 × 2034` cover display, `2007 × 2853` unfolded inner display).
+/// Unfolded Duo inner panels can report `.pad` user-interface idiom on iOS 27,
+/// so inner-panel detection must not require `.phone`.
+enum AgentDuoDisplay {
+    static func isOuterDisplay(nativePixelSize size: CGSize, idiom: UIUserInterfaceIdiom) -> Bool {
+        let coverPanel = min(size.width, size.height) == 1398 && max(size.width, size.height) == 2034
+        return idiom == .phone && coverPanel
+    }
+
+    static func isInnerDisplay(nativePixelSize size: CGSize, idiom: UIUserInterfaceIdiom) -> Bool {
+        let innerPanel = min(size.width, size.height) == 2007 && max(size.width, size.height) == 2853
+        return (idiom == .phone || idiom == .pad) && innerPanel
     }
 }
 
@@ -1999,17 +2237,17 @@ extension UIWindow {
     /// Display Zoom.
     var isDuoOuterDisplay: Bool {
         guard let display = windowScene?.screen else { return false }
-        let size = display.nativeBounds.size
-        let coverPanel = min(size.width, size.height) == 1398 && max(size.width, size.height) == 2034
-        return traitCollection.userInterfaceIdiom == .phone && coverPanel
+        return AgentDuoDisplay.isOuterDisplay(
+            nativePixelSize: display.nativeBounds.size,
+            idiom: traitCollection.userInterfaceIdiom)
     }
 
     /// Whether the window is on the unfolded Duo inner panel (2007 x 2853 native pixels).
     var isDuoInnerDisplay: Bool {
         guard let display = windowScene?.screen else { return false }
-        let size = display.nativeBounds.size
-        let innerPanel = min(size.width, size.height) == 2007 && max(size.width, size.height) == 2853
-        return traitCollection.userInterfaceIdiom == .phone && innerPanel
+        return AgentDuoDisplay.isInnerDisplay(
+            nativePixelSize: display.nativeBounds.size,
+            idiom: traitCollection.userInterfaceIdiom)
     }
 }
 
@@ -2085,22 +2323,31 @@ private struct AgentDetailToolbar: ViewModifier {
             .environment(\.detailTopChromeInset, portraitHeaderFrame.map { AgentDetailHeader.contentClearance(top: $0.minY) } ?? nativeInset)
             .toolbarVerticalBehavior(.disabled)
             .background {
-                WindowReader(onWindow: mounted.attach, onLayout: {
+                WindowReader(onWindow: { window in
+                    mounted.attach(window)
+                    Task { @MainActor in
+                        syncDisplayTraits(from: window)
+                    }
+                }, onLayout: {
                     guard let window = mounted.window else { return }
-                    let outer = window.isDuoOuterDisplay
-                    if outerDisplay != outer { outerDisplay = outer }
-                    let inner = window.isDuoInnerDisplay
-                    let isInnerPort = inner && window.bounds.height > window.bounds.width
-                    let isInnerLand = inner && window.bounds.width > window.bounds.height
-                    if innerPortrait != isInnerPort { innerPortrait = isInnerPort }
-                    if innerLandscape != isInnerLand { innerLandscape = isInnerLand }
-                    let frame = outer && window.bounds.height > window.bounds.width ? Self.statusBandRow(in: window) : nil
-                    if portraitHeaderFrame != frame { portraitHeaderFrame = frame }
+                    syncDisplayTraits(from: window)
                 })
                 if outerDisplay && portraitHeaderFrame == nil {
                     NavigationBarTopReader { band = $0 }
                 }
             }
+    }
+
+    private func syncDisplayTraits(from window: UIWindow) {
+        let outer = window.isDuoOuterDisplay
+        if outerDisplay != outer { outerDisplay = outer }
+        let inner = window.isDuoInnerDisplay
+        let isInnerPort = inner && window.bounds.height > window.bounds.width
+        let isInnerLand = inner && window.bounds.width > window.bounds.height
+        if innerPortrait != isInnerPort { innerPortrait = isInnerPort }
+        if innerLandscape != isInnerLand { innerLandscape = isInnerLand }
+        let frame = outer && window.bounds.height > window.bounds.width ? Self.statusBandRow(in: window) : nil
+        if portraitHeaderFrame != frame { portraitHeaderFrame = frame }
     }
 
     /// UIKit's bar region leaves room for the live status items on the cover display.
@@ -2126,11 +2373,13 @@ struct AgentDetailViewport<Content: View>: View {
     let window: UIWindow?
     @ViewBuilder let content: () -> Content
     @Environment(\.fitsAgentDetailToWindow) private var fitsWindow
+    @Environment(\.isDuoInnerPortrait) private var isDuoInnerPortrait
     @Environment(\.isDuoInnerLandscape) private var isDuoInnerLandscape
     @Environment(\.layoutDirection) private var direction
 
     var body: some View {
-        let ignoredEdges: Edge.Set = fitsWindow ? .all : (isDuoInnerLandscape ? .horizontal : [])
+        let ignoredEdges: Edge.Set =
+            fitsWindow ? .all : (isDuoInnerLandscape ? .horizontal : (isDuoInnerPortrait ? .top : []))
         GeometryReader { proxy in
             let frame = proxy.frame(in: .global)
             let safe = fitsWindow ? window.map { $0.bounds.inset(by: $0.safeAreaInsets) } : nil
@@ -2658,24 +2907,20 @@ struct AgentBottomControlBar: View {
     }
 
     private func bottomUsageBadge(summary: AgentHeaderUsageSummary, text: String) -> some View {
-        let tintColor: Color = switch summary.pressureLevel {
-        case .normal: model.palette.success
-        case .elevated: Color(uiColor: .systemOrange)
-        case .high: Color(uiColor: .systemRed)
-        }
+        let segments = AgentHeaderUsageSummary.badgeSegments(for: text, summary: summary)
         return Menu {
             AgentHeaderUsageMenuContent(summary: summary, onRefresh: model.onRefreshUsage)
         } label: {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(tintColor)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-                Text(verbatim: text)
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(summary.pressureLevel == .normal ? Color(uiColor: .label) : tintColor)
-                    .lineLimit(1)
-            }
+            AgentUsageBadgeSegmentsView(
+                segments: segments,
+                fallbackText: text,
+                fontSize: 11.5,
+                dotSize: 6,
+                spacing: 4,
+                successColor: model.palette.success,
+                primaryNeutralColor: Color(uiColor: .label),
+                secondaryNeutralColor: Color(uiColor: .label),
+                separatorColor: Color(uiColor: .secondaryLabel))
             .padding(.horizontal, 9)
             .frame(height: Self.controlHeight)
             .background(pillFill, in: Capsule())
@@ -3390,36 +3635,20 @@ struct AgentBottomClosedFooter: View {
     }
 
     private func usageItem(summary: AgentHeaderUsageSummary, text: String) -> some View {
-        let tintColor: Color = switch summary.pressureLevel {
-        case .normal: model.palette.success
-        case .elevated: Color(uiColor: .systemOrange)
-        case .high: Color(uiColor: .systemRed)
-        }
-        let parts = text.split(separator: "·", maxSplits: 1).map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let segments = AgentHeaderUsageSummary.badgeSegments(for: text, summary: summary)
         return Menu {
             AgentHeaderUsageMenuContent(summary: summary, onRefresh: model.onRefreshUsage)
         } label: {
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(tintColor)
-                    .frame(width: 5.5, height: 5.5)
-                    .accessibilityHidden(true)
-                if parts.count == 2 {
-                    Text(verbatim: parts[0])
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(summary.pressureLevel == .normal ? Color(uiColor: .label).opacity(0.84) : tintColor)
-                    Text(verbatim: "· \(parts[1])")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(verbatim: text)
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(summary.pressureLevel == .normal ? Color(uiColor: .label).opacity(0.84) : tintColor)
-                }
-            }
-            .lineLimit(1)
+            AgentUsageBadgeSegmentsView(
+                segments: segments,
+                fallbackText: text,
+                fontSize: 11,
+                dotSize: 5.5,
+                spacing: 4,
+                successColor: model.palette.success,
+                primaryNeutralColor: Color(uiColor: .label).opacity(0.84),
+                secondaryNeutralColor: Color(uiColor: .secondaryLabel),
+                separatorColor: Color(uiColor: .secondaryLabel))
             .fixedSize()
             .padding(.vertical, Self.touchSlop)
             .contentShape(Rectangle())
