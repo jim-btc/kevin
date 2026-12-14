@@ -10,6 +10,7 @@ import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
 import dev.kevin.android.ssh.CmuxClient
 import dev.kevin.android.ui.TerminalLinkResolver
+import dev.kevin.android.ui.formatWorkingElapsed
 import dev.kevin.android.ui.normalizeEmptyWebLinks
 import dev.kevin.android.ui.parseInlineMarkdown
 import dev.kevin.android.ui.shortQuotaWindowLabel
@@ -330,5 +331,13 @@ class V046ChatFixesTest {
         assertEquals("7d", shortQuotaWindowLabel("7-day weekly"))
         assertEquals("24h", shortQuotaWindowLabel("Daily quota"))
         assertEquals("pro", shortQuotaWindowLabel("Gemini Pro"))
+    }
+
+    @Test
+    fun formatWorkingElapsedShowsSecondsAndMinutesCleanly() {
+        assertEquals("", formatWorkingElapsed(0))
+        assertEquals("", formatWorkingElapsed(1))
+        assertEquals("5s", formatWorkingElapsed(5))
+        assertEquals("1m 14s", formatWorkingElapsed(74))
     }
 }

@@ -10,6 +10,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -68,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -107,6 +113,7 @@ import dev.kevin.android.viewmodel.ChatSessionState
 import dev.kevin.android.viewmodel.DetailSurface
 import dev.kevin.android.viewmodel.PendingChatEcho
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -136,7 +143,11 @@ fun AgentDetailTopBar(
             }
 
             if (agent != null) {
-                AgentStatusDot(agent.status, sizeDp = 8)
+                if (agent.status == AgentStatus.WORKING) {
+                    PulsingWorkingDot(sizeDp = 8)
+                } else {
+                    AgentStatusDot(agent.status, sizeDp = 8)
+                }
                 Spacer(Modifier.width(4.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -146,17 +157,41 @@ fun AgentDetailTopBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = listOfNotNull(
-                            agent.groupName,
-                            agent.agentSource,
-                            agent.repoName?.takeIf { it != agent.groupName && it != agent.displayName },
-                        ).joinToString(" · ").ifBlank { agent.shortCwd },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = KevinColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val subtitleBase = listOfNotNull(
+                        agent.groupName,
+                        agent.agentSource,
+                        agent.repoName?.takeIf { it != agent.groupName && it != agent.displayName },
+                    ).joinToString(" · ").ifBlank { agent.shortCwd }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (agent.status == AgentStatus.WORKING) {
+                            Text(
+                                text = "Working",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = ChatVisualPalette.Emerald,
+                            )
+                            if (subtitleBase.isNotBlank()) {
+                                Text(
+                                    text = "· $subtitleBase",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = KevinColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = subtitleBase,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KevinColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             } else {
                 Spacer(Modifier.weight(1f))
@@ -283,7 +318,12 @@ fun ChatScreen(
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
     var lastAutoScrolledEchoCount by remember(chatState.surfaceId) { mutableStateOf(0) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
-    val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) + timelineItems.size + chatState.pendingEchoes.size
+    val isAgentWorking = agent?.status == AgentStatus.WORKING
+    var wasAgentWorking by remember(chatState.surfaceId) { mutableStateOf(false) }
+    val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) +
+        timelineItems.size +
+        (if (isAgentWorking) 1 else 0) +
+        chatState.pendingEchoes.size
     var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
 
@@ -330,15 +370,28 @@ fun ChatScreen(
     }
 
     // Auto-scroll flush to the bottom anchor on open (instant), when a newer turn arrives, or when sending a message
-    LaunchedEffect(chatState.surfaceId, chatState.isLoading, newestSeq, chatState.pendingEchoes.size, bottomAnchorIndex, timelineItems.isEmpty()) {
-        if ((chatState.isLoading && timelineItems.isEmpty()) || (timelineItems.isEmpty() && chatState.pendingEchoes.isEmpty())) {
+    LaunchedEffect(
+        chatState.surfaceId,
+        chatState.isLoading,
+        newestSeq,
+        chatState.pendingEchoes.size,
+        isAgentWorking,
+        bottomAnchorIndex,
+        timelineItems.isEmpty(),
+    ) {
+        if ((chatState.isLoading && timelineItems.isEmpty()) ||
+            (timelineItems.isEmpty() && chatState.pendingEchoes.isEmpty() && !isAgentWorking)
+        ) {
             initialScrollSettled = false
             lastAutoScrolledSeq = -1
             lastAutoScrolledEchoCount = 0
+            wasAgentWorking = false
             return@LaunchedEffect
         }
         val echoAdded = chatState.pendingEchoes.size > lastAutoScrolledEchoCount
         lastAutoScrolledEchoCount = chatState.pendingEchoes.size
+        val startedWorking = isAgentWorking && !wasAgentWorking
+        wasAgentWorking = isAgentWorking
         if (!initialScrollSettled) {
             listState.scrollToItem(bottomAnchorIndex)
             kotlinx.coroutines.yield()
@@ -350,6 +403,11 @@ fun ChatScreen(
         } else if (newestSeq > lastAutoScrolledSeq || echoAdded) {
             lastAutoScrolledSeq = maxOf(lastAutoScrolledSeq, newestSeq)
             listState.animateScrollToItem(bottomAnchorIndex)
+        } else if (startedWorking) {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            if (lastVisible >= bottomAnchorIndex - 3) {
+                listState.animateScrollToItem(bottomAnchorIndex)
+            }
         }
     }
 
@@ -494,6 +552,15 @@ fun ChatScreen(
                                     )
                                     is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                                     is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
+                                }
+                            }
+
+                            if (isAgentWorking) {
+                                item(key = "agent-working-indicator") {
+                                    AgentWorkingIndicatorRow(
+                                        statusHint = agent?.summary?.text?.takeIf { it.isNotBlank() },
+                                        surfaceKey = chatState.surfaceId,
+                                    )
                                 }
                             }
 
@@ -771,6 +838,119 @@ private fun resolveDisplayFileName(context: Context, uri: Uri): String {
     if (!queried.isNullOrBlank()) return queried
     val lastSeg = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
     return lastSeg ?: "image_${System.currentTimeMillis()}.jpg"
+}
+
+private val TERMINAL_BRAILLE_FRAMES = listOf("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+internal fun formatWorkingElapsed(seconds: Long): String = when {
+    seconds < 2L -> ""
+    seconds < 60L -> "${seconds}s"
+    else -> "${seconds / 60}m ${seconds % 60}s"
+}
+
+@Composable
+private fun PulsingWorkingDot(sizeDp: Int = 8) {
+    val transition = rememberInfiniteTransition(label = "working-dot")
+    val haloAlpha by transition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0.10f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "halo-alpha",
+    )
+    Box(
+        modifier = Modifier.size((sizeDp + 6).dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size((sizeDp + 6).dp)
+                .clip(CircleShape)
+                .background(ChatVisualPalette.Emerald.copy(alpha = haloAlpha)),
+        )
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(CircleShape)
+                .background(ChatVisualPalette.Emerald),
+        )
+    }
+}
+
+/**
+ * Terminal-native live working spinner (`⠋ Working… · 12s`) shown at the bottom of the
+ * Chat timeline while the agent is actively running so Chat never looks frozen.
+ */
+@Composable
+private fun AgentWorkingIndicatorRow(
+    statusHint: String?,
+    surfaceKey: String,
+) {
+    var tick by remember(surfaceKey) { mutableIntStateOf(0) }
+    LaunchedEffect(surfaceKey) {
+        while (true) {
+            delay(90L)
+            tick++
+        }
+    }
+    val transition = rememberInfiniteTransition(label = "working-label")
+    val labelAlpha by transition.animateFloat(
+        initialValue = 0.65f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "label-alpha",
+    )
+    val frame = TERMINAL_BRAILLE_FRAMES[tick % TERMINAL_BRAILLE_FRAMES.size]
+    val elapsed = formatWorkingElapsed((tick * 90L) / 1000L)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = frame,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                ),
+                color = ChatVisualPalette.Emerald,
+            )
+            Text(
+                text = "Working…",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = ChatVisualPalette.Emerald.copy(alpha = labelAlpha),
+            )
+            if (elapsed.isNotEmpty()) {
+                Text(
+                    text = "· $elapsed",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = ChatVisualPalette.MutedInk,
+                )
+            }
+        }
+        if (!statusHint.isNullOrBlank()) {
+            Text(
+                text = statusHint,
+                style = MaterialTheme.typography.labelSmall,
+                color = ChatVisualPalette.DimInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 20.dp),
+            )
+        }
+    }
 }
 
 /**
