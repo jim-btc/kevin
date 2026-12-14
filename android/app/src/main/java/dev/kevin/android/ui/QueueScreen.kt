@@ -9,12 +9,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -315,7 +318,9 @@ fun NeedsYouInlineCard(
                     color = detailBg,
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, detailBorder),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 160.dp),
                 ) {
                     Text(
                         text = prompt.detailText,
@@ -323,9 +328,9 @@ fun NeedsYouInlineCard(
                             fontFamily = if (prompt.isMonospacedDetail) FontFamily.Monospace else FontFamily.Default,
                         ),
                         color = KevinColors.TextPrimary,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(10.dp),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
                     )
                 }
 

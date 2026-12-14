@@ -62,12 +62,16 @@ class KevindClient(
 ) : Closeable {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .writeTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        // Bounded RFC 6455 ping/pong cadence detects half-open blackholes in <= 8s instead of 20s+
+        .pingInterval(8, TimeUnit.SECONDS)
         .build()
 
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonElement>>()
+    private val reconnectAttempt = AtomicInteger(0)
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -104,6 +108,7 @@ class KevindClient(
 
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                reconnectAttempt.set(0)
                 _connected.value = true
                 scope.launch(Dispatchers.IO) {
                     runCatching { subscribeInventory() }
@@ -131,8 +136,16 @@ class KevindClient(
         pending.values.forEach { it.completeExceptionally(err) }
         pending.clear()
         if (!closed && reconnectJob?.isActive != true) {
+            val attempt = reconnectAttempt.getAndIncrement()
+            val baseMs = when {
+                attempt <= 0 -> 400L
+                attempt == 1 -> 1_000L
+                attempt == 2 -> 2_000L
+                else -> 3_500L
+            }
+            val jitterMs = (Math.random() * baseMs * 0.25).toLong()
             reconnectJob = scope.launch(Dispatchers.IO) {
-                delay(3_000)
+                delay(baseMs + jitterMs)
                 if (isActive && !closed) {
                     connectOnce()
                 }

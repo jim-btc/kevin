@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Difference
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
@@ -857,23 +858,48 @@ private fun QuotaHeadroomStrip(
             }
             items(quotas, key = { it.provider }) { q ->
                 val rem = q.minRemainingPercent ?: 100
-                val pillColor = when {
-                    rem <= 15 -> KevinColors.StatusError
-                    rem <= 40 -> KevinColors.StatusNeedsYou
-                    else -> KevinColors.StatusWorking
-                }
+                val borderColor = quotaRemainingColor(rem)
+                val compactWindows = q.windows.take(2)
                 Surface(
                     onClick = onToggleExpanded,
-                    color = pillColor.copy(alpha = 0.14f),
+                    color = borderColor.copy(alpha = 0.12f),
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(1.dp, pillColor.copy(alpha = 0.4f)),
+                    border = BorderStroke(1.dp, borderColor.copy(alpha = 0.38f)),
                 ) {
-                    Text(
-                        text = "${q.provider} ${rem}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = pillColor,
+                    Row(
                         modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = q.provider,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = KevinColors.TextPrimary,
+                        )
+                        if (compactWindows.size >= 2) {
+                            compactWindows.forEachIndexed { idx, w ->
+                                if (idx > 0) {
+                                    Text(
+                                        text = "·",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KevinColors.TextMuted,
+                                    )
+                                }
+                                val shortLabel = shortQuotaWindowLabel(w.label)
+                                Text(
+                                    text = if (shortLabel.isNotEmpty()) "$shortLabel ${w.remainingPercent}%" else "${w.remainingPercent}%",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = quotaRemainingColor(w.remainingPercent),
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "${rem}%",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = borderColor,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -906,11 +932,7 @@ private fun QuotaHeadroomStrip(
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(provider.provider, style = MaterialTheme.typography.labelMedium, color = KevinColors.TextPrimary)
                             provider.windows.forEach { w ->
-                                val barColor = when {
-                                    w.remainingPercent <= 15 -> KevinColors.StatusError
-                                    w.remainingPercent <= 40 -> KevinColors.StatusNeedsYou
-                                    else -> KevinColors.StatusWorking
-                                }
+                                val barColor = quotaRemainingColor(w.remainingPercent)
                                 val resetLabel = dev.kevin.android.ssh.QuotaFetcher.formatResetCountdown(w.resetsAt)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1017,30 +1039,63 @@ private fun AgentRowItem(
             )
         }
 
-        // Line 2: workspace / cwd + quick surface icons + overflow menu
+        // Line 2: prominent repo/workspace token + secondary cwd + quick surface icons + overflow menu
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val loc = buildList {
-                val cleanWs = AgentItem.stripLeadingStatusGlyphs(agent.workspaceTitle)
-                if (cleanWs.isNotBlank() && cleanWs != displayTitle && cleanWs != agent.groupName) {
+            val cleanWs = AgentItem.stripLeadingStatusGlyphs(agent.workspaceTitle)
+            val primaryRepo = agent.repoName?.takeIf { it.isNotBlank() }
+                ?: cleanWs.takeIf { it.isNotBlank() && it != displayTitle && it != agent.groupName }
+            val secondaryParts = buildList {
+                if (cleanWs.isNotBlank() && cleanWs != displayTitle && cleanWs != agent.groupName && cleanWs != primaryRepo) {
                     add(cleanWs)
                 }
-                if (!agent.repoName.isNullOrBlank() && agent.repoName != agent.groupName && agent.repoName != displayTitle) {
-                    add(agent.repoName)
+                if (agent.shortCwd.isNotBlank() && agent.shortCwd != primaryRepo) {
+                    add(agent.shortCwd)
                 }
-                if (agent.shortCwd.isNotBlank()) add(agent.shortCwd)
             }.joinToString(" · ")
 
-            Text(
-                text = loc.ifBlank { agent.hostName },
-                style = MaterialTheme.typography.bodySmall,
-                color = KevinColors.TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Row(
                 modifier = Modifier.weight(1f),
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (!primaryRepo.isNullOrBlank()) {
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = null,
+                        tint = KevinColors.TextSecondary,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = primaryRepo,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = KevinColors.TextPrimary.copy(alpha = 0.9f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (secondaryParts.isNotBlank()) {
+                        Text(
+                            text = "· $secondaryParts",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KevinColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                } else {
+                    Text(
+                        text = secondaryParts.ifBlank { agent.hostName },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KevinColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
             Spacer(Modifier.width(4.dp))
             IconButton(
                 onClick = onClickChat,
@@ -1186,5 +1241,23 @@ fun formatRelativeTime(timestampMs: Long): String {
         diffSec < 3600 -> "${diffSec / 60}m"
         diffSec < 86400 -> "${diffSec / 3600}h"
         else -> "${diffSec / 86400}d"
+    }
+}
+
+private fun quotaRemainingColor(remainingPercent: Int): Color = when {
+    remainingPercent <= 15 -> KevinColors.StatusError
+    remainingPercent <= 40 -> KevinColors.StatusNeedsYou
+    else -> KevinColors.StatusWorking
+}
+
+internal fun shortQuotaWindowLabel(label: String): String {
+    val l = label.trim().lowercase()
+    return when {
+        l.contains("5h") || l.contains("5-hour") || l.contains("5 hour") -> "5h"
+        l.contains("7d") || l.contains("7-day") || l.contains("7 day") || l.contains("weekly") -> "7d"
+        l.contains("daily") || l.contains("24h") -> "24h"
+        l.contains("flash") -> "flash"
+        l.contains("pro") -> "pro"
+        else -> label.trim().take(6)
     }
 }

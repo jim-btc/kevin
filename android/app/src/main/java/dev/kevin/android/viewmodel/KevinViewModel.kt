@@ -671,6 +671,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         viewModelScope.launch(Dispatchers.IO) {
                             if (!ssh.isAlive()) {
                                 maybeTriggerAutoReconnect("cmux stream disconnected", immediate = true)
+                            } else if (cmux === cClient && !manualDisconnect) {
+                                // SSH is alive but the cmux host loop died/stalled: restart it seamlessly
+                                delay(400)
+                                if (cmux === cClient && cClient.status.value is CmuxConnectionStatus.Disconnected && !manualDisconnect) {
+                                    runCatching { cClient.start() }
+                                        .onFailure { maybeTriggerAutoReconnect("cmux restart failed", immediate = true) }
+                                }
                             }
                         }
                     }

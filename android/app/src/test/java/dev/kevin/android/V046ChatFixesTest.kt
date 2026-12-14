@@ -8,9 +8,11 @@ import dev.kevin.android.model.CmuxSpan
 import dev.kevin.android.model.CmuxStyle
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
+import dev.kevin.android.ssh.CmuxClient
 import dev.kevin.android.ui.TerminalLinkResolver
 import dev.kevin.android.ui.normalizeEmptyWebLinks
 import dev.kevin.android.ui.parseInlineMarkdown
+import dev.kevin.android.ui.shortQuotaWindowLabel
 import dev.kevin.android.viewmodel.KevinViewModel
 import dev.kevin.android.viewmodel.PendingChatEcho
 import org.junit.Assert.assertEquals
@@ -290,5 +292,43 @@ class V046ChatFixesTest {
             "https://second.example.com/some/very/long/path/that/nears/margin/item-two",
             TerminalLinkResolver.urlAt(stacked, row = 1, column = 10, gridColumns = 76),
         )
+    }
+
+    @Test
+    fun compressedCmuxBootstrapRoundTripsRawDeflateAndShrinksPayload() {
+        val sampleProgram = buildString {
+            repeat(60) { idx ->
+                append("def handler_$idx(event):\n    return {'ok': True, 'idx': $idx, 'status': 'connected'}\n")
+            }
+        }
+        val launcher = CmuxClient.compressBootstrapLauncher(sampleProgram)
+        assertTrue(launcher.startsWith("import base64,zlib;exec(zlib.decompress(base64.b64decode(\""))
+        assertTrue(launcher.endsWith("\"),-15))"))
+        assertTrue("Expected compressed launcher to be smaller than raw script", launcher.length < sampleProgram.length / 2)
+
+        val b64 = launcher.substringAfter("b64decode(\"").substringBefore("\")")
+        val compressedBytes = java.util.Base64.getDecoder().decode(b64)
+        val inflater = java.util.zip.Inflater(true)
+        try {
+            inflater.setInput(compressedBytes)
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(1024)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+            assertEquals(sampleProgram, out.toString(Charsets.UTF_8.name()))
+        } finally {
+            inflater.end()
+        }
+    }
+
+    @Test
+    fun shortQuotaWindowLabelExtractsCompactWindowTokens() {
+        assertEquals("5h", shortQuotaWindowLabel("5-hour rolling"))
+        assertEquals("7d", shortQuotaWindowLabel("7-day weekly"))
+        assertEquals("24h", shortQuotaWindowLabel("Daily quota"))
+        assertEquals("pro", shortQuotaWindowLabel("Gemini Pro"))
     }
 }

@@ -37,11 +37,14 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStreamReader
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.Deflater
 
 sealed interface CmuxConnectionStatus {
     data object Disconnected : CmuxConnectionStatus
@@ -82,6 +85,9 @@ class CmuxClient(
     @Volatile
     private var hostClockOffsetSec: Double = 0.0
 
+    @Volatile
+    private var lastInboundAtMs: Long = 0L
+
     private val attachments = ConcurrentHashMap<String, String>() // surfaceId -> attachmentId
     private val workspacesById = LinkedHashMap<String, JsonObject>()
     private var workspaceOrder = listOf<String>()
@@ -105,6 +111,7 @@ class CmuxClient(
         _status.value = CmuxConnectionStatus.Connecting
         val stream = ssh.openExecStream("/bin/sh -s")
         execStream = stream
+        lastInboundAtMs = System.currentTimeMillis()
 
         val bootstrap = buildBootstrapScript(clientId, hostLoopPythonSource)
         writeMutex.withLock {
@@ -117,8 +124,18 @@ class CmuxClient(
         }
         pingJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(5_000)
-                runCatching { writeLine("""{"cmd":"ping"}""") }
+                delay(4_000)
+                val staleMs = System.currentTimeMillis() - lastInboundAtMs
+                if (_status.value is CmuxConnectionStatus.Connected && staleMs > LIVENESS_BLACKHOLE_MS) {
+                    // Half-open blackhole detected: force stream close so readLoop exits and triggers reconnect
+                    runCatching { stream.close() }
+                    break
+                }
+                val ok = runCatching { writeLine("""{"cmd":"ping"}""") }.isSuccess
+                if (!ok) {
+                    runCatching { stream.close() }
+                    break
+                }
             }
         }
     }
@@ -128,6 +145,7 @@ class CmuxClient(
         try {
             while (true) {
                 val line = reader.readLine() ?: break
+                lastInboundAtMs = System.currentTimeMillis()
                 if (line.isBlank() || !line.startsWith("{")) continue
                 handleEventLine(line)
             }
@@ -855,10 +873,40 @@ class CmuxClient(
         private fun shellQuote(value: String): String =
             "'" + value.replace("'", "'\\''") + "'"
 
+        private const val LIVENESS_BLACKHOLE_MS = 15_000L
+
+        /**
+         * Raw-deflate + base64 launcher matching upstream Wave 3 (`CmuxHostLoop.swift`),
+         * shrinking the ~115 KB Python host loop upload by ~3.5x on SSH connect/reconnect.
+         */
+        internal fun compressBootstrapLauncher(pythonProgram: String): String {
+            val raw = pythonProgram.toByteArray(Charsets.UTF_8)
+            if (raw.size < 256) return pythonProgram
+            return runCatching {
+                val deflater = Deflater(Deflater.BEST_COMPRESSION, /* nowrap = */ true)
+                try {
+                    deflater.setInput(raw)
+                    deflater.finish()
+                    val out = ByteArrayOutputStream(raw.size / 3)
+                    val buf = ByteArray(4096)
+                    while (!deflater.finished()) {
+                        val n = deflater.deflate(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    val b64 = Base64.getEncoder().encodeToString(out.toByteArray())
+                    "import base64,zlib;exec(zlib.decompress(base64.b64decode(\"$b64\"),-15))"
+                } finally {
+                    deflater.end()
+                }
+            }.getOrDefault(pythonProgram)
+        }
+
         fun buildBootstrapScript(clientId: String, pythonProgram: String): String {
             val sysPy = shellQuote("/usr/bin/python3")
             val others = listOf("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
                 .joinToString(" ") { shellQuote(it) }
+            val launcher = compressBootstrapLauncher(pythonProgram)
             return buildString {
                 append("{\n")
                 append("p=\n")
@@ -874,7 +922,7 @@ class CmuxClient(
                 append("exit 0\n")
                 append("fi\n")
                 append("exec \"\$p\" -I -u -c ")
-                append(shellQuote(pythonProgram))
+                append(shellQuote(launcher))
                 append(" loop ")
                 append(shellQuote(clientId))
                 append("\n}\n")
