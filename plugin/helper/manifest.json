@@ -1,21 +1,21 @@
 {
-  "version": "0.5.33",
+  "version": "0.5.36",
   "files": [
     {
       "path": "cmux/agy-prompt.js",
-      "sha256": "b62e2e404647c220637d09c4e319bab7f0881f5a61712d8686a23fd80d4b2e61"
+      "sha256": "a14e452afbb32fbf423db94db253c5521f1e2273719e8183bf207e20f91aa166"
     },
     {
       "path": "cmux/detail.js",
-      "sha256": "0eb961240fb2a196dad1077847287210fe0c3d62500172cd9d25125457ac5b01"
+      "sha256": "9fa2547303f1aa449c5adf2dce9e53086322fa9936330b6e8674388d7bce06d6"
     },
     {
       "path": "cmux/follower.js",
-      "sha256": "3e10f6eed395ae719908e26af9c1c5d03ff4d3da25e2d3282f2e6be2a22a5ed4"
+      "sha256": "dd2a2fd715a4d01383ca560cea7d6d587b01568aaa566b245ebb6e08bac93252"
     },
     {
       "path": "cmux/hook-sessions.js",
-      "sha256": "523964c5b958a115393d2a3db9e070dd7931f66c6f0824cbcf4dca124fb21e11"
+      "sha256": "d961c60e4c527e47f1c05275509b4cb2ac38514a1ab628bd82a12a748172a928"
     },
     {
       "path": "cmux/host.js",
@@ -23,15 +23,15 @@
     },
     {
       "path": "cmux/notifier.js",
-      "sha256": "997b507d2495beedc6d2a66b8fe4ab3e7ae094f8430c8579927eb2af1be2aa3e"
+      "sha256": "f919dc190c61d814703b4033b3f9a9dfe09149b97d91f3b6a93d6b9fe94fc29a"
     },
     {
       "path": "cmux/panes.js",
-      "sha256": "fb510bb8508dff9a50ba41c18515b26d571f0369e90d390312023af899280d7c"
+      "sha256": "eefac44be2f9fec3d1e52c7e1a5d5a15502b886f79f59ca3b3ac2805cb5c0aaf"
     },
     {
       "path": "cmux/signals.js",
-      "sha256": "4c06a04095e6c283679e6c2bfc3fb198e614a03b0fa295a88df43468574a2a4d"
+      "sha256": "1496fe37d375f23046921b9eb626f09880078a31452e1d125f4d6f75215e6106"
     },
     {
       "path": "cmux/socket.js",
@@ -39,7 +39,7 @@
     },
     {
       "path": "cmux/summaries.js",
-      "sha256": "e06f0f20b44e224b9e97e8a4625b44286e4e656de6f65c55ebe00d7674d47791"
+      "sha256": "39b8544439b0751a04f50fa7bbacc139591148515145f0ed9fb46bda0dd8f1f6"
     },
     {
       "path": "cmux/title.js",
@@ -47,11 +47,11 @@
     },
     {
       "path": "cmux/transcript.js",
-      "sha256": "51b0f85e850e61109fa5c0a9303fbcb2b50fe30a272bd6cac64eaf5d87de9441"
+      "sha256": "0b2ee5aad9f6a0a6093bf9495743797cdc96eee3e1f5a1ed8d9dee1d19b34cd7"
     },
     {
       "path": "cmux/turn-state.js",
-      "sha256": "342f00f6d5c58c5fd10e06714bcf04f9a22adb025e37bca15af9ef79275506af"
+      "sha256": "097301768be52a9d76b06bf4ed415597780e52b199f18e00863214554f4606fc"
     },
     {
       "path": "core/agent-rule.js",
@@ -95,7 +95,7 @@
     },
     {
       "path": "extensions/kevin-session.js",
-      "sha256": "acf72ea5de95c6a5fab699cb9ae49ab48f5d8a5e334fa07799202f02fe58be9c"
+      "sha256": "16f8f0929022aa916a12c995a33697f73fb35f1ecaf59ae9a2c2ad1905336d6a"
     },
     {
       "path": "extensions/opencode/index.js",
@@ -111,7 +111,15 @@
     },
     {
       "path": "kevind/index.js",
-      "sha256": "aff311a66efcb1444d0ad4f06671e2868b1b4ade97beceb33f69b91459eabaff"
+      "sha256": "374b95d018bcff62bcca19baf7a4267dbaac4532ea3fd2190ba182653f3626e7"
+    },
+    {
+      "path": "kevind/noise-edge.js",
+      "sha256": "6bb8ea5a9e9cd7bcbd2be5a315d845e87317d53f1e640c15ebeeaf0f688815ad"
+    },
+    {
+      "path": "kevind/noise-ik.js",
+      "sha256": "4028fc977389d343a70b4f2471ee98232192154cc5c7785cf903fbf7fffd5d57"
     },
     {
       "path": "kevind/router.js",
@@ -127,11 +135,11 @@
     },
     {
       "path": "kevind/ws.js",
-      "sha256": "d0f61904fb8aa43c2e9ae207c6e71d9b3cee99b69387ad688bd35b9d57d34ca4"
+      "sha256": "f36d7609a3ec8b77c97bc7b18ae91f08590f5dae73a37e3bde5afc27d693a752"
     },
     {
       "path": "main.js",
-      "sha256": "1b96917c75d8f70a97ac6db41d566f1adc4303562ab6a15727776e4fa4d11561"
+      "sha256": "f015f289e49eaaee087541a0ff5b60322f71f118f3b9d4e11de69c8fe02b0ac2"
     },
     {
       "path": "notifications/activity.js",
@@ -139,7 +147,7 @@
     },
     {
       "path": "notifications/notifier.js",
-      "sha256": "3c64d583ee185f6c132e458bda98c01eaf2b5e0071b69af71c354f4b095f3c09"
+      "sha256": "5cd1d2ea4a9c9eff513ab136078015fd24cbfb1173637892289afba0df65bdb6"
     },
     {
       "path": "notifications/seen-marks.js",
@@ -391,7 +399,7 @@
     },
     {
       "path": "transcript-index/server.js",
-      "sha256": "38e567c7122df23fa25958e19c00193ce830cf77b51d31591b51ab72cf09766a"
+      "sha256": "b50cdae2728bd749d503654e07263624c7b825cc649f59fac37271311ad8680d"
     },
     {
       "path": "transcript-index/store.js",
@@ -435,7 +443,7 @@
     },
     {
       "path": "version.json",
-      "sha256": "4bcd89720dd646ce7b5547260a66401506a0f9ea34703bb8b019649d92a6e8e5"
+      "sha256": "afe6b381d5b4ec0c576093c00f153b41b9ffd80d7488a0f9cb2c8571cf362073"
     }
   ]
 }

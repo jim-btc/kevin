@@ -87,6 +87,12 @@ export class CmuxTurnState {
       this.#noteCleared();
     }
     if (this.phase === "done" && (watched || isReadNotice(notice))) this.seen = this.turn;
+    // Episodes observed while the user is physically active at the unlocked Mac
+    // are dropped permanently so locking/walking away later never triggers a
+    // backlog burst of stale phone pings.
+    if (ATTENTION.has(this.phase) && watched && this.announced !== this.#attentionKey) {
+      this.predating = this.#attentionKey;
+    }
   }
 
   #noteAgyState(sample, since) {
@@ -303,16 +309,30 @@ export class CmuxTurnState {
     } else if (state === "working") {
       this.phase = "working";
       this.#settledIdle = false;
+    } else if (state === "done") {
+      if (this.phase === "working" || this.phase === "blocked") {
+        this.finish(at);
+        if (at <= since) this.seen = this.turn;
+      } else if (this.phase === "done" || this.phase === "error") {
+        return;
+      } else if (at > since) {
+        this.finish(at);
+      } else {
+        this.phase = null;
+        this.#settledIdle = true;
+      }
     } else if (this.phase === "blocked") {
       this.phase = null;
-      this.#settledIdle = state === "done" || state === "idle";
+      this.#settledIdle = state === "idle";
     } else if (state === "clear") {
       this.phase = null;
       this.#settledIdle = false;
-    } else if (state === "done" || state === "idle") {
+    } else if (state === "idle") {
       if (this.phase === "done" || this.phase === "error") return;
+      // Settle to idle without pushing this.since past a concurrent Completed notice.
       this.phase = null;
       this.#settledIdle = true;
+      return;
     } else {
       return;
     }

@@ -53,7 +53,11 @@ enum AgyProjectPermissionRule {
             return inferCommand(command)
         case .agyFileEdit, .agyFileCreate:
             let rawPath = BlockedRequestMatch.agyRequest(on: dialog, call: request)
-            return inferFileWrite(rawPath, agentDirectory: agentDirectory, projectRoot: projectRoot)
+            return inferFileAccess(rawPath, ruleKind: "write_file", agentDirectory: agentDirectory, projectRoot: projectRoot)
+        case .agyFileAccess:
+            let rawPath = BlockedRequestMatch.agyRequest(on: dialog, call: request)
+            let ruleKind = Self.fileAccessRuleKind(for: dialog.subject.toolName)
+            return inferFileAccess(rawPath, ruleKind: ruleKind, agentDirectory: agentDirectory, projectRoot: projectRoot)
         case .agyQuestion, .agyWorkspaceTrust:
             return nil
         default:
@@ -85,57 +89,107 @@ enum AgyProjectPermissionRule {
         return result
     }
 
+    private enum PersistentScope {
+        case projectPersist
+        case inConversation
+    }
+
     /// Returns the 1-based option ordinal for `agy`'s project-scoped persist option
     /// (`Persist to <project>`, never `Persist to settings.json`) ONLY when that
-    /// option's quoted prefix is at least as specific as the single command rule
-    /// being saved. Selecting it triggers `agy`'s own in-process permission reload.
+    /// option's quoted target is at least as specific as the rule(s) being saved.
+    /// Selecting it triggers `agy`'s own in-process permission reload.
     static func safeProjectPersistOptionOrdinal(in dialog: BlockedDialog, for rules: [String]) -> Int? {
-        guard dialog.kind == .agyCommand, dialog.subject.toolName == nil else { return nil }
-        guard rules.count == 1, let rule = rules.first, let savedPrefix = unwrapRule(rule, kind: "command") else {
-            return nil
+        safePersistentOptionOrdinal(in: dialog, for: rules, scope: .projectPersist)
+    }
+
+    /// Returns the 1-based option ordinal for `agy`'s in-conversation persistent approval
+    /// ONLY when that option's quoted target is at least as specific as the rule(s)
+    /// being saved (never broader, and never `Persist to settings.json`).
+    static func safeInConversationOptionOrdinal(in dialog: BlockedDialog, for rules: [String]) -> Int? {
+        safePersistentOptionOrdinal(in: dialog, for: rules, scope: .inConversation)
+    }
+
+    /// True when `ordinal` selects `agy`'s own `(Persist to <project>)` option and the rule(s)
+    /// Kevin is saving differ from the single exact target `agy` will write (for example,
+    /// Kevin inferred a broader clean subcommand prefix or multiple rules). In that case,
+    /// re-merging Kevin's rules after `agy` handles the keypress guarantees `agy`'s own
+    /// project-file write cannot clobber Kevin's saved rule(s).
+    static func needsPostPersistMerge(ordinal: Int, in dialog: BlockedDialog, for rules: [String]) -> Bool {
+        guard let option = dialog.option(ordinal), option.role == .approvePersistent else { return false }
+        let lowered = option.label.lowercased()
+        guard lowered.contains("persist to "), !lowered.contains("settings.json") else { return false }
+        guard rules.count == 1, let rule = rules.first, let agyPrefix = extractQuotedPrefix(from: option.label) else {
+            return true
         }
+        switch dialog.kind {
+        case .agyCommand where dialog.subject.toolName == "call_mcp_tool":
+            return unwrapRule(rule, kind: "mcp") != agyPrefix
+        case .agyFileEdit, .agyFileCreate, .agyFileAccess:
+            let saved = unwrapRule(rule, kind: "write_file") ?? unwrapRule(rule, kind: "read_file")
+            return saved.map(normalizePath) != normalizePath(agyPrefix)
+        default:
+            return unwrapRule(rule, kind: "command") != agyPrefix
+        }
+    }
+
+    private static func safePersistentOptionOrdinal(
+        in dialog: BlockedDialog,
+        for rules: [String],
+        scope: PersistentScope
+    ) -> Int? {
+        guard !rules.isEmpty else { return nil }
         for option in dialog.options where option.role == .approvePersistent {
             let lowered = option.label.lowercased()
-            guard lowered.contains("persist to "), !lowered.contains("settings.json") else {
+            guard !lowered.contains("settings.json") else { continue }
+            switch scope {
+            case .projectPersist:
+                guard lowered.contains("persist to ") else { continue }
+            case .inConversation:
+                guard lowered.contains("in this conversation") || lowered.contains("for this conversation") else {
+                    continue
+                }
+            }
+            guard let agyPrefix = extractQuotedPrefix(from: option.label),
+                  !agyPrefix.isEmpty,
+                  !agyPrefix.contains("…")
+            else {
                 continue
             }
-            guard let agyPrefix = extractQuotedPrefix(from: option.label), !agyPrefix.isEmpty else {
-                continue
-            }
-            if agyPrefix == savedPrefix
-                || agyPrefix.hasPrefix(savedPrefix + " ")
-                || agyPrefix.hasPrefix(savedPrefix + "/")
-            {
+            if isAgyPrefixCovered(agyPrefix, by: rules, in: dialog) {
                 return option.ordinal
             }
         }
         return nil
     }
 
-    /// Returns the 1-based option ordinal for `agy`'s in-conversation persistent approval
-    /// ONLY when that option's quoted prefix is at least as specific as the single command
-    /// rule being saved (never broader, and never `Persist to settings.json`).
-    static func safeInConversationOptionOrdinal(in dialog: BlockedDialog, for rules: [String]) -> Int? {
-        guard dialog.kind == .agyCommand, dialog.subject.toolName == nil else { return nil }
-        guard rules.count == 1, let rule = rules.first, let savedPrefix = unwrapRule(rule, kind: "command") else {
-            return nil
+    private static func isAgyPrefixCovered(_ agyPrefix: String, by rules: [String], in dialog: BlockedDialog) -> Bool {
+        switch dialog.kind {
+        case .agyCommand where dialog.subject.toolName == "call_mcp_tool":
+            let savedMCP = rules.compactMap { unwrapRule($0, kind: "mcp") }
+            return savedMCP.contains { saved in
+                if agyPrefix == saved { return true }
+                if saved.hasSuffix("/*") {
+                    return agyPrefix.hasPrefix(String(saved.dropLast()))
+                }
+                return agyPrefix.hasPrefix(saved + "/")
+            }
+        case .agyFileEdit, .agyFileCreate, .agyFileAccess:
+            let normalizedAgy = normalizePath(agyPrefix)
+            let savedPaths = rules.compactMap { unwrapRule($0, kind: "write_file") ?? unwrapRule($0, kind: "read_file") }
+                .map(normalizePath)
+            return savedPaths.contains { saved in
+                normalizedAgy == saved || normalizedAgy.hasPrefix(saved + "/")
+            }
+        case .agyCommand where dialog.subject.toolName == nil, .agySubagentApproval:
+            let savedCommands = rules.compactMap { unwrapRule($0, kind: "command") }
+            return savedCommands.contains { saved in
+                agyPrefix == saved
+                    || agyPrefix.hasPrefix(saved + " ")
+                    || agyPrefix.hasPrefix(saved + "/")
+            }
+        default:
+            return false
         }
-        for option in dialog.options where option.role == .approvePersistent {
-            let lowered = option.label.lowercased()
-            guard lowered.contains("in this conversation"), !lowered.contains("settings.json") else {
-                continue
-            }
-            guard let agyPrefix = extractQuotedPrefix(from: option.label), !agyPrefix.isEmpty else {
-                continue
-            }
-            if agyPrefix == savedPrefix
-                || agyPrefix.hasPrefix(savedPrefix + " ")
-                || agyPrefix.hasPrefix(savedPrefix + "/")
-            {
-                return option.ordinal
-            }
-        }
-        return nil
     }
 
     // MARK: - Command inference
@@ -788,8 +842,17 @@ enum AgyProjectPermissionRule {
         return Inference(primary: primary, alternatives: alts)
     }
 
-    private static func inferFileWrite(
-        _ rawPath: String, agentDirectory: String?, projectRoot: String?
+    static func fileAccessRuleKind(for action: String?) -> String {
+        switch action?.lowercased() {
+        case "write", "edit", "create", "delete", "remove":
+            "write_file"
+        default:
+            "read_file"
+        }
+    }
+
+    private static func inferFileAccess(
+        _ rawPath: String, ruleKind: String, agentDirectory: String?, projectRoot: String?
     ) -> Inference? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("…") else { return nil }
@@ -809,51 +872,82 @@ enum AgyProjectPermissionRule {
         let normalizedProjectRoot = projectRoot.map(normalizePath)
         let parentDir = parentDirectory(of: absolutePath)
 
-        // Inside the project root -> whitelist the project root itself (recursive in agy).
+        // Inside the project root: for writes, whitelist the project root itself
+        // (recursive in agy). For reads inside the project root (e.g. protected
+        // `.git/` or `.env`), agy already allows ordinary workspace reads, so keep
+        // the grant scoped to the gated subdirectory or exact file instead of
+        // broadening to the whole repo root.
         if let root = normalizedProjectRoot,
             absolutePath == root || absolutePath.hasPrefix(root + "/")
         {
-            let primary = Suggestion(
-                rules: ["write_file(\(root))"],
-                label: "write_file(\((root as NSString).lastPathComponent))",
-                isExactFallback: false)
-            var alts: [Suggestion] = []
-            if let parentDir, parentDir != root {
-                alts.append(Suggestion(rules: ["write_file(\(parentDir))"], label: "write_file(\((parentDir as NSString).lastPathComponent))", isExactFallback: false))
+            if ruleKind == "write_file" {
+                let primary = Suggestion(
+                    rules: ["\(ruleKind)(\(root))"],
+                    label: "\(ruleKind)(\((root as NSString).lastPathComponent))",
+                    isExactFallback: false)
+                var alts: [Suggestion] = []
+                if let parentDir, parentDir != root {
+                    alts.append(Suggestion(
+                        rules: ["\(ruleKind)(\(parentDir))"],
+                        label: "\(ruleKind)(\((parentDir as NSString).lastPathComponent))",
+                        isExactFallback: false))
+                }
+                alts.append(Suggestion(
+                    rules: ["\(ruleKind)(\(absolutePath))"],
+                    label: String(localized: "This file only"),
+                    isExactFallback: true))
+                return Inference(primary: primary, alternatives: alts)
             }
-            alts.append(Suggestion(rules: ["write_file(\(absolutePath))"], label: String(localized: "This file only"), isExactFallback: true))
-            return Inference(primary: primary, alternatives: alts)
+            if let parentDir, parentDir != root, !isTooBroadDirectory(parentDir) {
+                let primary = Suggestion(
+                    rules: ["\(ruleKind)(\(parentDir))"],
+                    label: "\(ruleKind)(\((parentDir as NSString).lastPathComponent))",
+                    isExactFallback: false)
+                let exact = Suggestion(
+                    rules: ["\(ruleKind)(\(absolutePath))"],
+                    label: String(localized: "This file only"),
+                    isExactFallback: true)
+                return Inference(primary: primary, alternatives: [exact])
+            }
+            return Suggestion(
+                rules: ["\(ruleKind)(\(absolutePath))"],
+                label: "\(ruleKind)(\((absolutePath as NSString).lastPathComponent))",
+                isExactFallback: true
+            ).asInference()
         }
 
         // Outside the project root: prefer a safe directory scope (never `/`, `/tmp`, `/private/tmp`, `/Users/<u/>`).
         if let appSupportScope = applicationSupportScope(for: absolutePath) {
             let primary = Suggestion(
-                rules: ["write_file(\(appSupportScope))"],
-                label: "write_file(\((appSupportScope as NSString).lastPathComponent))",
+                rules: ["\(ruleKind)(\(appSupportScope))"],
+                label: "\(ruleKind)(\((appSupportScope as NSString).lastPathComponent))",
                 isExactFallback: false)
             var alts: [Suggestion] = []
             if let parentDir, parentDir != appSupportScope {
-                alts.append(Suggestion(rules: ["write_file(\(parentDir))"], label: parentDir, isExactFallback: false))
+                alts.append(Suggestion(rules: ["\(ruleKind)(\(parentDir))"], label: parentDir, isExactFallback: false))
             }
-            alts.append(Suggestion(rules: ["write_file(\(absolutePath))"], label: String(localized: "This file only"), isExactFallback: true))
+            alts.append(Suggestion(
+                rules: ["\(ruleKind)(\(absolutePath))"],
+                label: String(localized: "This file only"),
+                isExactFallback: true))
             return Inference(primary: primary, alternatives: alts)
         }
 
         if let parentDir, !isTooBroadDirectory(parentDir) {
             let primary = Suggestion(
-                rules: ["write_file(\(parentDir))"],
-                label: "write_file(\((parentDir as NSString).lastPathComponent))",
+                rules: ["\(ruleKind)(\(parentDir))"],
+                label: "\(ruleKind)(\((parentDir as NSString).lastPathComponent))",
                 isExactFallback: false)
             let exact = Suggestion(
-                rules: ["write_file(\(absolutePath))"],
+                rules: ["\(ruleKind)(\(absolutePath))"],
                 label: String(localized: "This file only"),
                 isExactFallback: true)
             return Inference(primary: primary, alternatives: [exact])
         }
 
         return Suggestion(
-            rules: ["write_file(\(absolutePath))"],
-            label: "write_file(\((absolutePath as NSString).lastPathComponent))",
+            rules: ["\(ruleKind)(\(absolutePath))"],
+            label: "\(ruleKind)(\((absolutePath as NSString).lastPathComponent))",
             isExactFallback: true
         ).asInference()
     }
@@ -1176,11 +1270,36 @@ enum AgyProjectPermissionRule {
     }
 
     private static func extractQuotedPrefix(from label: String) -> String? {
-        guard let start = label.firstIndex(of: "'"),
-            let end = label.lastIndex(of: "'"),
+        // Strip trailing scope suffixes first so an apostrophe in a project name
+        // (e.g. `(Persist to Sam's Repo)`) cannot shift the closing quote.
+        var trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = trimmed.range(of: " (persist to ", options: [.caseInsensitive, .backwards]) {
+            trimmed = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for suffix in [" in this conversation", " for this conversation"] {
+            if trimmed.lowercased().hasSuffix(suffix) {
+                trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // Match agy's known lead-in markers so an earlier apostrophe (e.g. "don't")
+        // cannot shift the opening quote.
+        let leadIns = ["start with '", "permission for '", "access to '", "tool '", "allow '"]
+        for marker in leadIns {
+            if let range = trimmed.range(of: marker, options: [.caseInsensitive]),
+               let end = trimmed.lastIndex(of: "'"),
+               end >= range.upperBound
+            {
+                let extracted = String(trimmed[range.upperBound..<end])
+                if !extracted.isEmpty { return extracted }
+            }
+        }
+
+        guard let start = trimmed.firstIndex(of: "'"),
+            let end = trimmed.lastIndex(of: "'"),
             end > start
         else { return nil }
-        return String(label[label.index(after: start)..<end])
+        return String(trimmed[trimmed.index(after: start)..<end])
     }
 
     private static func normalizePath(_ path: String) -> String {

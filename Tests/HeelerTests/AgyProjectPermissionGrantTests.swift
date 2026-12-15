@@ -293,6 +293,138 @@ struct AgyProjectPermissionGrantTests {
         let tmpInference = try #require(
             AgyProjectPermissionRule.infer(for: tmpDialog, agentDirectory: "/Users/sam/git/oss/kevin", projectRoot: "/Users/sam/git/oss/kevin"))
         #expect(tmpInference.primary.rules == ["write_file(/tmp/scratch.txt)"])
+
+        // MCP tool dialog with project persist & in-conversation options
+        let mcpWithPersist = BlockedDialog(
+            kind: .agyCommand, title: "Allow MCP tool?", sourceSuffix: nil, positionLabel: nil,
+            body: ["juice/create_generation"], progress: nil,
+            options: [
+                DialogOption(ordinal: 1, number: 1, label: "Yes, run tool", role: .approve, isFocused: true),
+                DialogOption(
+                    ordinal: 2, number: 2,
+                    label: "Yes, and always allow tool 'juice/create_generation' in this conversation",
+                    role: .approvePersistent),
+                DialogOption(
+                    ordinal: 3, number: 3,
+                    label: "Yes, and always allow tool 'juice/create_generation' (Persist to kevin)",
+                    role: .approvePersistent),
+                DialogOption(ordinal: 4, number: 4, label: "No, cancel", role: .decline),
+            ],
+            rows: 0..<5,
+            fingerprint: mcpDialog.fingerprint,
+            focus: DialogFocusState(focusedOrdinal: 1),
+            subject: mcpSubject)
+        #expect(
+            AgyProjectPermissionRule.safeProjectPersistOptionOrdinal(
+                in: mcpWithPersist, for: ["mcp(juice/create_generation)"]) == 3)
+        #expect(
+            AgyProjectPermissionRule.safeProjectPersistOptionOrdinal(
+                in: mcpWithPersist, for: ["mcp(juice/*)"]) == 3)
+        #expect(
+            AgyProjectPermissionRule.safeInConversationOptionOrdinal(
+                in: mcpWithPersist, for: ["mcp(juice/create_generation)"]) == 2)
+        #expect(
+            !AgyProjectPermissionRule.needsPostPersistMerge(
+                ordinal: 3, in: mcpWithPersist, for: ["mcp(juice/create_generation)"]))
+        #expect(
+            AgyProjectPermissionRule.needsPostPersistMerge(
+                ordinal: 3, in: mcpWithPersist, for: ["mcp(juice/*)"]))
+
+        // File edit dialog with project persist option & apostrophe in project name
+        var editPersistSubject = DialogSubject()
+        editPersistSubject.filePath = "/Users/sam/Library/Application Support/kevin/host-helper/config.json"
+        let editWithPersist = BlockedDialog(
+            kind: .agyFileEdit, title: "Accept this file edit?", sourceSuffix: nil, positionLabel: nil,
+            body: [editPersistSubject.filePath ?? ""], progress: nil,
+            options: [
+                DialogOption(ordinal: 1, number: 1, label: "Yes, accept this change", role: .approve, isFocused: true),
+                DialogOption(
+                    ordinal: 2, number: 2,
+                    label: "Yes, and always allow access to '/Users/sam/Library/Application Support/kevin/host-helper/config.json' (Persist to Sam's Repo)",
+                    role: .approvePersistent),
+                DialogOption(ordinal: 3, number: 3, label: "No, reject this change", role: .decline),
+            ],
+            rows: 0..<5,
+            fingerprint: editDialog.fingerprint,
+            focus: DialogFocusState(focusedOrdinal: 1),
+            subject: editPersistSubject)
+        #expect(
+            AgyProjectPermissionRule.safeProjectPersistOptionOrdinal(
+                in: editWithPersist,
+                for: ["write_file(/Users/sam/Library/Application Support/kevin)"]) == 2)
+        #expect(
+            AgyProjectPermissionRule.needsPostPersistMerge(
+                ordinal: 2,
+                in: editWithPersist,
+                for: ["write_file(/Users/sam/Library/Application Support/kevin)"]))
+
+        // File access Read inside a protected subpath (.git) scopes to its directory instead of the whole repo root
+        var readGitSubject = DialogSubject()
+        readGitSubject.toolName = "Read"
+        readGitSubject.filePath =
+            "/work/demo-repo/.git/review-gate/feat_747-phase7-estimate-sync/preflight-run.log"
+        let readGitDialog = BlockedDialog(
+            kind: .agyFileAccess, title: "Allow access to this file?", sourceSuffix: nil, positionLabel: nil,
+            body: ["Read: \(readGitSubject.filePath ?? "")"], progress: nil,
+            options: [
+                DialogOption(ordinal: 1, number: 1, label: "Yes, allow access", role: .approve, isFocused: true),
+                DialogOption(ordinal: 2, number: 2, label: "No, deny access", role: .decline),
+            ],
+            rows: 0..<5,
+            fingerprint: DialogFingerprint(
+                program: .agy, kind: .agyFileAccess, title: "Allow access to this file?", sourceSuffix: nil,
+                body: ["Read: \(readGitSubject.filePath ?? "")"], progress: nil, options: []),
+            focus: DialogFocusState(focusedOrdinal: 1),
+            subject: readGitSubject)
+        let readGitInference = try #require(
+            AgyProjectPermissionRule.infer(
+                for: readGitDialog,
+                agentDirectory: "/work/demo-repo",
+                projectRoot: "/work/demo-repo"))
+        #expect(
+            readGitInference.primary.rules
+                == ["read_file(/work/demo-repo/.git/review-gate/feat_747-phase7-estimate-sync)"])
+        #expect(
+            readGitInference.alternatives.contains {
+                $0.rules == ["read_file(/work/demo-repo/.git/review-gate/feat_747-phase7-estimate-sync/preflight-run.log)"]
+            })
+
+        // File access Read for a protected dotfile directly in project root scopes to that exact file
+        var readEnvSubject = DialogSubject()
+        readEnvSubject.toolName = "Read"
+        readEnvSubject.filePath = "/work/demo-repo/.env"
+        let readEnvDialog = BlockedDialog(
+            kind: .agyFileAccess, title: "Allow access to this file?", sourceSuffix: nil, positionLabel: nil,
+            body: ["Read: /work/demo-repo/.env"], progress: nil,
+            options: readGitDialog.options, rows: 0..<5,
+            fingerprint: readGitDialog.fingerprint, focus: readGitDialog.focus, subject: readEnvSubject)
+        let readEnvInference = try #require(
+            AgyProjectPermissionRule.infer(
+                for: readEnvDialog,
+                agentDirectory: "/work/demo-repo",
+                projectRoot: "/work/demo-repo"))
+        #expect(readEnvInference.primary.rules == ["read_file(/work/demo-repo/.env)"])
+
+        // Compound command rules still match agy's narrower project persist option and trigger post-merge
+        let compoundDialog = try Self.makeCommandDialog(
+            command: "xcodegen generate && make archive BUILD=114",
+            options: [
+                DialogOption(ordinal: 1, number: 1, label: "Yes, run command", role: .approve, isFocused: true),
+                DialogOption(
+                    ordinal: 2, number: 2,
+                    label: "Yes, and always grant permission for 'xcodegen generate' (Persist to kevin)",
+                    role: .approvePersistent),
+                DialogOption(ordinal: 3, number: 3, label: "No, cancel", role: .decline),
+            ])
+        #expect(
+            AgyProjectPermissionRule.safeProjectPersistOptionOrdinal(
+                in: compoundDialog,
+                for: ["command(xcodegen generate)", "command(make archive)"]) == 2)
+        #expect(
+            AgyProjectPermissionRule.needsPostPersistMerge(
+                ordinal: 2,
+                in: compoundDialog,
+                for: ["command(xcodegen generate)", "command(make archive)"]))
     }
 
     // MARK: - AgyProjectConfigStore

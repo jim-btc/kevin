@@ -208,7 +208,8 @@ import Testing
         #expect(program.contains("attachment.mismatch_nudges"))
         #expect(program.contains("attachment.nudge_deadline = max(attachment.nudge_deadline, attachment.nudge_restore_at + 0.5)"))
         #expect(program.contains("and got_cols == want_cols"))
-        #expect(program.contains("and target[1] != prev_size[1]"))
+        #expect(program.contains("and target[1] > prev_size[1]"))
+        #expect(program.contains("if was_asserting and attachment.size == target and (now - attachment.size_changed_at) < 6.0:"))
     }
 
     @Test func hostLoopNormalizesSpinnerTitlesAndTracksLiveProgramStatusAndOmpOutput() {
@@ -258,6 +259,20 @@ import Testing
         }
         let shrunk = try thirdFrame.decodeGrid(CmuxGrid.self)
         #expect(shrunk.scrollbackSpans.map { "\($0.row):\($0.text)" } == ["0:sb-3", "1:sb-4"])
+    }
+
+    @Test func cachedBootstrapScriptStaysUnder2KBAndSignalsNeedScriptOnce() {
+        let cached = CmuxHostLoop.cachedScript(.loop, client: "phone")
+        #expect(cached.utf8.count < 2_000, "Cached bootstrap should fit in 1-2 TCP segments, got \(cached.utf8.count) bytes")
+        #expect(cached.contains("cmux_loop_\(CmuxHostLoop.programHash)"))
+        #expect(cached.contains("/opt/homebrew/bin/python3"))
+        #expect(cached.contains("/usr/bin/xcode-select -p"))
+
+        var reader = CmuxHostLoop.Reader()
+        let events = reader.read(Data("{\"t\":\"need_script\",\"hash\":\"\(CmuxHostLoop.programHash)\"}\n".utf8))
+        #expect(events.isEmpty)
+        #expect(reader.takeNeedsScriptPayload() == true)
+        #expect(reader.takeNeedsScriptPayload() == false)
     }
 }
 
