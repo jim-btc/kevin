@@ -71,7 +71,10 @@ import dev.kevin.android.data.HostStore
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.HostProfile
+import dev.kevin.android.ssh.SshSessionManager
 import dev.kevin.android.ui.theme.KevinColors
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 
 @Composable
 fun HostsScreen(
@@ -87,6 +90,8 @@ fun HostsScreen(
     onDeleteHost: (String) -> Unit,
     hostKeyFingerprints: Map<String, String> = emptyMap(),
     onResetHostKey: (String) -> Unit = {},
+    migratingHostId: String? = null,
+    onMigrateToSshKey: (HostProfile) -> Unit = {},
 ) {
     val context = LocalContext.current
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
@@ -233,8 +238,10 @@ fun HostsScreen(
                         profile = host,
                         isActive = isActive,
                         isConnecting = isActive && connectionState is ConnectionState.Connecting,
+                        isMigratingToKey = migratingHostId == host.id,
                         pinnedFingerprint = pinnedFingerprint,
                         onResetHostKey = { onResetHostKey(hostKeyId) },
+                        onMigrateToSshKey = { onMigrateToSshKey(host) },
                         onConnect = { onConnect(host) },
                         onDisconnect = onDisconnect,
                         onEdit = {
@@ -379,8 +386,10 @@ private fun HostProfileCard(
     profile: HostProfile,
     isActive: Boolean,
     isConnecting: Boolean,
+    isMigratingToKey: Boolean = false,
     pinnedFingerprint: String?,
     onResetHostKey: () -> Unit,
+    onMigrateToSshKey: () -> Unit = {},
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onEdit: () -> Unit,
@@ -467,6 +476,54 @@ private fun HostProfileCard(
                 }
             }
 
+            if (isActive && !isConnecting && profile.authType == AuthType.PASSWORD) {
+                Surface(
+                    color = KevinColors.StatusWorking.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KevinColors.StatusWorking.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isMigratingToKey) "Switching to SSH Key…" else "Upgrade to SSH Key",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = KevinColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Generates key on-device, installs on Mac & wipes password",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = KevinColors.TextSecondary,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        if (isMigratingToKey) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = KevinColors.StatusWorking,
+                            )
+                        } else {
+                            Button(
+                                onClick = onMigrateToSshKey,
+                                colors = ButtonDefaults.buttonColors(containerColor = KevinColors.StatusWorking),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            ) {
+                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Switch", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
             if (!pinnedFingerprint.isNullOrBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -538,6 +595,9 @@ private fun HostEditorDialog(
     var privateKey by remember(initial?.id) { mutableStateOf(initial?.privateKey ?: "") }
     var passphrase by remember(initial?.id) { mutableStateOf(initial?.passphrase ?: "") }
     var socketOverride by remember(initial?.id) { mutableStateOf(initial?.helperSocketPath ?: "") }
+    var generatedPublicKey by remember(initial?.id) { mutableStateOf<String?>(null) }
+    var copiedPubKey by remember(initial?.id) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
 
     val canSave = host.isNotBlank() && username.isNotBlank() &&
         ((authType == AuthType.PASSWORD && password.isNotBlank()) ||
@@ -613,6 +673,43 @@ private fun HostEditorDialog(
                 }
 
                 if (authType == AuthType.PRIVATE_KEY) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val kp = SshSessionManager.generateSshKeyPair(
+                                    comment = "kevin-android-${username.trim().ifBlank { "user" }}",
+                                )
+                                privateKey = kp.privateKeyOpenSsh
+                                passphrase = ""
+                                generatedPublicKey = kp.publicKeyLine
+                                copiedPubKey = false
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Generate SSH Key", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (!generatedPublicKey.isNullOrBlank()) {
+                            TextButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(generatedPublicKey!!))
+                                    copiedPubKey = true
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (copiedPubKey) "Copied .pub!" else "Copy .pub",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = KevinColors.StatusWorking,
+                                )
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = privateKey,
                         onValueChange = { privateKey = it },

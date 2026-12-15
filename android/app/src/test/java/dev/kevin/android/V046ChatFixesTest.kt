@@ -11,6 +11,7 @@ import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
 import dev.kevin.android.ssh.CmuxClient
 import dev.kevin.android.ssh.PromptParser
+import dev.kevin.android.ssh.SshSessionManager
 import dev.kevin.android.ui.TerminalLinkResolver
 import dev.kevin.android.ui.formatWorkingElapsed
 import dev.kevin.android.ui.normalizeEmptyWebLinks
@@ -385,5 +386,18 @@ class V046ChatFixesTest {
         assertEquals(ChoiceStyle.APPROVE, parsed.choices[0].style)
         assertEquals(ChoiceStyle.APPROVE_PERSISTENT, parsed.choices[1].style)
         assertEquals(ChoiceStyle.DECLINE, parsed.choices[2].style)
+    }
+
+    @Test
+    fun generateSshKeyPairProducesValidEcdsaKeyLoadableByJsch() {
+        val kp = SshSessionManager.generateSshKeyPair("kevin-test")
+        assertTrue(kp.privateKeyOpenSsh.startsWith("-----BEGIN "))
+        assertTrue(kp.privateKeyOpenSsh.contains("PRIVATE KEY-----"))
+        assertTrue(kp.publicKeyLine.startsWith("ecdsa-sha2-nistp256 "))
+        assertTrue(kp.publicKeyLine.endsWith(" kevin-test"))
+
+        val jsch = com.jcraft.jsch.JSch()
+        jsch.addIdentity("test-ecdsa", kp.privateKeyOpenSsh.toByteArray(Charsets.UTF_8), null, null)
+        assertEquals(1, jsch.identityNames.size)
     }
 }

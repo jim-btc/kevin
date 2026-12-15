@@ -106,6 +106,7 @@ fun KevinApp(
     val pendingHostKeyChallenge by vm.pendingHostKeyChallenge.collectAsStateWithLifecycle()
     val hostKeyFingerprints by vm.hostKeyFingerprints.collectAsStateWithLifecycle()
     val isReconnecting by vm.isReconnecting.collectAsStateWithLifecycle()
+    val migratingHostId by vm.migratingHostId.collectAsStateWithLifecycle()
 
     // V4 states
     val diffstatsByCwd by vm.diffstatsByCwd.collectAsStateWithLifecycle()
@@ -440,6 +441,8 @@ fun KevinApp(
                         onDeleteHost = { vm.deleteHost(it) },
                         hostKeyFingerprints = hostKeyFingerprints,
                         onResetHostKey = { vm.resetHostKey(it) },
+                        migratingHostId = migratingHostId,
+                        onMigrateToSshKey = { vm.migrateHostToSshKey(it) },
                     )
                 }
             }

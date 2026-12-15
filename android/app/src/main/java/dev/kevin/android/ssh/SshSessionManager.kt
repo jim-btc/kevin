@@ -5,6 +5,7 @@ import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.KeyPair
 import com.jcraft.jsch.Session
 import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
@@ -36,6 +37,12 @@ data class HostKeyChallenge(
     val keyType: String,
     val sha256Fingerprint: String,
     val previousFingerprint: String?,
+)
+
+data class GeneratedSshKeyPair(
+    val privateKeyOpenSsh: String,
+    val publicKeyLine: String,
+    val fingerprint: String,
 )
 
 class HostKeyRejectedException(
@@ -426,7 +433,93 @@ class SshSessionManager {
         }
     }
 
+    /**
+     * Idempotently installs [publicKeyLine] into `~/.ssh/authorized_keys` over the active
+     * SSH session with strict `0700` / `0600` permissions, piping the key on stdin.
+     */
+    suspend fun installPublicKey(publicKeyLine: String) {
+        val clean = publicKeyLine.trim()
+        require(clean.startsWith("ssh-ed25519 ") || clean.startsWith("ssh-rsa ") || clean.startsWith("ecdsa-sha2-")) {
+            "Invalid SSH public key format"
+        }
+        val cmd = """umask 077 && mkdir -p "${'$'}HOME/.ssh" && chmod 700 "${'$'}HOME/.ssh" && touch "${'$'}HOME/.ssh/authorized_keys" && chmod 600 "${'$'}HOME/.ssh/authorized_keys" && k=${'$'}(cat) && { grep -qxF -- "${'$'}k" "${'$'}HOME/.ssh/authorized_keys" || printf '%s\n' "${'$'}k" >> "${'$'}HOME/.ssh/authorized_keys"; }"""
+        val res = execOneShot(cmd, timeoutMs = 15_000L, stdinBytes = clean.toByteArray(Charsets.UTF_8))
+        if (res.exitCode != 0) {
+            error("Failed to install public key: ${res.stderr.trim().ifBlank { "exit ${res.exitCode}" }}")
+        }
+    }
+
+    /**
+     * Opens an independent short-lived SSH handshake strictly requiring `publickey` auth
+     * (never falling back to password) to prove macOS `sshd` accepts the new Ed25519 key
+     * before the caller wipes the saved password from local storage.
+     */
+    suspend fun verifyPublicKeyAuth(
+        profile: HostProfile,
+        privateKeyOpenSsh: String,
+        knownFingerprint: String?,
+    ) = withContext(Dispatchers.IO) {
+        val jsch = JSch()
+        jsch.hostKeyRepository = object : HostKeyRepository {
+            override fun check(host: String, key: ByteArray): Int {
+                val fp = formatSha256Fingerprint(key)
+                return if (knownFingerprint.isNullOrBlank() || knownFingerprint.equals(fp, ignoreCase = true)) {
+                    HostKeyRepository.OK
+                } else {
+                    HostKeyRepository.CHANGED
+                }
+            }
+            override fun add(hostkey: HostKey?, ui: UserInfo?) = Unit
+            override fun remove(host: String?, type: String?) = Unit
+            override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+            override fun getKnownHostsRepositoryID(): String = "kevin-verify-key"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        }
+        jsch.addIdentity(
+            "kevin-verify-${profile.id}",
+            privateKeyOpenSsh.trim().toByteArray(Charsets.UTF_8),
+            null,
+            null,
+        )
+        val testSession = jsch.getSession(profile.username.trim(), profile.host.trim(), profile.port)
+        val cfg = Properties().apply {
+            put("StrictHostKeyChecking", "yes")
+            put("PreferredAuthentications", "publickey")
+            put("Compression", "none")
+        }
+        testSession.setConfig(cfg)
+        try {
+            testSession.connect(12_000)
+        } finally {
+            runCatching { testSession.disconnect() }
+        }
+    }
+
     companion object {
+        /**
+         * Generates a fresh ECDSA P-256 SSH keypair in-memory on Android so the private key never
+         * touches Mac disk or clipboard. Supported natively across Android API 26+, JSch, and macOS sshd.
+         */
+        fun generateSshKeyPair(comment: String = "kevin-android"): GeneratedSshKeyPair {
+            val jsch = JSch()
+            val kp = KeyPair.genKeyPair(jsch, KeyPair.ECDSA, 256)
+            try {
+                val privOut = ByteArrayOutputStream()
+                kp.writePrivateKey(privOut)
+                val pubOut = ByteArrayOutputStream()
+                kp.writePublicKey(pubOut, comment.trim().ifBlank { "kevin-android" })
+                val fp = kp.fingerPrint ?: ""
+                return GeneratedSshKeyPair(
+                    privateKeyOpenSsh = privOut.toString(Charsets.UTF_8.name()).trim(),
+                    publicKeyLine = pubOut.toString(Charsets.UTF_8.name()).trim(),
+                    fingerprint = fp,
+                )
+            } finally {
+                kp.dispose()
+            }
+        }
+
         fun formatSha256Fingerprint(rawKey: ByteArray): String {
             val digest = MessageDigest.getInstance("SHA-256").digest(rawKey)
             val encoded = Base64.getEncoder().withoutPadding().encodeToString(digest)

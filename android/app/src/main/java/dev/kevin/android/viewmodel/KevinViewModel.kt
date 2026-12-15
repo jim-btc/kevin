@@ -11,6 +11,7 @@ import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AgentSummary
+import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.ConnectionState
@@ -268,6 +269,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _isReconnecting = MutableStateFlow(false)
     val isReconnecting: StateFlow<Boolean> = _isReconnecting
 
+    private val _migratingHostId = MutableStateFlow<String?>(null)
+    val migratingHostId: StateFlow<String?> = _migratingHostId
+
     // V4: Inline Diffstats & Saved Prompt Snippets
     private val _diffstatsByCwd = MutableStateFlow<Map<String, RepoDiffstat>>(emptyMap())
     val diffstatsByCwd: StateFlow<Map<String, RepoDiffstat>> = _diffstatsByCwd
@@ -403,6 +407,46 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         hostStore.clearHostKeyFingerprint(hostKeyId)
         _hostKeyFingerprints.value = hostStore.loadAllHostKeyFingerprints()
         showToast("Cleared saved host key")
+    }
+
+    /**
+     * Generates an Ed25519 keypair directly on the Android device, installs its public key
+     * into `~/.ssh/authorized_keys` over the active SSH connection, verifies key-only auth
+     * succeeds against macOS `sshd`, then saves the key profile, wipes the saved password,
+     * and reconnects using the Ed25519 key.
+     */
+    fun migrateHostToSshKey(profile: HostProfile) {
+        if (_migratingHostId.value != null) return
+        if (_activeHost.value?.id != profile.id || !ssh.isConnected) {
+            showToast("Connect to ${profile.name.ifBlank { profile.host }} first to switch to SSH Key")
+            return
+        }
+        _migratingHostId.value = profile.id
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val safeUser = profile.username.trim().ifBlank { "user" }
+                val generated = SshSessionManager.generateSshKeyPair("kevin-android-$safeUser")
+                ssh.installPublicKey(generated.publicKeyLine)
+                val hostKeyId = HostStore.hostKeyId(profile.host, profile.port)
+                val knownFp = hostStore.getHostKeyFingerprint(hostKeyId)
+                ssh.verifyPublicKeyAuth(profile, generated.privateKeyOpenSsh, knownFp)
+
+                val upgraded = profile.copy(
+                    authType = AuthType.PRIVATE_KEY,
+                    privateKey = generated.privateKeyOpenSsh,
+                    password = "",
+                    passphrase = "",
+                )
+                val updatedList = hostStore.upsertHost(upgraded)
+                _hosts.value = updatedList
+                showToast("Switched to SSH Key — password removed!")
+                connectHost(upgraded)
+            } catch (t: Throwable) {
+                showToast("SSH Key switch failed: ${t.message ?: "unknown error"}")
+            } finally {
+                _migratingHostId.value = null
+            }
+        }
     }
 
     fun onAppResumed() {
