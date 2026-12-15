@@ -568,7 +568,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             collectorJobs += viewModelScope.launch {
-                cClient.grids.collect { _cmuxGrids.value = it }
+                cClient.grids.collect { incoming ->
+                    if (incoming.isNotEmpty()) {
+                        _cmuxGrids.update { prev -> prev + incoming }
+                    }
+                }
             }
             collectorJobs += viewModelScope.launch {
                 kClient.inventory.collect { _helperInventory.value = it }
@@ -747,9 +751,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         runCatching { unixBridge?.close() }
         unixBridge = null
         ssh.disconnect()
-        _cmuxGrids.value = emptyMap()
         _promptsBySurface.value = emptyMap()
         if (!preserveUiForSameHostReconnect) {
+            _cmuxGrids.value = emptyMap()
             _rawCmuxAgents.value = emptyList()
             _dismissedBlocked.value = emptyMap()
             _transcriptCache.value = emptyMap()

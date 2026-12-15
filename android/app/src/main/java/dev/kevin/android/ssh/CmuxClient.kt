@@ -40,6 +40,7 @@ import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStreamReader
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -113,7 +114,7 @@ class CmuxClient(
         execStream = stream
         lastInboundAtMs = System.currentTimeMillis()
 
-        val bootstrap = buildBootstrapScript(clientId, hostLoopPythonSource)
+        val bootstrap = buildCachedBootstrapScript(clientId, hostLoopPythonSource)
         writeMutex.withLock {
             stream.output.write(bootstrap.toByteArray(Charsets.UTF_8))
             stream.output.flush()
@@ -170,6 +171,19 @@ class CmuxClient(
         }
 
         when (obj["t"]?.jsonPrimitive?.content) {
+            "need_script" -> {
+                val payload = compressedPayloadLine(hostLoopPythonSource)
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val s = execStream ?: return@runCatching
+                        writeMutex.withLock {
+                            s.output.write(payload.toByteArray(Charsets.UTF_8))
+                            s.output.flush()
+                        }
+                    }
+                }
+            }
+
             "connected" -> {
                 val gen = obj["gen"]?.jsonPrimitive?.longOrNull ?: 1L
                 val sock = obj["socket"]?.jsonPrimitive?.content.orEmpty()
@@ -876,6 +890,39 @@ class CmuxClient(
         private const val LIVENESS_BLACKHOLE_MS = 15_000L
 
         /**
+         * 16-hex-char SHA-256 content hash of [pythonProgram], matching upstream
+         * `CmuxHostLoop.programHash` so the Mac caches the `.py` + `.pyc` bytecode and
+         * repeat reconnects ship ~1.3 KB instead of re-uploading the full compressed script.
+         */
+        internal fun programHash(pythonProgram: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(pythonProgram.toByteArray(Charsets.UTF_8))
+            return digest.take(8).joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun compressProgramBase64(pythonProgram: String): String {
+            val raw = pythonProgram.toByteArray(Charsets.UTF_8)
+            val deflater = Deflater(Deflater.BEST_COMPRESSION, /* nowrap = */ true)
+            return try {
+                deflater.setInput(raw)
+                deflater.finish()
+                val out = ByteArrayOutputStream(raw.size / 3 + 64)
+                val buf = ByteArray(4096)
+                while (!deflater.finished()) {
+                    val n = deflater.deflate(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                Base64.getEncoder().encodeToString(out.toByteArray())
+            } finally {
+                deflater.end()
+            }
+        }
+
+        internal fun compressedPayloadLine(pythonProgram: String): String =
+            compressProgramBase64(pythonProgram) + "\n"
+
+        /**
          * Raw-deflate + base64 launcher matching upstream Wave 3 (`CmuxHostLoop.swift`),
          * shrinking the ~115 KB Python host loop upload by ~3.5x on SSH connect/reconnect.
          */
@@ -883,23 +930,75 @@ class CmuxClient(
             val raw = pythonProgram.toByteArray(Charsets.UTF_8)
             if (raw.size < 256) return pythonProgram
             return runCatching {
-                val deflater = Deflater(Deflater.BEST_COMPRESSION, /* nowrap = */ true)
-                try {
-                    deflater.setInput(raw)
-                    deflater.finish()
-                    val out = ByteArrayOutputStream(raw.size / 3)
-                    val buf = ByteArray(4096)
-                    while (!deflater.finished()) {
-                        val n = deflater.deflate(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                    }
-                    val b64 = Base64.getEncoder().encodeToString(out.toByteArray())
-                    "import base64,zlib;exec(zlib.decompress(base64.b64decode(\"$b64\"),-15))"
-                } finally {
-                    deflater.end()
-                }
+                val b64 = compressProgramBase64(pythonProgram)
+                "import base64,zlib;exec(zlib.decompress(base64.b64decode(\"$b64\"),-15))"
             }.getOrDefault(pythonProgram)
+        }
+
+        /**
+         * Compact (~1.3 KB) `/bin/sh -s` cached launcher matching upstream `CmuxHostLoop.cachedScript`:
+         * on cache hit executes the precompiled `~/.local/state/kevin/loop-cache/cmux_loop_<hash>.py`
+         * (`__pycache__` `.pyc` bytecode) immediately; on miss emits `{"t":"need_script"}` and reads one
+         * raw-deflate+base64 payload line from stdin.
+         */
+        fun buildCachedBootstrapScript(clientId: String, pythonProgram: String): String {
+            val sysPy = shellQuote("/usr/bin/python3")
+            val others = listOf("/opt/homebrew/bin/python3", "/usr/local/bin/python3")
+                .joinToString(" ") { shellQuote(it) }
+            val hash = programHash(pythonProgram)
+            val mod = "cmux_loop_$hash"
+            val hitRunner = "import sys;sys.path.insert(0,sys.argv[1]);import $mod as m;raise SystemExit(m.main(sys.argv[2:]))"
+            val missRunner = """
+                import base64,os,py_compile,sys,zlib
+                d,f=sys.argv[1],sys.argv[2]
+                sys.stdout.write('{"t":"need_script","hash":"$hash"}\n');sys.stdout.flush()
+                b=sys.stdin.buffer.readline()
+                if not b: raise SystemExit(0)
+                raw=zlib.decompress(base64.b64decode(b),-15)
+                try:
+                 os.makedirs(d,mode=0o700,exist_ok=True)
+                 t=f+'.tmp.'+str(os.getpid())
+                 fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+                 try: os.write(fd,raw)
+                 finally: os.close(fd)
+                 os.replace(t,f)
+                 py_compile.compile(f,doraise=False)
+                 for n in os.listdir(d):
+                  if n.startswith('cmux_loop_') and n.endswith('.py') and n!='$mod.py':
+                   try: os.unlink(os.path.join(d,n))
+                   except OSError: pass
+                except OSError: pass
+                ns={'__name__':'$mod'}
+                exec(compile(raw,f,'exec'),ns)
+                raise SystemExit(ns['main'](sys.argv[3:]))
+            """.trimIndent()
+            return buildString {
+                append("{\n")
+                append("p=\n")
+                append("for c in $others; do\n")
+                append("if [ -x \"\$c\" ]; then p=\$c; break; fi\n")
+                append("done\n")
+                append("if [ -z \"\$p\" ] && /usr/bin/xcode-select -p >/dev/null 2>&1 && [ -x $sysPy ]; then\n")
+                append("p=$sysPy\n")
+                append("fi\n")
+                append("if [ -z \"\$p\" ]; then\n")
+                append("printf '%s\\n' '{\"t\":\"unavailable\",\"reason\":\"python_missing\"}'\n")
+                append("exit 0\n")
+                append("fi\n")
+                append("d=\"\${XDG_STATE_HOME:-\$HOME/.local/state}/kevin/loop-cache\"\n")
+                append("f=\"\$d/$mod.py\"\n")
+                append("if [ -f \"\$f\" ] && [ ! -L \"\$f\" ] && [ -O \"\$f\" ]; then\n")
+                append("exec \"\$p\" -I -u -c ")
+                append(shellQuote(hitRunner))
+                append(" \"\$d\" loop ")
+                append(shellQuote(clientId))
+                append("\nfi\n")
+                append("exec \"\$p\" -I -u -c ")
+                append(shellQuote(missRunner))
+                append(" \"\$d\" \"\$f\" loop ")
+                append(shellQuote(clientId))
+                append("\n}\n")
+            }
         }
 
         fun buildBootstrapScript(clientId: String, pythonProgram: String): String {

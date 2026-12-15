@@ -17,6 +17,10 @@ object PromptParser {
     private val YES_NO_INLINE = Regex("""\[(Y/n|y/N|yes/no)]""", RegexOption.IGNORE_CASE)
     private val BASH_HEADER = Regex("""(?i)(bash|run command|execute|shell|terminal command)""")
     private val FILE_HEADER = Regex("""(?i)(edit file|write file|create file|patch|update file)""")
+    private val FILE_ACCESS_HEADER = Regex("""(?i)(^file access\b|allow access to this file\?|^read file\b)""")
+    private val FILE_ACCESS_ACTION = Regex(
+        """(?i)^(read|view|write|edit|create|delete|remove|list|search|glob|grep|access|file|path)\s*:\s*(.+)$""",
+    )
     private val IDLE_INPUT_LINE = Regex("""^\s*[❯>›]\s*$""")
     private val HORIZONTAL_RULE = Regex("""^[\s─━═\-_]{8,}$""")
     private val OMP_PANEL_TITLE = Regex("""^╭─\s+(.+?)(?:\s+─+╮|\s*╮)$""")
@@ -68,9 +72,19 @@ object PromptParser {
         if (choices.isNotEmpty()) {
             val contextLines = tail.subList(0, firstChoiceIdx).dropLastWhile { it.isBlank() }
             val detailSlice = contextLines.takeLast(12)
+            val isFileAccess = detailSlice.any { FILE_ACCESS_HEADER.containsMatchIn(it.trim()) }
             val title = detectTitle(detailSlice)
-            val detailText = detailSlice.joinToString("\n").trim()
-            val isMono = detailSlice.any { BASH_HEADER.containsMatchIn(it) || it.trimStart().startsWith("$") || it.trimStart().startsWith("+") || it.trimStart().startsWith("-") }
+            val detailText = if (isFileAccess) {
+                formatFileAccessDetail(detailSlice)
+            } else {
+                detailSlice.joinToString("\n").trim()
+            }
+            val isMono = isFileAccess || detailSlice.any {
+                BASH_HEADER.containsMatchIn(it) ||
+                    it.trimStart().startsWith("$") ||
+                    it.trimStart().startsWith("+") ||
+                    it.trimStart().startsWith("-")
+            }
 
             // Check if this looks like a multi-select prompt (checkboxes [ ] / [x])
             val isMultiSelect = choices.any { it.label.startsWith("[ ]") || it.label.startsWith("[x]") || it.label.startsWith("☐") }
@@ -131,7 +145,8 @@ object PromptParser {
                 lower.contains("cancel") || lower.contains("decline") -> ChoiceStyle.DECLINE
 
             lower.contains("always") || lower.contains("session") || lower.contains("don't ask again") ||
-                lower.contains("allow all") || lower.contains("trust") -> ChoiceStyle.APPROVE_PERSISTENT
+                lower.contains("allow all") || lower.contains("trust") ||
+                lower.contains("persist to ") -> ChoiceStyle.APPROVE_PERSISTENT
 
             lower.startsWith("yes") || lower.startsWith("allow") || lower.startsWith("approve") ||
                 lower.startsWith("proceed") || lower.startsWith("continue") -> ChoiceStyle.APPROVE
@@ -316,9 +331,48 @@ object PromptParser {
         )
     }
 
+    private fun formatFileAccessDetail(lines: List<String>): String {
+        val cleaned = lines.map { it.trim().trim('│', '┃', '║').trim() }
+            .filter { it.isNotEmpty() && !HORIZONTAL_RULE.matches(it) }
+        val questionIdx = cleaned.indexOfLast { it.equals("Allow access to this file?", ignoreCase = true) }
+        val headerIdx = cleaned.indexOfLast {
+            val idx = cleaned.indexOf(it)
+            (questionIdx < 0 || idx < questionIdx) &&
+                (it.startsWith("File access", ignoreCase = true) || it.equals("Read file", ignoreCase = true))
+        }
+        val bodySlice = when {
+            headerIdx >= 0 && questionIdx > headerIdx -> cleaned.subList(headerIdx + 1, questionIdx)
+            questionIdx > 0 -> cleaned.subList(0, questionIdx)
+            headerIdx >= 0 && headerIdx + 1 < cleaned.size -> cleaned.subList(headerIdx + 1, cleaned.size)
+            else -> cleaned
+        }
+        if (bodySlice.isEmpty()) return cleaned.joinToString("\n")
+        val sb = StringBuilder()
+        var inWrappedPath = false
+        for (line in bodySlice) {
+            val startsAction = FILE_ACCESS_ACTION.matches(line)
+            if (sb.isEmpty()) {
+                sb.append(line)
+                inWrappedPath = startsAction || line.startsWith("/") || line.startsWith("~/")
+            } else if (inWrappedPath && !startsAction) {
+                val cur = sb.toString()
+                val direct = cur.endsWith("/") || cur.endsWith("\\") || cur.endsWith("-") ||
+                    line.startsWith("/") || line.startsWith("\\") ||
+                    (!line.contains(' ') && (cur.contains('/') || cur.contains('\\')))
+                if (direct) sb.append(line) else sb.append('\n').append(line)
+                if (line.contains(' ')) inWrappedPath = false
+            } else {
+                sb.append('\n').append(line)
+                inWrappedPath = startsAction
+            }
+        }
+        return sb.toString().trim()
+    }
+
     private fun detectTitle(lines: List<String>): String {
         val joined = lines.joinToString("\n")
         return when {
+            lines.any { FILE_ACCESS_HEADER.containsMatchIn(it.trim()) } -> "File Access Approval"
             BASH_HEADER.containsMatchIn(joined) -> "Command Approval"
             FILE_HEADER.containsMatchIn(joined) -> "File Edit Approval"
             joined.contains("?", ignoreCase = false) -> {

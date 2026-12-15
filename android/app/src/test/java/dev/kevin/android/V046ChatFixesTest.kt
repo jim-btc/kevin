@@ -3,12 +3,14 @@ package dev.kevin.android
 import androidx.compose.ui.text.LinkAnnotation
 import dev.kevin.android.model.ChatRowFilter
 import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.CmuxSpan
 import dev.kevin.android.model.CmuxStyle
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.ToolSummaryWire
 import dev.kevin.android.ssh.CmuxClient
+import dev.kevin.android.ssh.PromptParser
 import dev.kevin.android.ui.TerminalLinkResolver
 import dev.kevin.android.ui.formatWorkingElapsed
 import dev.kevin.android.ui.normalizeEmptyWebLinks
@@ -339,5 +341,49 @@ class V046ChatFixesTest {
         assertEquals("", formatWorkingElapsed(1))
         assertEquals("5s", formatWorkingElapsed(5))
         assertEquals("1m 14s", formatWorkingElapsed(74))
+    }
+
+    @Test
+    fun cachedCmuxBootstrapScriptIsCompactAndUsesContentHashedModule() {
+        val sampleProgram = "def main(args):\n    print('ok')\n" + "# pad\n".repeat(200)
+        val hash = CmuxClient.programHash(sampleProgram)
+        assertEquals(16, hash.length)
+
+        val script = CmuxClient.buildCachedBootstrapScript("android-1", sampleProgram)
+        assertTrue("Expected compact cached launcher (~1.3 KB)", script.length < 2_200)
+        assertTrue(script.contains("cmux_loop_$hash"))
+        assertTrue(script.contains("need_script"))
+        assertTrue(script.contains("py_compile.compile"))
+
+        val payloadLine = CmuxClient.compressedPayloadLine(sampleProgram)
+        assertTrue(payloadLine.endsWith("\n"))
+        assertFalse(payloadLine.trimEnd('\n').contains('\n'))
+    }
+
+    @Test
+    fun promptParserRecognizesAgyFileAccessDialogWithWrappedPath() {
+        val lines = listOf(
+            "────────────────────────────────────────────",
+            "File access",
+            "Read: /Users/dev/projects/kevin/android/app/src/main/",
+            "java/dev/kevin/android/ssh/PromptParser.kt",
+            "",
+            "Allow access to this file?",
+            "> 1. Yes, allow access",
+            "  2. Yes, allow access (Persist to kevin)",
+            "  3. No, deny access",
+            "────────────────────────────────────────────",
+        )
+        val parsed = PromptParser.parseLines(lines)
+        assertEquals("File Access Approval", parsed.title)
+        assertTrue(parsed.isMonospacedDetail)
+        assertEquals(
+            "Read: /Users/dev/projects/kevin/android/app/src/main/java/dev/kevin/android/ssh/PromptParser.kt",
+            parsed.detailText,
+        )
+        assertEquals(3, parsed.choices.size)
+        assertEquals(ChoiceStyle.APPROVE, parsed.choices[0].style)
+        assertEquals(ChoiceStyle.APPROVE_PERSISTENT, parsed.choices[1].style)
+        assertEquals(ChoiceStyle.DECLINE, parsed.choices[2].style)
     }
 }
