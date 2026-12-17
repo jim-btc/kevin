@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { start } from "../helper/cmux/follower.js";
+import { CmuxTurnState } from "../helper/cmux/turn-state.js";
 import { startApnsFor } from "./support/fake-apns.js";
 import { FakeCmux, surfaceId } from "./support/fake-cmux.js";
 
@@ -1375,6 +1376,123 @@ suite("claude code working and idle status mirroring", () => {
     cmux.program("a", "idle");
     await settle();
     assert.equal(statusOf(), "idle");
+  });
+
+  test("ignores Claude 60s idle_prompt Notification with redacted extra_fields after Stop and Completed", async () => {
+    cmux.addPane("a", { source: "claude_code" });
+    startHelper();
+    await settle();
+    const statusesPath = join(directory, "cmux", "statuses.json");
+    const statusOf = () => JSON.parse(readFileSync(statusesPath, "utf8")).panes[surfaceId("a")]?.status;
+
+    cmux.hook("a", "UserPromptSubmit");
+    await settle();
+    assert.equal(statusOf(), "working");
+
+    cmux.hook("a", "Stop");
+    cmux.program("a", "done");
+    cmux.notify("a", "Completed", { body: "All done." });
+    await settle();
+    assert.equal(statusOf(), "idle");
+    assert.deepEqual(sent.map(({ payload }) => payload.status), ["done"]);
+
+    // 60s later Claude fires idle_prompt: cmux emits redacted Notification hook plus
+    // "Needs input · ..." (with last reply) and "Waiting" ("Claude is waiting for your input").
+    cmux.notify("a", "Needs input · <bash-stdout>(Bash completed)</bash-stdout>", { body: "All done." });
+    cmux.hook("a", "Notification", 100, "claude", { extra_fields: null, redacted_fields: ["extra_fields"] });
+    cmux.notify("a", "Waiting", { body: "Claude is waiting for your input" });
+    await settle();
+    assert.equal(statusOf(), "idle");
+    assert.deepEqual(sent.map(({ payload }) => payload.status), ["done"]);
+
+    // A genuine AskUserQuestion after Stop still transitions to blocked and pushes.
+    cmux.hook("a", "AskUserQuestion", 100, "claude", { tool_name: "AskUserQuestion" });
+    cmux.notify("a", "Waiting", { body: "Which option do you prefer?" });
+    await settle();
+    assert.equal(statusOf(), "blocked");
+    assert.deepEqual(sent.map(({ payload }) => payload.status), ["done", "blocked"]);
+  });
+
+  test("heals stuck Claude Needs input waiting state when hook session is idle at Stop and suppresses post-Stop weakAt bounce", () => {
+    const t0 = 1_797_462_217_568;
+    const tWeakAfterStop = t0 + 21_500;
+    const tStop = t0 + 20_538;
+    const tReminder = tStop + 60_000;
+    const idleEntry = {
+      kind: "claude",
+      lifecycle: "idle",
+      hookEvent: "Stop",
+      updatedAt: tStop,
+    };
+    const reminderNotice = {
+      id: "notice-idle-reminder",
+      class: "waiting",
+      subtitle: "Needs input · Yep",
+      body: "All six changes are committed and pushed.",
+      createdAt: tReminder,
+      read: false,
+    };
+
+    // 1. Pre-0.5.37 persisted blocked state (with stale requestAt from redacted Notification)
+    // must heal immediately back to idle once hook session confirms idle + Stop.
+    const stuck = CmuxTurnState.restore({
+      phase: "blocked",
+      since: tReminder,
+      turn: 6,
+      seen: 3,
+      episode: 4,
+      announced: "blocked:4",
+      noticeId: reminderNotice.id,
+      passedOver: t0 + 17_580,
+      asked: tReminder + 488,
+    });
+    stuck.noteSample({
+      kind: "claude",
+      notice: reminderNotice,
+      strongAt: t0,
+      weakAt: t0 + 17_580,
+      requestAt: tReminder + 488,
+      stopAt: tStop,
+      programState: "done",
+      programAt: tStop + 344,
+      entry: idleEntry,
+      since: t0 - 10_000,
+      watched: false,
+    });
+    assert.equal(stuck.agentStatus, "idle");
+    assert.equal(stuck.announce({ watched: false, read: false }), null);
+
+    // 2. Fresh turn where a stray sidebar weakAt arrives right after Stop:
+    // Needs input with last assistant reply body must still be suppressed as an idle reminder.
+    const fresh = new CmuxTurnState();
+    fresh.noteSample({
+      kind: "claude",
+      notice: null,
+      strongAt: t0,
+      weakAt: tWeakAfterStop,
+      requestAt: 0,
+      stopAt: tStop,
+      programState: "done",
+      programAt: tStop + 344,
+      entry: idleEntry,
+      since: t0 - 10_000,
+      watched: false,
+    });
+    fresh.noteSample({
+      kind: "claude",
+      notice: reminderNotice,
+      strongAt: t0,
+      weakAt: tWeakAfterStop,
+      requestAt: 0,
+      stopAt: tStop,
+      programState: "done",
+      programAt: tStop + 344,
+      entry: idleEntry,
+      since: t0 - 10_000,
+      watched: false,
+    });
+    assert.equal(fresh.agentStatus, "idle");
+    assert.equal(fresh.announce({ watched: false, read: false }), null);
   });
 
   test("clears stale excluded state when an earlier excluded worker exited and a new agent emits OSC 7501", async () => {
