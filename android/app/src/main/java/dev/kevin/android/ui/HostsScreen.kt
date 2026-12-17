@@ -92,6 +92,10 @@ fun HostsScreen(
     onResetHostKey: (String) -> Unit = {},
     migratingHostId: String? = null,
     onMigrateToSshKey: (HostProfile) -> Unit = {},
+    usingFastEdge: Boolean = false,
+    remoteLogsEnabled: Boolean = false,
+    onToggleRemoteLogs: (Boolean) -> Unit = {},
+    onFlushRemoteLogs: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
@@ -147,6 +151,7 @@ fun HostsScreen(
             item {
                 ConnectionBanner(
                     connectionState = connectionState,
+                    usingFastEdge = usingFastEdge,
                     onDisconnect = onDisconnect,
                 )
             }
@@ -200,6 +205,67 @@ fun HostsScreen(
                                 }
                             },
                         )
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.Computer,
+                                contentDescription = null,
+                                tint = if (remoteLogsEnabled) KevinColors.StatusWorking else KevinColors.TextSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Stream Diagnostic Logs to Mac",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = KevinColors.TextPrimary,
+                                )
+                                Text(
+                                    text = "Writes redacted NDJSON to ~/.kevin/logs/android-*.jsonl",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KevinColors.TextSecondary,
+                                )
+                            }
+                            Switch(
+                                checked = remoteLogsEnabled,
+                                onCheckedChange = onToggleRemoteLogs,
+                            )
+                        }
+                        if (remoteLogsEnabled && connectionState is ConnectionState.Connected) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(
+                                    onClick = onFlushRemoteLogs,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "Flush logs now",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KevinColors.StatusWorking,
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -274,6 +340,7 @@ fun HostsScreen(
 @Composable
 private fun ConnectionBanner(
     connectionState: ConnectionState,
+    usingFastEdge: Boolean = false,
     onDisconnect: () -> Unit,
 ) {
     when (connectionState) {
@@ -334,6 +401,9 @@ private fun ConnectionBanner(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         BridgePill("cmux", connectionState.cmuxConnected)
                         BridgePill("kevind", connectionState.kevindConnected)
+                        if (usingFastEdge) {
+                            BridgePill("Fast-Edge", true)
+                        }
                     }
                     if (!connectionState.cmuxWarning.isNullOrBlank()) {
                         Text(

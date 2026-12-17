@@ -464,18 +464,7 @@ fun ChatScreen(
         ) {
             when {
                 chatState.isLoading && chatState.rows.isEmpty() -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        CircularProgressIndicator(color = ChatVisualPalette.Emerald)
-                        Text(
-                            text = "Loading transcript from kevind…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChatVisualPalette.MutedInk,
-                        )
-                    }
+                    ChatLoadingShimmerSkeleton(modifier = Modifier.fillMaxSize())
                 }
 
                 chatState.error != null && chatState.rows.isEmpty() -> {
@@ -576,6 +565,43 @@ fun ChatScreen(
                             item(key = "bottom-anchor") {
                                 Spacer(modifier = Modifier.height(2.dp))
                             }
+                        }
+
+                        val userTurnIndices = remember(timelineItems, chatState.hasMoreOlder) {
+                            ChatTurnNavigator.collectUserTurnIndices(
+                                items = timelineItems,
+                                indexOffset = if (chatState.hasMoreOlder) 1 else 0,
+                            )
+                        }
+                        val firstVisibleIdx by remember {
+                            derivedStateOf { listState.firstVisibleItemIndex }
+                        }
+                        val prevTurnIdx = remember(userTurnIndices, firstVisibleIdx) {
+                            ChatTurnNavigator.findPreviousTurnIndex(userTurnIndices, firstVisibleIdx)
+                        }
+                        val nextTurnIdx = remember(userTurnIndices, firstVisibleIdx) {
+                            ChatTurnNavigator.findNextTurnIndex(userTurnIndices, firstVisibleIdx)
+                        }
+                        if (userTurnIndices.size >= 2) {
+                            ChatTurnJumpControl(
+                                canJumpUp = prevTurnIdx != null,
+                                canJumpDown = nextTurnIdx != null || listState.canScrollForward,
+                                onJumpUp = {
+                                    prevTurnIdx?.let { target ->
+                                        coroutineScope.launch { listState.animateScrollToItem(target) }
+                                    }
+                                },
+                                onJumpDown = {
+                                    val target = nextTurnIdx ?: bottomAnchorIndex
+                                    coroutineScope.launch { listState.animateScrollToItem(target) }
+                                },
+                                onJumpBottom = {
+                                    coroutineScope.launch { listState.animateScrollToItem(bottomAnchorIndex) }
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 12.dp, bottom = 14.dp),
+                            )
                         }
 
                         androidx.compose.animation.AnimatedVisibility(

@@ -3,7 +3,9 @@ package dev.kevin.android.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.kevin.android.data.ChatTranscriptDiskCache
 import dev.kevin.android.data.HostStore
+import dev.kevin.android.data.KevinRemoteLogger
 import dev.kevin.android.data.PromptSnippet
 import dev.kevin.android.model.ActionQueueEngine
 import dev.kevin.android.model.ActionQueueItem
@@ -44,8 +46,11 @@ import dev.kevin.android.ssh.SkillsDiscoveryClient
 import dev.kevin.android.ssh.SlashCommandItem
 import dev.kevin.android.ssh.SshSessionManager
 import dev.kevin.android.ssh.SwarmCliClient
+import dev.kevin.android.ssh.SwarmWatchStream
 import dev.kevin.android.ssh.UnixSocketBridge
 import dev.kevin.android.ssh.UnreadDeltaEvent
+import dev.kevin.android.ssh.buildAutoPairScript
+import dev.kevin.android.ssh.parsePairResponse
 import dev.kevin.android.terminal.TerminalBuffer
 import dev.kevin.android.terminal.TerminalSnapshot
 import dev.kevin.android.ui.AgentLaunchPreset
@@ -69,6 +74,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -106,12 +112,15 @@ data class CachedTranscriptPath(
 
 class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val hostStore = HostStore(application)
+    private val chatDiskCache = ChatTranscriptDiskCache.forContext(application)
+    private val remoteLogger = KevinRemoteLogger(initialEnabled = hostStore.isRemoteLogsEnabled())
     private val clientId = hostStore.getOrCreateClientId()
     private val ssh = SshSessionManager()
 
     private var unixBridge: UnixSocketBridge? = null
     private var kevind: KevindClient? = null
     private var cmux: CmuxClient? = null
+    private var swarmWatchStream: SwarmWatchStream? = null
     private var collectorJobs = mutableListOf<Job>()
 
     private var ptyShell: PtyShellStream? = null
@@ -271,6 +280,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _migratingHostId = MutableStateFlow<String?>(null)
     val migratingHostId: StateFlow<String?> = _migratingHostId
+
+    // V5: Fast-Edge Transport & Remote Diagnostic Log Streaming
+    private val _usingFastEdge = MutableStateFlow(false)
+    val usingFastEdge: StateFlow<Boolean> = _usingFastEdge
+
+    private val _remoteLogsEnabled = MutableStateFlow(hostStore.isRemoteLogsEnabled())
+    val remoteLogsEnabled: StateFlow<Boolean> = _remoteLogsEnabled
 
     // V4: Inline Diffstats & Saved Prompt Snippets
     private val _diffstatsByCwd = MutableStateFlow<Map<String, RepoDiffstat>>(emptyMap())
@@ -590,6 +606,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 .bufferedReader(Charsets.UTF_8)
                 .use { it.readText() }
 
+            val fePeer = hostStore.getFastEdgePeer(profile.id)
+            val feDeviceKeyPair = hostStore.getOrCreateFastEdgeDeviceKeyPair()
             val cClient = CmuxClient(
                 scope = viewModelScope,
                 ssh = ssh,
@@ -597,11 +615,58 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 hostName = profile.name.ifBlank { profile.host },
                 clientId = clientId,
                 hostLoopPythonSource = loopSource,
+                fastEdgeHost = profile.host.trim(),
+                fastEdgePeer = fePeer,
+                fastEdgeDeviceKeyPair = feDeviceKeyPair,
+                onLog = { level, cat, msg, fields -> remoteLogger.log(level, cat, msg, fields) },
             )
             cmux = cClient
             cClient.start()
 
+            remoteLogger.log(
+                "INFO",
+                "ssh",
+                "Connected to host",
+                mapOf(
+                    "hostId" to profile.id,
+                    "fastEdge" to cClient.usingFastEdge.value.toString(),
+                    "sameHostReconnect" to sameHostReconnect.toString(),
+                ),
+            )
+
+            // Auto-pair Fast-Edge in background over SSH so future reconnects use 2-RTT Noise IK
+            collectorJobs += viewModelScope.launch(Dispatchers.IO) {
+                runCatching {
+                    val pubB64 = Base64.getEncoder().encodeToString(feDeviceKeyPair.publicKey)
+                    val script = buildAutoPairScript(pubB64)
+                    val res = ssh.execOneShot(script, timeoutMs = 10_000L)
+                    val parsed = if (res.exitCode == 0) parsePairResponse(res.stdout) else null
+                    if (parsed != null) {
+                        hostStore.saveFastEdgePeer(profile.id, parsed)
+                        remoteLogger.log(
+                            "INFO",
+                            "fast-edge",
+                            "Auto-paired Fast-Edge peer",
+                            mapOf("port" to parsed.port.toString()),
+                        )
+                    }
+                }
+            }
+
+            // Periodic remote diagnostic log flusher when enabled
+            collectorJobs += viewModelScope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(12_000L)
+                    if (_remoteLogsEnabled.value && ssh.isConnected && remoteLogger.bufferedCount() > 0) {
+                        runCatching { remoteLogger.flushToHost(ssh) }
+                    }
+                }
+            }
+
             // Collect flows
+            collectorJobs += viewModelScope.launch {
+                cClient.usingFastEdge.collect { _usingFastEdge.value = it }
+            }
             collectorJobs += viewModelScope.launch {
                 cClient.rawAgents.collect { rawList ->
                     _rawCmuxAgents.value = rawList
@@ -644,6 +709,18 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                             rows = mergedRows,
                             pendingEchoes = remainingEchoes,
                         )
+                        val activeHostId = _activeHost.value?.id.orEmpty()
+                        if (activeHostId.isNotBlank() && update.path.isNotBlank()) {
+                            viewModelScope.launch(Dispatchers.IO) {
+                                runCatching {
+                                    if (update.reset) {
+                                        chatDiskCache.replaceRows(activeHostId, update.path, mergedRows)
+                                    } else {
+                                        chatDiskCache.appendRows(activeHostId, update.path, update.rows)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -785,11 +862,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         skillsLoadJob = null
         flushAfterStopJobs.values.forEach { it.cancel() }
         flushAfterStopJobs.clear()
+        runCatching { swarmWatchStream?.stop() }
+        swarmWatchStream = null
         collectorJobs.forEach { it.cancel() }
         collectorJobs.clear()
         closeFallbackShell()
         runCatching { cmux?.close() }
         cmux = null
+        _usingFastEdge.value = false
         runCatching { kevind?.close() }
         kevind = null
         runCatching { unixBridge?.close() }
@@ -1518,13 +1598,24 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             val retainedPath = prevPath?.takeIf { prevChat.surfaceId == surfaceId && it.isNotBlank() }
                 ?: _transcriptCache.value[surfaceId]?.path
             val retainedEchoes = pendingEchoesFor(surfaceId)
+            val activeHostId = _activeHost.value?.id.orEmpty()
+            val diskCachedRows = if (prevChat.surfaceId != surfaceId && activeHostId.isNotBlank() && !retainedPath.isNullOrBlank()) {
+                runCatching { chatDiskCache.loadRows(activeHostId, retainedPath) }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val initialRows = when {
+                prevChat.surfaceId == surfaceId && prevChat.rows.isNotEmpty() -> prevChat.rows
+                diskCachedRows.isNotEmpty() -> diskCachedRows
+                else -> emptyList()
+            }
             _chatState.value = ChatSessionState(
                 surfaceId = surfaceId,
                 transcriptPath = retainedPath,
-                rows = if (prevChat.surfaceId == surfaceId) prevChat.rows else emptyList(),
-                pendingEchoes = retainedEchoes,
-                isLoading = prevChat.surfaceId != surfaceId || prevChat.rows.isEmpty(),
-                isRefreshing = prevChat.surfaceId == surfaceId && prevChat.rows.isNotEmpty(),
+                rows = initialRows,
+                pendingEchoes = reconcilePendingEchoes(retainedEchoes, initialRows),
+                isLoading = initialRows.isEmpty(),
+                isRefreshing = initialRows.isNotEmpty(),
             )
 
             // Fetch live grid in parallel so slow cmux frames never block transcript loading
@@ -1563,6 +1654,19 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 val key = transcriptCacheKey(agent)
                 _transcriptCache.update { it + (surfaceId to CachedTranscriptPath(key, path)) }
             }
+            // Instant disk-cache render if path was newly resolved and UI is still empty
+            if (_chatState.value.surfaceId == surfaceId && _chatState.value.rows.isEmpty() && activeHostId.isNotBlank()) {
+                val warmRows = runCatching { chatDiskCache.loadRows(activeHostId, path) }.getOrDefault(emptyList())
+                if (warmRows.isNotEmpty() && _selectedSurfaceId.value == surfaceId) {
+                    _chatState.value = _chatState.value.copy(
+                        transcriptPath = path,
+                        rows = warmRows,
+                        pendingEchoes = reconcilePendingEchoes(pendingEchoesFor(surfaceId), warmRows),
+                        isLoading = false,
+                        isRefreshing = true,
+                    )
+                }
+            }
 
             val kClient = kevind
             val kevindReady = kClient != null && (
@@ -1587,6 +1691,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
             runCatching { kClient.subscribeChat(path, limit = 200) }
                 .onSuccess { tail ->
+                    if (activeHostId.isNotBlank()) {
+                        runCatching { chatDiskCache.replaceRows(activeHostId, path, tail.rows) }
+                    }
                     val remainingEchoes = updatePendingEchoes(surfaceId) { echoes ->
                         reconcilePendingEchoes(echoes, tail.rows)
                     }
@@ -1603,13 +1710,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 .onFailure { err ->
+                    remoteLogger.log("ERROR", "chat", "subscribeChat failed", mapOf("err" to (err.message ?: "unknown")))
                     if (_selectedSurfaceId.value != surfaceId) return@onFailure
                     _chatState.value = _chatState.value.copy(
                         surfaceId = surfaceId,
                         transcriptPath = path,
                         isLoading = false,
                         isRefreshing = false,
-                        error = err.message ?: "Failed to load chat transcript",
+                        error = if (_chatState.value.rows.isEmpty()) (err.message ?: "Failed to load chat transcript") else null,
                     )
                 }
         }
@@ -2461,6 +2569,42 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _swarmSendError.value = null
         _selectedSwarmBrain.value = brainDir
         refreshSelectedSwarm(brainDir)
+        startSwarmWatchIfCli(brainDir)
+    }
+
+    private fun startSwarmWatchIfCli(brainDir: String) {
+        runCatching { swarmWatchStream?.stop() }
+        swarmWatchStream = null
+        val room = _swarms.value.firstOrNull { it.brain == brainDir } ?: return
+        if (room.source != SwarmSource.SWARM_CLI || !ssh.isConnected) return
+        val roomId = room.roomId?.takeIf { it.isNotBlank() } ?: room.brain.removePrefix("cli:")
+        if (roomId.isBlank()) return
+        val watcher = SwarmWatchStream(ssh = ssh, scope = viewModelScope)
+        swarmWatchStream = watcher
+        watcher.startWatching(
+            cliPath = "",
+            roomId = roomId,
+            onMessage = { msg ->
+                if (_selectedSwarmBrain.value != brainDir) return@startWatching
+                _swarms.update { list ->
+                    list.map { cur ->
+                        if (cur.brain != brainDir) return@map cur
+                        val nextSeq = (cur.posts.maxOfOrNull { it.seq } ?: 0) + 1
+                        val post = msg.toSwarmBoardPost(seqFallback = nextSeq)
+                        val alreadyExists = cur.posts.any { existing ->
+                            (post.streamId.isNotBlank() && existing.streamId == post.streamId) ||
+                                (post.seq > 0 && existing.seq == post.seq && existing.displayBody == post.displayBody)
+                        }
+                        if (alreadyExists) cur else cur.copy(posts = (cur.posts + post).takeLast(120))
+                    }
+                }
+            },
+            onDisconnected = { err ->
+                if (err != null) {
+                    remoteLogger.log("WARN", "swarm", "swarm watch disconnected", mapOf("room" to roomId, "err" to (err.message ?: "eof")))
+                }
+            },
+        )
     }
 
     fun refreshSelectedSwarm(brainDir: String? = _selectedSwarmBrain.value) {
@@ -2486,8 +2630,36 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearSelectedSwarm() {
+        runCatching { swarmWatchStream?.stop() }
+        swarmWatchStream = null
         _swarmSendError.value = null
         _selectedSwarmBrain.value = null
+    }
+
+    fun setRemoteLogsEnabled(enabled: Boolean) {
+        hostStore.setRemoteLogsEnabled(enabled)
+        _remoteLogsEnabled.value = enabled
+        remoteLogger.setEnabled(enabled)
+        if (enabled) {
+            remoteLogger.log("INFO", "app", "Remote diagnostic log streaming enabled")
+            flushRemoteLogsNow(silent = true)
+            showToast("Streaming logs to ~/.kevin/logs on Mac")
+        } else {
+            showToast("Remote log streaming off")
+        }
+    }
+
+    fun flushRemoteLogsNow(silent: Boolean = false) {
+        if (!ssh.isConnected) {
+            if (!silent) showToast("Connect to a Mac host first")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val flushed = runCatching { remoteLogger.flushToHost(ssh) }.getOrDefault(0)
+            if (!silent) {
+                showToast(if (flushed > 0) "Flushed $flushed log events to Mac" else "No pending logs to flush")
+            }
+        }
     }
 
     fun activeSwarmForAgent(agent: AgentItem?): SwarmRoomSnapshot? {

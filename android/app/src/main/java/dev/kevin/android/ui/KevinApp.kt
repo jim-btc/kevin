@@ -107,6 +107,8 @@ fun KevinApp(
     val hostKeyFingerprints by vm.hostKeyFingerprints.collectAsStateWithLifecycle()
     val isReconnecting by vm.isReconnecting.collectAsStateWithLifecycle()
     val migratingHostId by vm.migratingHostId.collectAsStateWithLifecycle()
+    val usingFastEdge by vm.usingFastEdge.collectAsStateWithLifecycle()
+    val remoteLogsEnabled by vm.remoteLogsEnabled.collectAsStateWithLifecycle()
 
     // V4 states
     val diffstatsByCwd by vm.diffstatsByCwd.collectAsStateWithLifecycle()
@@ -443,6 +445,10 @@ fun KevinApp(
                         onResetHostKey = { vm.resetHostKey(it) },
                         migratingHostId = migratingHostId,
                         onMigrateToSshKey = { vm.migrateHostToSshKey(it) },
+                        usingFastEdge = usingFastEdge,
+                        remoteLogsEnabled = remoteLogsEnabled,
+                        onToggleRemoteLogs = { vm.setRemoteLogsEnabled(it) },
+                        onFlushRemoteLogs = { vm.flushRemoteLogsNow() },
                     )
                 }
             }

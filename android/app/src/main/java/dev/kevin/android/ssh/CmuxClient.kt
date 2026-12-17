@@ -65,6 +65,10 @@ class CmuxClient(
     private val hostName: String,
     private val clientId: String,
     private val hostLoopPythonSource: String,
+    private val fastEdgeHost: String? = null,
+    private val fastEdgePeer: FastEdgePeer? = null,
+    private val fastEdgeDeviceKeyPair: NoiseIK.KeyPair? = null,
+    private val onLog: ((level: String, cat: String, msg: String, fields: Map<String, String>) -> Unit)? = null,
 ) : Closeable {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -79,6 +83,9 @@ class CmuxClient(
 
     @Volatile
     private var execStream: ExecStream? = null
+
+    @Volatile
+    private var fastEdgeSession: FastEdgeSession? = null
 
     @Volatile
     private var currentGen: Long = 0L
@@ -101,6 +108,9 @@ class CmuxClient(
     private val _status = MutableStateFlow<CmuxConnectionStatus>(CmuxConnectionStatus.Disconnected)
     val status: StateFlow<CmuxConnectionStatus> = _status
 
+    private val _usingFastEdge = MutableStateFlow(false)
+    val usingFastEdge: StateFlow<Boolean> = _usingFastEdge
+
     private val _rawAgents = MutableStateFlow<List<AgentItem>>(emptyList())
     val rawAgents: StateFlow<List<AgentItem>> = _rawAgents
 
@@ -110,6 +120,59 @@ class CmuxClient(
     suspend fun start() {
         close()
         _status.value = CmuxConnectionStatus.Connecting
+        lastInboundAtMs = System.currentTimeMillis()
+
+        // 1. Try 2-RTT Noise IK TCP Fast-Edge first when paired, transparently falling back to SSH
+        val feHost = fastEdgeHost?.trim()?.takeIf { it.isNotEmpty() }
+        val fePeer = fastEdgePeer
+        val feKey = fastEdgeDeviceKeyPair
+        if (feHost != null && fePeer != null && feKey != null) {
+            val startedMs = System.currentTimeMillis()
+            val feResult = runCatching {
+                FastEdgeSession.connectAsync(
+                    host = feHost,
+                    peer = fePeer,
+                    clientId = clientId,
+                    deviceKeyPair = feKey,
+                    scriptHash = programHash(hostLoopPythonSource),
+                    hostLoopPythonSource = hostLoopPythonSource,
+                    timeoutMs = 2_000,
+                )
+            }
+            val fe = feResult.getOrNull()
+            if (fe != null) {
+                val elapsedMs = System.currentTimeMillis() - startedMs
+                fastEdgeSession = fe
+                _usingFastEdge.value = true
+                lastInboundAtMs = System.currentTimeMillis()
+                onLog?.invoke(
+                    "INFO",
+                    "fast-edge",
+                    "Connected via 2-RTT Noise IK Fast-Edge",
+                    mapOf(
+                        "port" to fePeer.port.toString(),
+                        "ms" to elapsedMs.toString(),
+                        "streamDeflate" to fe.streamDeflateEnabled.toString(),
+                        "scriptCached" to fe.scriptCached.toString(),
+                    ),
+                )
+                readerJob = scope.launch(Dispatchers.IO) {
+                    readLoopFastEdge(fe)
+                }
+                startPingWatchdog { runCatching { fe.close() } }
+                return
+            } else {
+                onLog?.invoke(
+                    "WARN",
+                    "fast-edge",
+                    "Fast-Edge dial failed, falling back to SSH",
+                    mapOf("err" to (feResult.exceptionOrNull()?.message ?: "unknown")),
+                )
+            }
+        }
+
+        // 2. Standard SSH cached .pyc bootstrap fallback
+        _usingFastEdge.value = false
         val stream = ssh.openExecStream("/bin/sh -s")
         execStream = stream
         lastInboundAtMs = System.currentTimeMillis()
@@ -123,21 +186,39 @@ class CmuxClient(
         readerJob = scope.launch(Dispatchers.IO) {
             readLoop(stream)
         }
+        startPingWatchdog { runCatching { stream.close() } }
+    }
+
+    private fun startPingWatchdog(closeTransport: () -> Unit) {
         pingJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 delay(4_000)
                 val staleMs = System.currentTimeMillis() - lastInboundAtMs
                 if (_status.value is CmuxConnectionStatus.Connected && staleMs > LIVENESS_BLACKHOLE_MS) {
-                    // Half-open blackhole detected: force stream close so readLoop exits and triggers reconnect
-                    runCatching { stream.close() }
+                    onLog?.invoke("WARN", "cmux", "Half-open blackhole detected", mapOf("staleMs" to staleMs.toString()))
+                    closeTransport()
                     break
                 }
                 val ok = runCatching { writeLine("""{"cmd":"ping"}""") }.isSuccess
                 if (!ok) {
-                    runCatching { stream.close() }
+                    closeTransport()
                     break
                 }
             }
+        }
+    }
+
+    private suspend fun readLoopFastEdge(session: FastEdgeSession) {
+        try {
+            while (true) {
+                val line = session.readLine() ?: break
+                lastInboundAtMs = System.currentTimeMillis()
+                if (line.isBlank() || !line.startsWith("{")) continue
+                handleEventLine(line)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            finishReadLoop()
         }
     }
 
@@ -152,14 +233,19 @@ class CmuxClient(
             }
         } catch (_: Throwable) {
         } finally {
-            val err = IllegalStateException("cmux host loop closed")
-            pending.values.forEach { it.completeExceptionally(err) }
-            pending.clear()
-            cancelGridWaiters()
-            attachments.clear()
-            if (_status.value !is CmuxConnectionStatus.Unavailable) {
-                _status.value = CmuxConnectionStatus.Disconnected
-            }
+            finishReadLoop()
+        }
+    }
+
+    private fun finishReadLoop() {
+        val err = IllegalStateException("cmux host loop closed")
+        pending.values.forEach { it.completeExceptionally(err) }
+        pending.clear()
+        cancelGridWaiters()
+        attachments.clear()
+        _usingFastEdge.value = false
+        if (_status.value !is CmuxConnectionStatus.Unavailable) {
+            _status.value = CmuxConnectionStatus.Disconnected
         }
     }
 
@@ -365,6 +451,13 @@ class CmuxClient(
     }
 
     private suspend fun writeLine(jsonLine: String) {
+        val fe = fastEdgeSession
+        if (fe != null && !fe.isClosed) {
+            writeMutex.withLock {
+                fe.writeLine(jsonLine)
+            }
+            return
+        }
         val stream = execStream ?: error("cmux loop not running")
         writeMutex.withLock {
             stream.output.write((jsonLine + "\n").toByteArray(Charsets.UTF_8))
@@ -684,9 +777,12 @@ class CmuxClient(
         readerJob?.cancel()
         cancelGridWaiters()
         attachments.clear()
+        runCatching { fastEdgeSession?.close() }
+        fastEdgeSession = null
         runCatching { execStream?.close() }
         execStream = null
         currentGen = 0L
+        _usingFastEdge.value = false
         _status.value = CmuxConnectionStatus.Disconnected
     }
 

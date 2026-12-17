@@ -5,10 +5,19 @@ import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import dev.kevin.android.model.HostProfile
+import dev.kevin.android.ssh.FastEdgePeer
+import dev.kevin.android.ssh.NoiseIK
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.Base64
 import java.util.UUID
+
+@Serializable
+private data class StoredFastEdgePeer(
+    val port: Int,
+    val serverPublicKeyBase64: String,
+)
 
 @Serializable
 data class PromptSnippet(
@@ -81,6 +90,57 @@ class HostStore(context: Context) {
 
     fun setBackgroundAlertsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BG_ALERTS, enabled).apply()
+    }
+
+    fun isRemoteLogsEnabled(): Boolean = prefs.getBoolean(KEY_REMOTE_LOGS, false)
+
+    fun setRemoteLogsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REMOTE_LOGS, enabled).apply()
+    }
+
+    fun getOrCreateFastEdgeDeviceKeyPair(): NoiseIK.KeyPair {
+        val existingB64 = prefs.getString(KEY_FAST_EDGE_DEVICE_PRIV, null)
+        if (!existingB64.isNullOrBlank()) {
+            val loaded = runCatching {
+                val raw = Base64.getDecoder().decode(existingB64.trim())
+                if (raw.size == 32) NoiseIK.KeyPair.fromPrivateKey(raw) else null
+            }.getOrNull()
+            if (loaded != null) return loaded
+        }
+        val generated = NoiseIK.KeyPair.generate()
+        val encoded = Base64.getEncoder().encodeToString(generated.privateKey)
+        prefs.edit().putString(KEY_FAST_EDGE_DEVICE_PRIV, encoded).apply()
+        return generated
+    }
+
+    fun getFastEdgePeer(hostId: String): FastEdgePeer? {
+        val key = hostId.trim()
+        if (key.isEmpty()) return null
+        val stored = loadAllFastEdgePeers()[key] ?: return null
+        return FastEdgePeer(stored.port, stored.serverPublicKeyBase64)
+            .takeIf { it.serverPublicKeyBytesOrNull() != null }
+    }
+
+    fun saveFastEdgePeer(hostId: String, peer: FastEdgePeer) {
+        val key = hostId.trim()
+        if (key.isEmpty() || peer.serverPublicKeyBytesOrNull() == null) return
+        val updated = loadAllFastEdgePeers().toMutableMap()
+        updated[key] = StoredFastEdgePeer(peer.port, peer.serverPublicKeyBase64)
+        prefs.edit().putString(KEY_FAST_EDGE_PEERS, json.encodeToString(updated)).apply()
+    }
+
+    fun clearFastEdgePeer(hostId: String) {
+        val key = hostId.trim()
+        if (key.isEmpty()) return
+        val current = loadAllFastEdgePeers()
+        if (!current.containsKey(key)) return
+        val updated = current.toMutableMap().apply { remove(key) }
+        prefs.edit().putString(KEY_FAST_EDGE_PEERS, json.encodeToString(updated)).apply()
+    }
+
+    private fun loadAllFastEdgePeers(): Map<String, StoredFastEdgePeer> {
+        val raw = prefs.getString(KEY_FAST_EDGE_PEERS, null) ?: return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, StoredFastEdgePeer>>(raw) }.getOrDefault(emptyMap())
     }
 
     fun getHostKeyFingerprint(hostKeyId: String): String? {
@@ -163,6 +223,9 @@ class HostStore(context: Context) {
         private const val KEY_HOSTS = "host_profiles_v1"
         private const val KEY_LAST_HOST_ID = "last_host_id"
         private const val KEY_BG_ALERTS = "background_alerts_enabled"
+        private const val KEY_REMOTE_LOGS = "remote_logs_enabled_v1"
+        private const val KEY_FAST_EDGE_DEVICE_PRIV = "fast_edge_device_priv_v1"
+        private const val KEY_FAST_EDGE_PEERS = "fast_edge_peers_v1"
         private const val KEY_HOST_KEY_FINGERPRINTS = "host_key_fingerprints_v1"
         private const val KEY_PINNED_SURFACE_IDS = "pinned_surface_ids_v1"
         private const val KEY_CUSTOM_TITLES = "custom_titles_v1"
