@@ -1,6 +1,11 @@
 package dev.kevin.android.ui
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.platform.LocalView
+import java.io.ByteArrayOutputStream
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -117,6 +122,19 @@ fun KevinApp(
         snippets.map { PromptSnippetItem(id = it.id, title = it.title, body = it.body, category = it.category) }
     }
 
+    // V6 states: Kev Voice & Chat Coordinator + Bug Report
+    val kevConfig by vm.kevConfig.collectAsStateWithLifecycle()
+    val kevUiState by vm.kevUiState.collectAsStateWithLifecycle()
+    val kevWorldSnapshot by vm.kevWorldSnapshot.collectAsStateWithLifecycle()
+    val isSubmittingBugReport by vm.isSubmittingBugReport.collectAsStateWithLifecycle()
+    val lastBugReportPath by vm.lastBugReportPath.collectAsStateWithLifecycle()
+    val bugReportError by vm.bugReportError.collectAsStateWithLifecycle()
+
+    var showKevCoordinator by remember { mutableStateOf(false) }
+    var showReportBugDialog by remember { mutableStateOf(false) }
+    var capturedBugScreenshot by remember { mutableStateOf<ByteArray?>(null) }
+    val rootView = LocalView.current
+
     var currentTab by remember {
         mutableStateOf(if (hosts.isEmpty()) MainTab.HOSTS else MainTab.AGENTS)
     }
@@ -139,6 +157,44 @@ fun KevinApp(
             snackbarHostState.showSnackbar(msg)
             vm.clearToast()
         }
+    }
+
+    if (showKevCoordinator) {
+        BackHandler {
+            if (kevUiState.isDriveMode) {
+                vm.setKevDriveMode(false)
+            } else {
+                showKevCoordinator = false
+            }
+        }
+        Scaffold(
+            containerColor = KevinColors.Background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding),
+            ) {
+                KevCoordinatorScreen(
+                    state = kevUiState,
+                    config = kevConfig,
+                    snapshot = kevWorldSnapshot,
+                    onBack = {
+                        vm.setKevDriveMode(false)
+                        showKevCoordinator = false
+                    },
+                    onSendText = { text, driveMode -> vm.sendKevMessage(text, driveMode) },
+                    onConfirmStaged = { vm.confirmStagedKevAction() },
+                    onCancelStaged = { vm.cancelStagedKevAction() },
+                    onToggleDriveMode = { vm.setKevDriveMode(it) },
+                    onSaveConfig = { vm.saveKevConfig(it) },
+                    onClearChat = { vm.clearKevChat() },
+                )
+            }
+        }
+        return
     }
 
     if (selectedSurfaceId != null) {
@@ -385,6 +441,14 @@ fun KevinApp(
                         onResetAgentTitle = { vm.resetAgentTitle(it) },
                         onStopAgent = { vm.stopAgent(it) },
                         onCloseAgent = { sid, force -> vm.closeAgentSurface(sid, force) },
+                        onOpenKev = {
+                            vm.setKevDriveMode(false)
+                            showKevCoordinator = true
+                        },
+                        onOpenKevDriveMode = {
+                            vm.setKevDriveMode(true)
+                            showKevCoordinator = true
+                        },
                     )
 
                     MainTab.QUEUE -> QueueScreen(
@@ -449,10 +513,36 @@ fun KevinApp(
                         remoteLogsEnabled = remoteLogsEnabled,
                         onToggleRemoteLogs = { vm.setRemoteLogsEnabled(it) },
                         onFlushRemoteLogs = { vm.flushRemoteLogsNow() },
+                        onOpenReportBug = {
+                            vm.resetBugReportState()
+                            capturedBugScreenshot = captureViewScreenshotPng(rootView)
+                            showReportBugDialog = true
+                        },
                     )
                 }
             }
         }
+    }
+
+    if (showReportBugDialog) {
+        ReportBugDialog(
+            hostName = activeHost?.name?.ifBlank { activeHost?.host },
+            recentLogCount = vm.recentLogCount(),
+            isSubmitting = isSubmittingBugReport,
+            submittedPath = lastBugReportPath,
+            error = bugReportError,
+            onSubmit = { note, includeScreenshot ->
+                vm.submitBugReport(
+                    userNote = note,
+                    screenshotPng = if (includeScreenshot) capturedBugScreenshot else null,
+                )
+            },
+            onDismiss = {
+                showReportBugDialog = false
+                capturedBugScreenshot = null
+                vm.resetBugReportState()
+            },
+        )
     }
 
     pendingHostKeyChallenge?.let { challenge ->
@@ -508,3 +598,35 @@ private fun navItemColors() = NavigationBarItemDefaults.colors(
     unselectedIconColor = KevinColors.TextSecondary,
     unselectedTextColor = KevinColors.TextSecondary,
 )
+
+private fun captureViewScreenshotPng(view: View): ByteArray? = runCatching {
+    val width = view.width
+    val height = view.height
+    if (width <= 0 || height <= 0) return null
+    val rawBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    try {
+        val canvas = Canvas(rawBitmap)
+        view.draw(canvas)
+        val maxDim = 1280
+        val outBitmap = if (width > maxDim || height > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(width, height).toFloat()
+            val scaledW = (width * scale).toInt().coerceAtLeast(1)
+            val scaledH = (height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(rawBitmap, scaledW, scaledH, true)
+        } else {
+            rawBitmap
+        }
+        try {
+            ByteArrayOutputStream().use { baos ->
+                outBitmap.compress(Bitmap.CompressFormat.PNG, 90, baos)
+                baos.toByteArray()
+            }
+        } finally {
+            if (outBitmap !== rawBitmap) {
+                outBitmap.recycle()
+            }
+        }
+    } finally {
+        rawBitmap.recycle()
+    }
+}.getOrNull()

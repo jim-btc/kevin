@@ -1,8 +1,19 @@
 package dev.kevin.android.viewmodel
 
 import android.app.Application
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.kevin.android.BuildConfig
+import dev.kevin.android.coordinator.KevChatMessage
+import dev.kevin.android.coordinator.KevCoordinatorEngine
+import dev.kevin.android.coordinator.KevEndpointConfig
+import dev.kevin.android.coordinator.KevRole
+import dev.kevin.android.coordinator.KevStagedActionKind
+import dev.kevin.android.coordinator.KevUiState
+import dev.kevin.android.coordinator.KevWorldSnapshot
+import dev.kevin.android.data.BugReportBundler
+import dev.kevin.android.data.BugReportContext
 import dev.kevin.android.data.ChatTranscriptDiskCache
 import dev.kevin.android.data.HostStore
 import dev.kevin.android.data.KevinRemoteLogger
@@ -15,6 +26,7 @@ import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AgentSummary
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ChatImageRef
+import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.DismissedBlockedEntry
@@ -294,6 +306,23 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _snippets = MutableStateFlow(hostStore.loadSnippets())
     val snippets: StateFlow<List<PromptSnippet>> = _snippets
+
+    // V6: Kev Voice & Chat Coordinator + In-App Bug Report Bundle
+    private val _kevConfig = MutableStateFlow(hostStore.loadKevConfig())
+    val kevConfig: StateFlow<KevEndpointConfig> = _kevConfig
+
+    private val _kevUiState = MutableStateFlow(KevUiState())
+    val kevUiState: StateFlow<KevUiState> = _kevUiState
+    private var kevTurnJob: Job? = null
+
+    private val _isSubmittingBugReport = MutableStateFlow(false)
+    val isSubmittingBugReport: StateFlow<Boolean> = _isSubmittingBugReport
+
+    private val _lastBugReportPath = MutableStateFlow<String?>(null)
+    val lastBugReportPath: StateFlow<String?> = _lastBugReportPath
+
+    private val _bugReportError = MutableStateFlow<String?>(null)
+    val bugReportError: StateFlow<String?> = _bugReportError
 
     @Volatile
     private var isRefreshingDiffstats: Boolean = false
@@ -2820,7 +2849,292 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        kevTurnJob?.cancel()
         disconnectInternal()
+    }
+
+    // --- V6: Kev Voice & Chat Coordinator ---
+
+    val kevWorldSnapshot: StateFlow<KevWorldSnapshot> = combine(
+        combine(agents, _promptsBySurface, _swarms) { agentList, prompts, swarmList ->
+            Triple(agentList, prompts, swarmList)
+        },
+        combine(_activeHost, _connectionState, _usingFastEdge) { host, conn, fastEdge ->
+            Triple(host, conn, fastEdge)
+        },
+    ) { (agentList, prompts, swarmList), (host, conn, fastEdge) ->
+        KevCoordinatorEngine.buildWorldSnapshot(
+            hostName = host?.name?.ifBlank { host.host },
+            connected = conn is ConnectionState.Connected,
+            usingFastEdge = fastEdge,
+            agents = agentList,
+            promptsBySurface = prompts,
+            swarms = swarmList,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = KevWorldSnapshot(
+            hostName = null,
+            connected = false,
+            usingFastEdge = false,
+        ),
+    )
+
+    fun saveKevConfig(config: KevEndpointConfig) {
+        val cleaned = config.copy(
+            baseUrl = config.baseUrl.trim(),
+            model = config.model.trim(),
+            apiKey = config.apiKey.trim(),
+        )
+        hostStore.saveKevConfig(cleaned)
+        _kevConfig.value = cleaned
+        showToast(
+            if (cleaned.isConfigured) {
+                "Saved Kev (${cleaned.model})"
+            } else {
+                "Kev set to offline fleet mode"
+            },
+        )
+    }
+
+    fun setKevDriveMode(enabled: Boolean) {
+        _kevUiState.update { it.copy(isDriveMode = enabled) }
+    }
+
+    fun clearKevChat() {
+        kevTurnJob?.cancel()
+        _kevUiState.update {
+            it.copy(
+                messages = emptyList(),
+                stagedAction = null,
+                isThinking = false,
+                statusBanner = null,
+            )
+        }
+    }
+
+    fun sendKevMessage(text: String, driveMode: Boolean = _kevUiState.value.isDriveMode) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+
+        val historyBefore = _kevUiState.value.messages
+        val userMsg = KevChatMessage(
+            id = "kev-u-${UUID.randomUUID().toString().take(8)}",
+            role = KevRole.USER,
+            text = cleaned,
+        )
+        _kevUiState.update {
+            it.copy(
+                messages = (it.messages + userMsg).takeLast(60),
+                isThinking = true,
+                statusBanner = null,
+            )
+        }
+
+        kevTurnJob?.cancel()
+        kevTurnJob = viewModelScope.launch {
+            val snapshot = kevWorldSnapshot.value
+            val config = _kevConfig.value
+            remoteLogger.log(
+                level = KevinRemoteLogger.LEVEL_INFO,
+                category = "kev",
+                message = "Kev turn started",
+                fields = mapOf(
+                    "configured" to config.isConfigured.toString(),
+                    "provider" to config.provider.name,
+                    "driveMode" to driveMode.toString(),
+                    "agentCount" to snapshot.agents.size.toString(),
+                ),
+            )
+            val result = runCatching {
+                KevCoordinatorEngine.completeTurn(
+                    config = config,
+                    snapshot = snapshot,
+                    history = historyBefore,
+                    userText = cleaned,
+                    driveMode = driveMode,
+                )
+            }
+            result.onSuccess { parsed ->
+                val replyMsg = KevChatMessage(
+                    id = "kev-a-${UUID.randomUUID().toString().take(8)}",
+                    role = KevRole.KEV,
+                    text = parsed.replyText,
+                    stagedAction = parsed.stagedAction,
+                )
+                _kevUiState.update { cur ->
+                    val nextStaged = when {
+                        parsed.stagedAction != null -> parsed.stagedAction
+                        parsed.clearStaged -> null
+                        else -> cur.stagedAction
+                    }
+                    cur.copy(
+                        messages = (cur.messages + replyMsg).takeLast(60),
+                        stagedAction = nextStaged,
+                        isThinking = false,
+                    )
+                }
+            }.onFailure { err ->
+                remoteLogger.log(
+                    level = KevinRemoteLogger.LEVEL_ERROR,
+                    category = "kev",
+                    message = "Kev turn failed: ${err.message}",
+                )
+                val errMsg = KevChatMessage(
+                    id = "kev-e-${UUID.randomUUID().toString().take(8)}",
+                    role = KevRole.KEV,
+                    text = err.message?.take(240) ?: "Kev request failed.",
+                    isError = true,
+                )
+                _kevUiState.update { cur ->
+                    cur.copy(
+                        messages = (cur.messages + errMsg).takeLast(60),
+                        isThinking = false,
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmStagedKevAction() {
+        val action = _kevUiState.value.stagedAction ?: return
+        _kevUiState.update { it.copy(stagedAction = null) }
+
+        val confirmationNote = when (action.kind) {
+            KevStagedActionKind.SEND_MESSAGE -> {
+                sendChatMessage(action.surfaceId, action.payload)
+                "Sent message to ${action.targetAgentName}."
+            }
+
+            KevStagedActionKind.STOP_AGENT -> {
+                stopAgent(action.surfaceId)
+                "Sent stop signal to ${action.targetAgentName}."
+            }
+
+            KevStagedActionKind.SUBMIT_PROMPT_CHOICE -> {
+                val snapshot = _promptsBySurface.value[action.surfaceId]
+                val wantedKey = action.choiceKey?.trim().orEmpty()
+                val wantedLabel = action.payload.trim()
+                val matchedChoice = snapshot?.choices?.firstOrNull { choice ->
+                    (wantedKey.isNotEmpty() && choice.key.equals(wantedKey, ignoreCase = true)) ||
+                        (wantedLabel.isNotEmpty() && choice.label.equals(wantedLabel, ignoreCase = true))
+                } ?: wantedKey.takeIf { it.isNotEmpty() }?.let { key ->
+                    PromptChoice(
+                        id = "kev-$key",
+                        label = wantedLabel.ifBlank { key },
+                        key = key,
+                        style = ChoiceStyle.OPTION,
+                    )
+                }
+                if (snapshot == null || matchedChoice == null) {
+                    enrichPrompt(action.surfaceId)
+                    "Prompt on ${action.targetAgentName} is no longer active — refreshed."
+                } else {
+                    submitPromptChoice(action.surfaceId, matchedChoice)
+                    "Submitted \"${matchedChoice.label}\" to ${action.targetAgentName}."
+                }
+            }
+        }
+
+        val sysMsg = KevChatMessage(
+            id = "kev-s-${UUID.randomUUID().toString().take(8)}",
+            role = KevRole.SYSTEM,
+            text = confirmationNote,
+        )
+        _kevUiState.update { cur ->
+            cur.copy(
+                messages = (cur.messages + sysMsg).takeLast(60),
+                statusBanner = confirmationNote,
+            )
+        }
+    }
+
+    fun cancelStagedKevAction() {
+        val action = _kevUiState.value.stagedAction ?: return
+        val sysMsg = KevChatMessage(
+            id = "kev-s-${UUID.randomUUID().toString().take(8)}",
+            role = KevRole.SYSTEM,
+            text = "Cancelled staged action for ${action.targetAgentName}.",
+        )
+        _kevUiState.update { cur ->
+            cur.copy(
+                stagedAction = null,
+                messages = (cur.messages + sysMsg).takeLast(60),
+            )
+        }
+    }
+
+    // --- V6: In-App Bug Report Bundle to Mac ---
+
+    fun recentLogCount(): Int = remoteLogger.bufferedCount()
+
+    fun resetBugReportState() {
+        _lastBugReportPath.value = null
+        _bugReportError.value = null
+    }
+
+    fun submitBugReport(userNote: String, screenshotPng: ByteArray?) {
+        if (_isSubmittingBugReport.value) return
+        if (!ssh.isConnected) {
+            _bugReportError.value = "Connect to your Mac over SSH first to upload a bug report."
+            return
+        }
+        _isSubmittingBugReport.value = true
+        _bugReportError.value = null
+        _lastBugReportPath.value = null
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val reportId = BugReportBundler.generateReportId()
+                val host = _activeHost.value
+                val connSummary = when (val c = _connectionState.value) {
+                    is ConnectionState.Connected -> "Connected (${if (c.cmuxConnected) "cmux ok" else "cmux offline"})"
+                    is ConnectionState.Connecting -> "Connecting (${c.stage})"
+                    is ConnectionState.Error -> "Error (${c.message})"
+                    ConnectionState.Disconnected -> "Disconnected"
+                }
+                val activeSid = _selectedSurfaceId.value
+                val activeAgent = activeSid?.let { sid -> agents.value.firstOrNull { it.surfaceId == sid } }
+                val activeSummary = activeAgent?.let {
+                    "${it.displayName} [${it.status.name}] (${it.agentSource ?: "shell"})"
+                }
+                val ctx = BugReportContext(
+                    appVersion = BuildConfig.VERSION_NAME,
+                    androidSdk = Build.VERSION.SDK_INT,
+                    deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                    hostName = host?.name?.ifBlank { host.host },
+                    connectionSummary = connSummary,
+                    usingFastEdge = _usingFastEdge.value,
+                    agentCount = agents.value.size,
+                    activeSurfaceSummary = activeSummary,
+                    userNote = userNote.trim(),
+                    recentLogs = remoteLogger.recentLines(150),
+                )
+                val reportJson = BugReportBundler.buildSanitizedReportJson(reportId, ctx)
+                val savedPath = BugReportBundler.uploadToHost(
+                    ssh = ssh,
+                    reportId = reportId,
+                    reportJson = reportJson,
+                    screenshotPng = screenshotPng,
+                )
+                remoteLogger.log(
+                    level = KevinRemoteLogger.LEVEL_INFO,
+                    category = "bug-report",
+                    message = "Uploaded diagnostic bug report",
+                    fields = mapOf(
+                        "reportId" to reportId,
+                        "hasScreenshot" to (screenshotPng != null && screenshotPng.isNotEmpty()).toString(),
+                    ),
+                )
+                _lastBugReportPath.value = savedPath
+                showToast("Bug report saved to $savedPath")
+            } catch (err: Throwable) {
+                _bugReportError.value = err.message ?: "Failed to upload bug report"
+            } finally {
+                _isSubmittingBugReport.value = false
+            }
+        }
     }
 
     companion object {

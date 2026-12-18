@@ -20,6 +20,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -272,6 +273,7 @@ private fun SurfaceToggleChip(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     agent: AgentItem?,
@@ -772,7 +774,11 @@ fun ChatScreen(
                         unfocusedTextColor = ChatVisualPalette.TextPrimary,
                     ),
                     shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .receiveClipboardImages(context) { name, bytes ->
+                            onUploadAttachment(name, bytes)
+                        },
                 )
                 if (agent?.status == AgentStatus.WORKING) {
                     IconButton(

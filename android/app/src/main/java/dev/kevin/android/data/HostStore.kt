@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import dev.kevin.android.coordinator.KevEndpointConfig
 import dev.kevin.android.model.HostProfile
 import dev.kevin.android.ssh.FastEdgePeer
 import dev.kevin.android.ssh.NoiseIK
@@ -217,6 +218,15 @@ class HostStore(context: Context) {
         return updated
     }
 
+    fun loadKevConfig(): KevEndpointConfig {
+        val raw = prefs.getString(KEY_KEV_CONFIG, null) ?: return KevEndpointConfig()
+        return runCatching { json.decodeFromString<KevEndpointConfig>(raw) }.getOrDefault(KevEndpointConfig())
+    }
+
+    fun saveKevConfig(config: KevEndpointConfig) {
+        prefs.edit().putString(KEY_KEV_CONFIG, json.encodeToString(config)).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "kevin_android_secure_prefs"
         private const val KEY_CLIENT_ID = "client_id"
@@ -230,6 +240,7 @@ class HostStore(context: Context) {
         private const val KEY_PINNED_SURFACE_IDS = "pinned_surface_ids_v1"
         private const val KEY_CUSTOM_TITLES = "custom_titles_v1"
         private const val KEY_PROMPT_SNIPPETS = "prompt_snippets_v1"
+        private const val KEY_KEV_CONFIG = "kev_endpoint_config_v1"
 
         val DEFAULT_SNIPPETS: List<PromptSnippet> = listOf(
             PromptSnippet(

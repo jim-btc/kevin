@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -96,6 +97,7 @@ fun HostsScreen(
     remoteLogsEnabled: Boolean = false,
     onToggleRemoteLogs: (Boolean) -> Unit = {},
     onFlushRemoteLogs: () -> Unit = {},
+    onOpenReportBug: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
@@ -249,19 +251,40 @@ fun HostsScreen(
                                 onCheckedChange = onToggleRemoteLogs,
                             )
                         }
-                        if (remoteLogsEnabled && connectionState is ConnectionState.Connected) {
+                        if (connectionState is ConnectionState.Connected) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                TextButton(
-                                    onClick = onFlushRemoteLogs,
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                if (remoteLogsEnabled) {
+                                    TextButton(
+                                        onClick = onFlushRemoteLogs,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Flush logs now",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = KevinColors.StatusWorking,
+                                        )
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenReportBug,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    border = BorderStroke(1.dp, KevinColors.Accent.copy(alpha = 0.55f)),
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Default.BugReport,
+                                        contentDescription = null,
+                                        tint = KevinColors.Accent,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
                                     Text(
-                                        text = "Flush logs now",
+                                        text = "Report Bug to Mac",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = KevinColors.StatusWorking,
+                                        color = KevinColors.Accent,
                                     )
                                 }
                             }

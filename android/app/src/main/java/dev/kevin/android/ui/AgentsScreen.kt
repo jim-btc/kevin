@@ -112,6 +112,8 @@ fun AgentsScreen(
     onResetAgentTitle: (String) -> Unit = {},
     onStopAgent: (String) -> Unit = {},
     onCloseAgent: (String, Boolean) -> Unit = { _, _ -> },
+    onOpenKev: () -> Unit = {},
+    onOpenKevDriveMode: () -> Unit = {},
 ) {
     val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
     var showQuotaDetails by remember { mutableStateOf(false) }
@@ -428,6 +430,20 @@ fun AgentsScreen(
                     )
                 }
             }
+        }
+
+        // V6: Pinned Kev Supervisor Quick-Access Card (Chat + Hands-Free Drive Mode)
+        item(key = "kev-quick-access-card") {
+            val workingCount = remember(agents) { agents.count { it.status == AgentStatus.WORKING } }
+            val blockedCount = remember(agents, needsYou) {
+                maxOf(needsYou.size, agents.count { it.status == AgentStatus.BLOCKED })
+            }
+            KevQuickAccessCard(
+                workingCount = workingCount,
+                blockedCount = blockedCount,
+                onOpenKev = onOpenKev,
+                onOpenDriveMode = onOpenKevDriveMode,
+            )
         }
 
         // V2: Subscription Quota Headroom strip + expandable dropdown
