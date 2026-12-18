@@ -55,6 +55,8 @@ extension ConsoleView {
     /// The sidebar menu's badge: Action Queue items wait under Queue, Host updates under Settings, bells under Swarms.
     func tabBadge(_ tab: ConsoleTab) -> Text? {
         switch tab {
+        case .coordinator:
+            coordinatorBadgeCount > 0 ? Text(coordinatorBadgeCount, format: .number) : nil
         case .queue:
             console.actionQueueBadgeCount > 0 ? Text(console.actionQueueBadgeCount, format: .number) : nil
         case .settings: hostUpdatesBadge
@@ -251,6 +253,96 @@ extension ConsoleView {
         usageShowsLimits = false
         usageLimitsRequested = false
         isShowingUsageListMenu = false
+    }
+
+    @ViewBuilder
+    func coordinatorTab(coordinator: CoordinatorController) -> some View {
+        if horizontalSizeClass == .regular || usesSidebarNavigation {
+            GeometryReader { geometry in
+                let presentation = ConsoleSplitPresentation(
+                    horizontalSizeClass: horizontalSizeClass,
+                    size: geometry.size,
+                    safeAreaInsets: geometry.safeAreaInsets)
+                NavigationSplitView(
+                    columnVisibility: splitVisibilityBinding(for: .coordinator, presentation: presentation)
+                ) {
+                    sidebarLists(showing: .agents)
+                        .environment(\.isSidebarColumn, presentation.usesRegularColumns)
+                        .environment(\.consoleListShowsDisclosure, !presentation.usesRegularColumns)
+                        .navigationTitle(ConsoleTab.agents.title)
+                        .navigationSplitViewColumnWidth(
+                            min: presentation.sidebarWidth.minimum,
+                            ideal: presentation.sidebarWidth.ideal,
+                            max: presentation.sidebarWidth.maximum)
+                        .navigationBarTitleDisplayMode(usesSidebarNavigation ? .inline : .automatic)
+                        .toolbar { toolbar(for: .agents) }
+                        .toolbar(removing: usesSidebarNavigation ? .title : nil)
+                        .bottomBar(
+                            isShown: usesSidebarNavigation || horizontalSizeClass == .regular,
+                            keyboardInset: tabKeyboards.native
+                        ) {
+                            if usesSidebarNavigation {
+                                sidebarFooter(for: .agents)
+                            } else if horizontalSizeClass == .regular {
+                                wideSidebarListMenus(for: .agents)
+                            }
+                        }
+                        .toolbar(removing: usesSidebarNavigation ? .sidebarToggle : nil)
+                        .modifier(SplitColumnTheme(
+                            colors: presentation.usesRegularColumns ? themeColors : nil, fill: \.raised))
+                } detail: {
+                    CoordinatorChatView(
+                        controller: coordinator,
+                        console: console,
+                        isEmbeddedInTab: true,
+                        showsTabMenu: usesSidebarNavigation || movesTabsForTyping,
+                        hidesTabBar: movesTabsForTyping || usesSidebarNavigation,
+                        onOpenAgent: { id, surface in
+                            openAgentFromCoordinator(id, surface: surface)
+                        }
+                    ) {
+                        tabMenu(for: .coordinator)
+                    }
+                }
+                .navigationSplitViewStyle(.automatic)
+                .onChange(of: presentation, initial: true) { _, presentation in
+                    guard scenePhase != .background else { return }
+                    splitVisibilities[.coordinator, default: ConsoleSplitVisibilityState()]
+                        .update(from: presentation)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase != .background else { return }
+                    splitVisibilities[.coordinator, default: ConsoleSplitVisibilityState()]
+                        .update(from: presentation)
+                }
+            }
+            .ignoresSafeArea(.container, edges: horizontalSizeClass == .regular ? .top : [])
+            .background {
+                ConsoleTabBarBridge(
+                    chromeScheme: nil,
+                    hidesBar: movesTabsForTyping || usesSidebarNavigation,
+                    request: tabBarRequest)
+            }
+            .toolbarVisibility(
+                movesTabsForTyping || usesSidebarNavigation ? .hidden : .automatic,
+                for: .tabBar)
+        } else {
+            CoordinatorChatView(
+                controller: coordinator,
+                console: console,
+                isEmbeddedInTab: true,
+                showsTabMenu: movesTabsForTyping,
+                hidesTabBar: movesTabsForTyping,
+                onOpenAgent: { id, surface in
+                    openAgentFromCoordinator(id, surface: surface)
+                },
+                onOpenAgentsList: {
+                    openAgentsListFromCoordinator()
+                }
+            ) {
+                tabMenu(for: .coordinator)
+            }
+        }
     }
 
     func splitView(for tab: ConsoleTab) -> some View {
@@ -455,7 +547,7 @@ extension ConsoleView {
                     focus: $focusedSearch, tab: .terminals,
                     prompt: "Search Terminals", showsField: !usesSidebarNavigation))
             }
-        case .queue, .github, .usage, .swarms, .hosts, .settings:
+        case .coordinator, .queue, .github, .usage, .swarms, .hosts, .settings:
             EmptyView()
         }
     }
@@ -606,6 +698,11 @@ extension ConsoleView {
                 tabMenu(for: tab)
             }
         }
+        if !usesSidebarNavigation, horizontalSizeClass != .regular, tab == .agents, console.swarmTab.isTabShown {
+            ToolbarItem(placement: .primaryAction) {
+                swarmsToolbarButton.hoverEffect(.highlight)
+            }
+        }
         if !usesSidebarNavigation, horizontalSizeClass != .regular,
            offersFilters(for: tab), !foldsListFilters {
             ToolbarItem(placement: .primaryAction) {
@@ -620,6 +717,9 @@ extension ConsoleView {
         if usesSidebarNavigation {
             ToolbarItem(placement: .primaryAction) {
                 HStack(spacing: 0) {
+                    if tab == .agents, console.swarmTab.isTabShown {
+                        swarmsToolbarButton
+                    }
                     if !hosts.consoleHosts.isEmpty { newItemButton(for: tab) }
                     Button("Hide Sidebar", systemImage: "sidebar.left") {
                         withAnimation(reduceMotion ? nil : .snappy) {
@@ -650,6 +750,9 @@ extension ConsoleView {
     func wideSidebarListMenus(for tab: ConsoleTab) -> some View {
         HStack(spacing: 4) {
             Spacer(minLength: 0)
+            if tab == .agents, console.swarmTab.isTabShown {
+                swarmsToolbarButton.roundPointerHighlight()
+            }
             if offersFilters(for: tab), !foldsListFilters {
                 filterButton(for: tab, arrowEdge: .bottom).roundPointerHighlight()
             }
@@ -663,6 +766,27 @@ extension ConsoleView {
         .menuStyle(.button)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+    }
+
+    var swarmsToolbarButton: some View {
+        Button {
+            isShowingSwarmsSheet = true
+        } label: {
+            Label(ConsoleTab.swarms.title, systemImage: ConsoleTab.swarms.symbol)
+                .overlay(alignment: .topTrailing) {
+                    if console.swarmTab.unseenBells > 0 {
+                        Circle()
+                            .fill(.red)
+                            .frame(width: 7, height: 7)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+        }
+        .accessibilityLabel(
+            console.swarmTab.unseenBells > 0
+                ? String(localized: "Swarms, \(console.swarmTab.unseenBells) unseen")
+                : ConsoleTab.swarms.title)
+        .accessibilityIdentifier("console.agents.swarms")
     }
 
     func newItemButton(for tab: ConsoleTab) -> some View {

@@ -1,0 +1,1808 @@
+import PDFKit
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// Persistent Duet-style voice and text supervisor conversation view.
+/// Reuses Kevin's Agent Chat timeline (`ChatTimelineView`, `ChatRowView`,
+/// `ChatMarkdownView`, `ChatVisualStyle`) so typography, markdown rendering,
+/// Emerald OLED surfaces, copy/select actions, jump-to-latest, and automatic
+/// scroll-to-bottom on open match every Agent Chat screen.
+struct CoordinatorChatView<TabMenu: View>: View {
+    let controller: CoordinatorController
+    let console: ConsoleStore
+    var initialDriveMode: Bool = false
+    var isEmbeddedInTab: Bool = false
+    var showsTabMenu: Bool = false
+    var hidesTabBar: Bool = false
+    let onOpenAgent: @MainActor (ConsoleAgent.ID, AgentDetailSurface?) -> Void
+    var onOpenAgentsList: (@MainActor () -> Void)? = nil
+    private let tabMenu: () -> TabMenu
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @AppStorage(ChatTextSettings.sizeOffsetKey) private var storedChatSize = ChatTextSettings.defaultPercent
+    @AppStorage(AgentDisplayDensity.key) private var density = AgentDisplayDensity.defaultValue
+    @AppStorage(ChatTextSettings.fontKey) private var chatFont = ChatFontOption.system
+
+    @State private var draftText = ""
+    @State private var pendingAttachments: [CoordinatorAttachment] = []
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var isShowingPhotoPicker = false
+    @State private var isShowingFileImporter = false
+    @State private var attachmentError: String?
+    @State private var isShowingSettings = false
+    @State private var isShowingHandOffSheet = false
+    @State private var isShowingDriveMode = false
+    @State private var hasAppliedInitialDriveMode = false
+    @State private var timelineAdapter = CoordinatorTimelineAdapter()
+    @State private var followRequest = 0
+    @State private var jumpToLatestRequest = 0
+    @State private var isFollowingTimeline = true
+
+    init(
+        controller: CoordinatorController,
+        console: ConsoleStore,
+        initialDriveMode: Bool = false,
+        isEmbeddedInTab: Bool = false,
+        showsTabMenu: Bool = false,
+        hidesTabBar: Bool = false,
+        onOpenAgent: @escaping @MainActor (ConsoleAgent.ID, AgentDetailSurface?) -> Void,
+        onOpenAgentsList: (@MainActor () -> Void)? = nil,
+        @ViewBuilder tabMenu: @escaping () -> TabMenu
+    ) {
+        self.controller = controller
+        self.console = console
+        self.initialDriveMode = initialDriveMode
+        self.isEmbeddedInTab = isEmbeddedInTab
+        self.showsTabMenu = showsTabMenu
+        self.hidesTabBar = hidesTabBar
+        self.onOpenAgent = onOpenAgent
+        self.onOpenAgentsList = onOpenAgentsList
+        self.tabMenu = tabMenu
+    }
+
+    init(
+        controller: CoordinatorController,
+        console: ConsoleStore,
+        initialDriveMode: Bool = false,
+        onOpenAgent: @escaping @MainActor (ConsoleAgent.ID, AgentDetailSurface?) -> Void,
+        onOpenAgentsList: (@MainActor () -> Void)? = nil
+    ) where TabMenu == EmptyView {
+        self.init(
+            controller: controller,
+            console: console,
+            initialDriveMode: initialDriveMode,
+            isEmbeddedInTab: false,
+            showsTabMenu: false,
+            hidesTabBar: false,
+            onOpenAgent: onOpenAgent,
+            onOpenAgentsList: onOpenAgentsList,
+            tabMenu: { EmptyView() })
+    }
+
+    private var chatThemeColors: ThemeColors {
+        ChatVisualStyle.themeColors(for: colorScheme)
+    }
+
+    var body: some View {
+        let store = controller.store
+        NavigationStack {
+            VStack(spacing: 0) {
+                statusHeader(store: store)
+                Rectangle()
+                    .fill(ChatVisualStyle.dividerLine)
+                    .frame(height: 1)
+
+                if !controller.proactiveCards.isEmpty {
+                    proactiveStrip
+                }
+
+                conversationStage(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomChrome(store: store)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .leading) {
+                if let onOpenAgentsList {
+                    CoordinatorEdgeSwipeToAgents(onOpenAgentsList: onOpenAgentsList)
+                }
+            }
+            .background(ChatVisualStyle.canvas.ignoresSafeArea())
+            .wearsTheme(chatThemeColors)
+            .environment(\.agentDisplayDensity, density)
+            .environment(\.chatTextPercent, ChatTextSettings.percent(stored: storedChatSize))
+            .navigationTitle(controller.settings.displayName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if isEmbeddedInTab {
+                    if showsTabMenu {
+                        ToolbarItem(placement: .topBarLeading) {
+                            tabMenu()
+                        }
+                    }
+                } else {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        clearChat(store: store)
+                    } label: {
+                        Label("New Conversation", systemImage: "square.and.pencil")
+                    }
+                    .disabled(store.messages.isEmpty && controller.proactiveCards.isEmpty)
+                    .accessibilityIdentifier("coordinator.clearButton")
+
+                    Button {
+                        Task { await store.setVoiceRepliesEnabled(!store.isVoiceRepliesEnabled) }
+                    } label: {
+                        let speakingOn = store.isVoiceRepliesEnabled || store.isHandsFreeActive
+                        Label(
+                            speakingOn ? "Voice Replies On" : "Voice Replies Off",
+                            systemImage: speakingOn ? "speaker.wave.2.fill" : "speaker.slash"
+                        )
+                    }
+                    .accessibilityIdentifier("coordinator.voiceRepliesToggle")
+
+                    Button {
+                        isShowingDriveMode = true
+                    } label: {
+                        Label("Drive Mode", systemImage: "car.fill")
+                    }
+                    .accessibilityIdentifier("coordinator.driveMode")
+
+                    Menu {
+                        Button {
+                            isShowingHandOffSheet = true
+                        } label: {
+                            Label("Send to Desktop Session", systemImage: HandOffCopy.symbol)
+                        }
+                        .disabled(store.messages.isEmpty)
+
+                        Button {
+                            isShowingSettings = true
+                        } label: {
+                            Label("Coordinator Settings", systemImage: "gearshape")
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            clearChat(store: store)
+                        } label: {
+                            Label("Clear Conversation", systemImage: "trash")
+                        }
+                        .disabled(store.messages.isEmpty && controller.proactiveCards.isEmpty)
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityIdentifier("coordinator.menu")
+                }
+            }
+        }
+        .toolbarVisibility(isEmbeddedInTab && hidesTabBar ? .hidden : .automatic, for: .tabBar)
+        .onAppear {
+            controller.isCoordinatorPresented = true
+            controller.onFocusAgent = { agentID, surface in
+                if !isEmbeddedInTab { dismiss() }
+                onOpenAgent(agentID, surface)
+            }
+            controller.refreshProactiveAlerts()
+            timelineAdapter.reloadToBottom(for: store)
+            followRequest += 1
+            if initialDriveMode, !hasAppliedInitialDriveMode {
+                hasAppliedInitialDriveMode = true
+                isShowingDriveMode = true
+            }
+        }
+        .onDisappear {
+            Task { await controller.coordinatorDidDisappear() }
+        }
+        .onChange(of: controller.settings.isEnabled) { _, enabled in
+            if !enabled {
+                isShowingDriveMode = false
+                if !isEmbeddedInTab { dismiss() }
+            }
+        }
+        .onChange(of: store.messages) { _, _ in
+            timelineAdapter.sync(with: store)
+        }
+        .onChange(of: store.voiceState) { _, _ in
+            timelineAdapter.sync(with: store)
+        }
+        .onChange(of: store.toolActivity) { _, _ in
+            timelineAdapter.sync(with: store)
+        }
+        .sheet(isPresented: $isShowingSettings) {
+            NavigationStack {
+                CoordinatorSettingsView(settings: controller.settings, controller: controller, isSheet: true)
+            }
+        }
+        .sheet(isPresented: $isShowingHandOffSheet) {
+            CoordinatorHandOffSheet(
+                controller: controller,
+                console: console,
+                onHandedOff: { agentID in
+                    isShowingHandOffSheet = false
+                    if !isEmbeddedInTab { dismiss() }
+                    onOpenAgent(agentID, .chat)
+                })
+        }
+        .fullScreenCover(isPresented: $isShowingDriveMode) {
+            CoordinatorDriveModeView(
+                controller: controller,
+                onExit: { isShowingDriveMode = false })
+        }
+        .photosPicker(
+            isPresented: $isShowingPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 6,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            selectedPhotoItems = []
+            Task { await loadPickedPhotos(items) }
+        }
+        .fileImporter(
+            isPresented: $isShowingFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            handleImportedFiles(result)
+        }
+    }
+
+    private func statusHeader(store: CoordinatorStore) -> some View {
+        HStack(spacing: 10) {
+            KevAvatarView(
+                style: controller.settings.avatarStyle,
+                color: controller.settings.avatarColor,
+                customSymbol: controller.settings.avatarCustomSymbol,
+                voiceState: store.voiceState,
+                size: 26)
+            Text(stateLabel(for: store.voiceState))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+
+            if let activity = store.toolActivity, !activity.isEmpty {
+                Text(activity)
+                    .font(.caption)
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if controller.attentionCount > 0 {
+                Label("\(controller.attentionCount)", systemImage: "exclamationmark.circle.fill")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ChatVisualStyle.amberInk)
+            }
+            if controller.workingCount > 0 {
+                Label("\(controller.workingCount)", systemImage: "bolt.fill")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var proactiveStrip: some View {
+        VStack(spacing: 8) {
+            ForEach(controller.proactiveCards) { card in
+                proactiveCardView(card)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func conversationStage(store: CoordinatorStore) -> some View {
+        let isThinking = store.voiceState == .thinking || store.voiceState == .executingTools
+        return ZStack(alignment: .bottom) {
+            if store.messages.isEmpty && !isThinking {
+                ScrollView {
+                    emptyPromptView
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                ChatTimelineView(
+                    state: timelineAdapter.state,
+                    followRequest: followRequest,
+                    jumpToLatestRequest: jumpToLatestRequest,
+                    topObstruction: 12,
+                    textSize: dynamicTypeSize,
+                    textPercent: ChatTextSettings.percent(stored: storedChatSize),
+                    density: density,
+                    font: chatFont,
+                    actions: ChatTimelineActions(
+                        followingChanged: { following in
+                            if isFollowingTimeline != following {
+                                isFollowingTimeline = following
+                            }
+                        }
+                    )
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                ChatJumpToLatestButton(isVisible: !isFollowingTimeline) {
+                    jumpToLatestRequest += 1
+                }
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
+    private func bottomChrome(store: CoordinatorStore) -> some View {
+        VStack(spacing: 0) {
+            if let pending = store.pendingAction {
+                pendingActionCard(pending, store: store)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
+                    .frame(maxWidth: .infinity)
+            } else if let staged = store.lastStagedDelivery {
+                stagedDeliveryCard(staged, store: store)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
+                    .frame(maxWidth: .infinity)
+            }
+            if let errorMessage = store.errorMessage {
+                errorBanner(errorMessage)
+            }
+            if !store.liveCaption.isEmpty {
+                liveCaptionStrip(store.liveCaption)
+            }
+            Rectangle()
+                .fill(ChatVisualStyle.dividerLine)
+                .frame(height: 1)
+            composerBar(store: store)
+        }
+        .background(ChatVisualStyle.canvas)
+    }
+
+    private var emptyPromptView: some View {
+        let name = controller.settings.displayName
+        return VStack(spacing: 16) {
+            KevAvatarView(
+                style: controller.settings.avatarStyle,
+                color: controller.settings.avatarColor,
+                customSymbol: controller.settings.avatarCustomSymbol,
+                voiceState: controller.store.voiceState,
+                size: 68)
+            Text("Talk or type to \(name)")
+                .font(.headline)
+            Text(
+                "Ask what needs attention, inspect full session transcripts, send prompts, switch voices or settings, or hop into Drive Mode."
+            )
+            .font(.subheadline)
+            .foregroundStyle(ChatVisualStyle.mutedInk)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 320)
+
+            if !controller.hasActiveConsent {
+                Button("Finish \(name) Setup") {
+                    isShowingSettings = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(ChatVisualStyle.emerald)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 48)
+    }
+
+    private func proactiveCardView(_ card: CoordinatorController.ProactiveCard) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: proactiveIcon(for: card.alert.kind))
+                    .foregroundStyle(proactiveColor(for: card.alert.kind))
+                Text(card.alert.spokenText)
+                    .font(.subheadline.weight(.medium))
+                Spacer(minLength: 4)
+                Button {
+                    controller.dismissProactiveCard(card.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatVisualStyle.mutedInk)
+                }
+                .buttonStyle(.plain)
+            }
+            HStack(spacing: 8) {
+                Button("Open Chat") {
+                    if !isEmbeddedInTab { dismiss() }
+                    onOpenAgent(card.alert.agentID, .chat)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Open Terminal") {
+                    if !isEmbeddedInTab { dismiss() }
+                    onOpenAgent(card.alert.agentID, .terminal)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .background(ChatVisualStyle.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ChatVisualStyle.dividerLine, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func pendingActionCard(_ action: CoordinatorPendingAction, store: CoordinatorStore) -> some View {
+        let voiceActive = store.isVoiceRepliesEnabled || store.isHandsFreeActive
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .foregroundStyle(ChatVisualStyle.amberInk)
+                Text(pendingTitle(for: action))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if case .blockedApproval(_, _, _, _, _, _, let code, _, _) = action {
+                    Text(verbatim: code)
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(ChatVisualStyle.amberInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(ChatVisualStyle.amberPillFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(ChatVisualStyle.amberPillBorder, lineWidth: 1))
+                }
+            }
+
+            switch action {
+            case .taintedWrite(_, let agentID, _, let writeSpec, let spokenSummary, _):
+                taintedWriteBody(agentID: agentID, writeSpec: writeSpec, fallbackSummary: spokenSummary)
+                if voiceActive {
+                    Text("Say \"confirm\" or \"cancel\"")
+                        .font(.caption)
+                        .foregroundStyle(ChatVisualStyle.mutedInk)
+                }
+                confirmCancelButtons(
+                    confirmLabel: pendingConfirmLabel(for: writeSpec),
+                    store: store)
+
+            case .blockedApproval(_, _, _, _, _, let spokenSummary, _, _, _):
+                Text(spokenSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                confirmCancelButtons(confirmLabel: String(localized: "Confirm"), store: store)
+
+            case .disambiguation(_, let candidates, _, _, _):
+                Text("Choose which session should receive this prompt:")
+                    .font(.subheadline)
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(candidates.enumerated()), id: \.element.agentID) { index, candidate in
+                        Button {
+                            Task { await controller.selectDisambiguationCandidate(candidate) }
+                        } label: {
+                            HStack {
+                                Text("\(index + 1). \(candidate.spokenLabel)")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                ChatVisualStyle.approvalOptionSurface,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(ChatVisualStyle.approvalSecondaryBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button("Cancel", role: .cancel) {
+                        Task { await store.cancelPendingAction() }
+                    }
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+                    .padding(.top, 2)
+                    .accessibilityIdentifier("coordinator.pending.cancel")
+                }
+            }
+        }
+        .padding(14)
+        .background(ChatVisualStyle.approvalCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ChatVisualStyle.approvalCardBorder, lineWidth: 1))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func taintedWriteBody(
+        agentID: ConsoleAgent.ID?,
+        writeSpec: CoordinatorWriteSpec,
+        fallbackSummary: String
+    ) -> some View {
+        switch writeSpec {
+        case .sendPrompt(let prompt), .sendStagedMessage(let prompt), .clearStagedMessage(let prompt):
+            if let target = resolvedTargetLabel(for: agentID) {
+                Text(target)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+            }
+            let preview = CoordinatorSecretRedactor.redact(prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preview.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    Text(preview)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                    ScrollView {
+                        Text(preview)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(minHeight: 140, maxHeight: 220)
+                }
+                .frame(maxHeight: 220)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    ChatVisualStyle.approvalOptionSurface,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(ChatVisualStyle.approvalSecondaryBorder, lineWidth: 1))
+            } else {
+                Text(fallbackSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
+        case .createSession, .stopSession:
+            Text(fallbackSummary)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+        }
+    }
+
+    private func confirmCancelButtons(confirmLabel: String, store: CoordinatorStore) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                Task { await store.confirmPendingAction() }
+            } label: {
+                Text(confirmLabel)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ChatVisualStyle.emeraldOnAccent)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(ChatVisualStyle.emerald, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("coordinator.pending.confirm")
+
+            Button(role: .cancel) {
+                Task { await store.cancelPendingAction() }
+            } label: {
+                Text("Cancel")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(ChatVisualStyle.approvalSecondaryFill, in: Capsule())
+                    .overlay(Capsule().strokeBorder(ChatVisualStyle.approvalSecondaryBorder, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("coordinator.pending.cancel")
+        }
+    }
+
+    private func stagedDeliveryCard(
+        _ staged: CoordinatorStore.StagedDelivery,
+        store: CoordinatorStore
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "tray.and.arrow.up")
+                    .foregroundStyle(ChatVisualStyle.amberInk)
+                Text("Staged in Composer")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    store.dismissLastStagedDelivery()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ChatVisualStyle.mutedInk)
+                }
+                .buttonStyle(.plain)
+            }
+            if let target = resolvedTargetLabel(for: staged.agentID) {
+                Text(target)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+            }
+            if !staged.reason.isEmpty {
+                Text(staged.reason)
+                    .font(.caption)
+                    .foregroundStyle(ChatVisualStyle.mutedInk)
+                    .lineLimit(3)
+            }
+            HStack(spacing: 10) {
+                Button {
+                    Task { await store.sendLastStagedDelivery() }
+                } label: {
+                    Text("Send Staged")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChatVisualStyle.emeraldOnAccent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(ChatVisualStyle.emerald, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("coordinator.staged.send")
+
+                Button {
+                    if !isEmbeddedInTab { dismiss() }
+                    onOpenAgent(staged.agentID, .chat)
+                } label: {
+                    Text("Open Session")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(ChatVisualStyle.approvalSecondaryFill, in: Capsule())
+                        .overlay(Capsule().strokeBorder(ChatVisualStyle.approvalSecondaryBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(ChatVisualStyle.approvalCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(ChatVisualStyle.amberPillBorder, lineWidth: 1))
+    }
+
+    private func pendingTitle(for action: CoordinatorPendingAction) -> String {
+        switch action {
+        case .taintedWrite(_, _, _, let writeSpec, _, _):
+            switch writeSpec {
+            case .sendPrompt: String(localized: "Confirm Send")
+            case .sendStagedMessage: String(localized: "Confirm Send Staged Draft")
+            case .clearStagedMessage: String(localized: "Confirm Discard Staged Draft")
+            case .createSession: String(localized: "Confirm New Session")
+            case .stopSession: String(localized: "Confirm Stop Session")
+            }
+        case .blockedApproval:
+            String(localized: "Approval Required")
+        case .disambiguation:
+            String(localized: "Choose Session")
+        }
+    }
+
+    private func pendingConfirmLabel(for writeSpec: CoordinatorWriteSpec) -> String {
+        switch writeSpec {
+        case .sendPrompt, .sendStagedMessage: String(localized: "Send")
+        case .clearStagedMessage: String(localized: "Discard")
+        case .createSession: String(localized: "Create")
+        case .stopSession: String(localized: "Stop")
+        }
+    }
+
+    private func resolvedTargetLabel(for agentID: ConsoleAgent.ID?) -> String? {
+        guard let agentID, let agent = console.agents.first(where: { $0.id == agentID }) else {
+            return nil
+        }
+        let kind = CoordinatorWorldSnapshot.mappedAgentKind(for: agent.agent.kind)
+        let title = CoordinatorWorldSnapshot.preferredSessionTitle(for: agent)
+        var label = "\(kind) on \(agent.hostName)"
+        if !title.isEmpty, title.lowercased() != kind.lowercased() {
+            label += " · \(title)"
+        }
+        return label
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(ChatVisualStyle.amberInk)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 4)
+            Button("Settings") {
+                isShowingSettings = true
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(ChatVisualStyle.emerald)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(ChatVisualStyle.amberPillFill)
+    }
+
+    private func liveCaptionStrip(_ caption: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "waveform")
+                .foregroundStyle(ChatVisualStyle.emerald)
+            Text(caption)
+                .font(.footnote)
+                .foregroundStyle(ChatVisualStyle.mutedInk)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private func composerBar(store: CoordinatorStore) -> some View {
+        let trimmedDraft = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDraftOrAttachments = !trimmedDraft.isEmpty || !pendingAttachments.isEmpty
+        let isBusy: Bool = switch store.voiceState {
+        case .thinking, .executingTools, .transcribing, .speaking: true
+        default: false
+        }
+        let showStopButton = isBusy && !hasDraftOrAttachments
+        let secondaryTint = Color(uiColor: .secondaryLabel)
+
+        return VStack(spacing: 6) {
+            if let attachmentError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(ChatVisualStyle.amberInk)
+                    Text(attachmentError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button {
+                        self.attachmentError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+            }
+
+            if !pendingAttachments.isEmpty {
+                attachmentPreviewStrip
+            }
+
+            HStack(alignment: .bottom, spacing: density.spacing) {
+                Button {
+                    Task { await handleMicButtonTap(store: store) }
+                } label: {
+                    let isMicActive = store.voiceState == .listening || store.isHandsFreeActive
+                    let micTint = isMicActive ? Color(uiColor: .systemRed) : secondaryTint
+                    Image(systemName: isMicActive ? "mic.fill" : "mic")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(micTint)
+                        .frame(width: 32, height: 32)
+                        .background(micTint.opacity(0.14), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(.circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(store.voiceState == .listening ? "Stop Listening" : "Voice Input")
+                .accessibilityIdentifier("coordinator.voiceOrb")
+
+                Menu {
+                    Button("Add Photo", systemImage: "photo.on.rectangle") {
+                        isShowingPhotoPicker = true
+                    }
+                    Button("Paste Image", systemImage: "doc.on.clipboard") {
+                        pasteClipboardImage()
+                    }
+                    Button("Add File", systemImage: "doc") {
+                        isShowingFileImporter = true
+                    }
+                    Divider()
+                    Button(
+                        store.isHandsFreeActive ? "Stop Hands-Free Voice" : "Hands-Free Voice",
+                        systemImage: store.isHandsFreeActive ? "waveform.circle.fill" : "waveform.circle"
+                    ) {
+                        Task {
+                            if store.isHandsFreeActive {
+                                await store.stopHandsFree()
+                            } else {
+                                await store.startHandsFree()
+                            }
+                        }
+                    }
+                    Button("Drive Mode", systemImage: "car.fill") {
+                        isShowingDriveMode = true
+                    }
+                    if !store.messages.isEmpty || !controller.proactiveCards.isEmpty {
+                        Divider()
+                        Button("New Conversation", systemImage: "square.and.pencil") {
+                            clearChat(store: store)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(secondaryTint)
+                        .frame(width: 32, height: 32)
+                        .background(secondaryTint.opacity(0.14), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(.circle)
+                        .accessibilityLabel("Add")
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("coordinator.addMenu")
+
+                HStack(alignment: .bottom, spacing: 0) {
+                    ZStack(alignment: .topLeading) {
+                        if draftText.isEmpty {
+                            Text("Ask \(controller.settings.displayName)...")
+                                .font(.body)
+                                .foregroundStyle(Color(uiColor: .placeholderText))
+                                .padding(.vertical, 10)
+                                .allowsHitTesting(false)
+                        }
+                        CoordinatorComposerTextEditor(
+                            text: $draftText,
+                            placeholderLabel: String(localized: "Ask \(controller.settings.displayName)"),
+                            onHardwareReturn: { submitDraft(store: store) },
+                            onPasteImage: { pasteClipboardImage() }
+                        )
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if showStopButton {
+                        AgentComposerStopButton(
+                            isStopping: false,
+                            accessibilityHint: String(localized: "Stops the current response")
+                        ) {
+                            Task { await store.bargeIn() }
+                        }
+                        .accessibilityIdentifier("coordinator.stopButton")
+                    } else {
+                        AgentComposerSendButton(
+                            isEnabled: hasDraftOrAttachments,
+                            usesChatEmeraldAccent: true,
+                            accessibilityHint: String(localized: "Sends your message to \(controller.settings.displayName)")
+                        ) {
+                            submitDraft(store: store)
+                        }
+                        .accessibilityIdentifier("coordinator.sendButton")
+                    }
+                }
+                .padding(.leading, 14)
+                .frame(minHeight: AgentDisplayDensity.controlHeight)
+                .background(
+                    ChatVisualStyle.composerPillFill,
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(
+                            store.voiceState == .listening ? Color.red : ChatVisualStyle.composerPillBorder,
+                            lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .frame(maxWidth: ChatTimelineMetrics.maximumContentWidth)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var attachmentPreviewStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(pendingAttachments) { attachment in
+                    ZStack(alignment: .topTrailing) {
+                        switch attachment.kind {
+                        case .image(let data, _):
+                            if let image = UIImage(data: data) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 56, height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(ChatVisualStyle.toolBorder, lineWidth: 1))
+                            }
+                        case .file(_, let bytes, _):
+                            HStack(spacing: 6) {
+                                Image(systemName: "doc.text.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(ChatVisualStyle.emerald)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(attachment.filename)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: 180)
+                            .background(
+                                ChatVisualStyle.toolSurface,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(ChatVisualStyle.toolBorder, lineWidth: 1))
+                        }
+
+                        Button {
+                            pendingAttachments.removeAll { $0.id == attachment.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.white, Color(uiColor: .secondaryLabel))
+                                .background(Color.black.opacity(0.45), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: 4, y: -4)
+                        .accessibilityLabel("Remove \(attachment.filename)")
+                    }
+                    .padding(.top, 5)
+                    .padding(.trailing, 5)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func clearChat(store: CoordinatorStore) {
+        draftText = ""
+        pendingAttachments.removeAll()
+        attachmentError = nil
+        Task {
+            await store.clearConversation()
+            controller.clearProactiveCards()
+            timelineAdapter.reset()
+        }
+    }
+
+    private func submitDraft(store: CoordinatorStore) {
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attachments = pendingAttachments
+        guard !text.isEmpty || !attachments.isEmpty else { return }
+        if attachments.isEmpty {
+            let lower = text.lowercased()
+            if lower == "/clear" || lower == "/new" {
+                clearChat(store: store)
+                return
+            }
+        }
+        draftText = ""
+        pendingAttachments.removeAll()
+        attachmentError = nil
+        followRequest += 1
+        Task { await store.sendUserText(text, attachments: attachments) }
+    }
+
+    private func handleMicButtonTap(store: CoordinatorStore) async {
+        if store.voiceState == .listening {
+            await store.stopListening()
+        } else if store.isHandsFreeActive {
+            await store.stopHandsFree()
+        } else {
+            await store.startListening()
+        }
+    }
+
+    private func pasteClipboardImage() {
+        let selection = ClipboardImageSelection.current()
+        switch selection.content {
+        case .image(let data):
+            if let image = UIImage(data: data),
+                let attachment = Self.makeImageAttachment(from: image, filename: "pasted-image.jpg")
+            {
+                pendingAttachments.append(attachment)
+                attachmentError = nil
+            } else {
+                attachmentError = String(localized: "Couldn't read the pasted image.")
+            }
+        case .noImage:
+            attachmentError = String(localized: "No image is on the clipboard.")
+        case .unreadable:
+            attachmentError = String(localized: "Couldn't read the image from the clipboard.")
+        }
+    }
+
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) async {
+        for (index, item) in items.enumerated() {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self),
+                    let image = UIImage(data: data)
+                else { continue }
+                let filename = "photo-\(index + 1).jpg"
+                if let attachment = Self.makeImageAttachment(from: image, filename: filename) {
+                    pendingAttachments.append(attachment)
+                }
+            } catch {
+                attachmentError = String(localized: "Couldn't load one of the selected photos.")
+            }
+        }
+    }
+
+    private func handleImportedFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure:
+            attachmentError = String(localized: "Couldn't open the selected file.")
+        case .success(let urls):
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    let filename = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
+                    let ext = url.pathExtension.lowercased()
+                    let utType = UTType(filenameExtension: ext)
+                    if utType?.conforms(to: .image) == true, let image = UIImage(data: data),
+                        let imageAttachment = Self.makeImageAttachment(from: image, filename: filename)
+                    {
+                        pendingAttachments.append(imageAttachment)
+                        continue
+                    }
+                    let mime = utType?.preferredMIMEType ?? "application/octet-stream"
+                    var extractedText: String?
+                    if utType?.conforms(to: .pdf) == true, let pdf = PDFDocument(data: data) {
+                        extractedText = pdf.string
+                    } else if data.count <= 2 * 1024 * 1024, let utf8 = String(data: data, encoding: .utf8) {
+                        extractedText = utf8
+                    }
+                    pendingAttachments.append(
+                        CoordinatorAttachment(
+                            filename: filename,
+                            kind: .file(textContent: extractedText, byteCount: data.count, mimeType: mime)))
+                } catch {
+                    attachmentError = String(localized: "Couldn't read \(url.lastPathComponent).")
+                }
+            }
+        }
+    }
+
+    private static func makeImageAttachment(from image: UIImage, filename: String) -> CoordinatorAttachment? {
+        let maxDimension: CGFloat = 1536
+        let size = image.size
+        let longest = max(size.width, size.height)
+        let prepared: UIImage
+        if longest > maxDimension, longest > 0 {
+            let scale = maxDimension / longest
+            let targetSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            prepared = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+        } else {
+            prepared = image
+        }
+        guard let jpeg = prepared.jpegData(compressionQuality: 0.82), !jpeg.isEmpty else { return nil }
+        return CoordinatorAttachment(
+            filename: filename,
+            kind: .image(jpegData: jpeg, mimeType: "image/jpeg"))
+    }
+
+    private func stateLabel(for state: CoordinatorStore.VoiceState) -> String {
+        switch state {
+        case .idle: String(localized: "Ready")
+        case .listening: String(localized: "Listening")
+        case .transcribing: String(localized: "Transcribing")
+        case .thinking: String(localized: "Thinking")
+        case .executingTools: String(localized: "Checking Sessions")
+        case .speaking: String(localized: "Speaking")
+        case .awaitingConfirmation: String(localized: "Awaiting Confirmation")
+        case .error: String(localized: "Needs Attention")
+        }
+    }
+
+    private func proactiveIcon(for kind: CoordinatorProactiveAlert.Kind) -> String {
+        switch kind {
+        case .blocked: "hand.raised.fill"
+        case .error: "exclamationmark.triangle.fill"
+        case .done: "checkmark.circle.fill"
+        }
+    }
+
+    private func proactiveColor(for kind: CoordinatorProactiveAlert.Kind) -> Color {
+        switch kind {
+        case .blocked: ChatVisualStyle.amberInk
+        case .error: ChatVisualStyle.diffRemovedInk
+        case .done: ChatVisualStyle.emerald
+        }
+    }
+}
+
+/// Maps `CoordinatorStore` messages and live thinking state into a
+/// `ChatTimelineState` consumed by Kevin's real `ChatTimelineView`, caching
+/// parsed `ChatMarkdownBlock`s per message so unchanged rows keep pointer
+/// identity and O(1) incremental diffing.
+@MainActor
+@Observable
+private final class CoordinatorTimelineAdapter {
+    private(set) var state = ChatTimelineState.empty
+
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var rowCache: [UUID: (text: String, rowRevision: Int, row: ChatRow)] = [:]
+
+    func reloadToBottom(for store: CoordinatorStore) {
+        generation &+= 1
+        rebuild(for: store)
+    }
+
+    func sync(with store: CoordinatorStore) {
+        rebuild(for: store)
+    }
+
+    func reset() {
+        generation &+= 1
+        revision &+= 1
+        rowCache.removeAll()
+        state = ChatTimelineState(
+            generation: generation,
+            revision: revision,
+            rows: [],
+            isReady: true,
+            signals: ChatTurnSignals(activity: .idle, foldsFinishedTurns: false, isLive: true))
+    }
+
+    private func rebuild(for store: CoordinatorStore) {
+        revision &+= 1
+        var rows: [ChatRow] = []
+        rows.reserveCapacity(store.messages.count + 1)
+        var liveIDs = Set<UUID>()
+        var previousRole: CoordinatorStore.ConversationMessage.Role?
+
+        for message in store.messages {
+            liveIDs.insert(message.id)
+            let topSpacing: CGFloat = previousRole == nil ? 0 : (previousRole == message.role ? 8 : 16)
+            previousRole = message.role
+
+            if let cached = rowCache[message.id], cached.text == message.text {
+                var reused = cached.row
+                reused.topSpacing = topSpacing
+                rows.append(reused)
+                continue
+            }
+
+            let nextRowRev = (rowCache[message.id]?.rowRevision ?? 0) + 1
+            let entryID = ChatEntryID(rawValue: "coordinator.\(message.id.uuidString)")
+            let content: ChatRow.Content
+            switch message.role {
+            case .user:
+                content = .user(ChatUserMessage(text: message.text))
+            case .assistant, .tool:
+                let blocks = ChatMarkdown.blocks(from: message.text)
+                content = .assistant(source: message.text, blocks: blocks)
+            }
+            let marked = ChatRow.computeMarkedText(for: content)
+            let row = ChatRow(
+                id: .entry(entryID),
+                content: content,
+                revision: nextRowRev,
+                topSpacing: topSpacing,
+                precomputedMarkedText: marked,
+                precomputedMinimumLines: ChatRow.computeMinimumLines(for: content),
+                precomputedUserDisplayedBytes: ChatRow.computeUserDisplayedBytes(
+                    for: content, markedText: marked))
+            rowCache[message.id] = (text: message.text, rowRevision: nextRowRev, row: row)
+            rows.append(row)
+        }
+
+        if rowCache.count > liveIDs.count {
+            rowCache = rowCache.filter { liveIDs.contains($0.key) }
+        }
+
+        let isThinking = store.voiceState == .thinking || store.voiceState == .executingTools
+        if isThinking {
+            let liveStep = store.toolActivity?.isEmpty == false ? store.toolActivity : String(localized: "Thinking")
+            let header = ChatTurnHeader(
+                state: .working(since: store.turnStartedAt),
+                isOpen: false,
+                stepCount: 0,
+                liveStep: liveStep)
+            rows.append(
+                ChatRow(
+                    id: .liveTurn,
+                    content: .turnHeader(header),
+                    revision: revision,
+                    topSpacing: rows.isEmpty ? 0 : 12))
+        }
+
+        state = ChatTimelineState(
+            generation: generation,
+            revision: revision,
+            rows: rows,
+            isReady: true,
+            signals: ChatTurnSignals(
+                activity: isThinking ? .working : .idle,
+                foldsFinishedTurns: false,
+                isLive: true))
+    }
+}
+
+/// Stages a redacted Coordinator conversation record into a chosen desktop
+/// Agent's Composer (or a freshly launched Agent via `StartAgentView`),
+/// without ever auto-sending.
+private struct CoordinatorHandOffSheet: View {
+    let controller: CoordinatorController
+    let console: ConsoleStore
+    let onHandedOff: @MainActor (ConsoleAgent.ID) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var isWorking = false
+    @State private var errorMessage: String?
+    @State private var isStartingNewAgent = false
+    @State private var stagedRecordURL: URL?
+
+    var body: some View {
+        let targets = controller.handOffTargets
+        let launchHosts = controller.handOffLaunchHosts
+        NavigationStack {
+            List {
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red)
+                    }
+                }
+                Section {
+                    if targets.isEmpty {
+                        Text("No connected Agents on upload-capable Hosts are available.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(targets) { agent in
+                            Button {
+                                Task { await deliver(to: agent.id) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(AgentTerminalView.displayTitle(for: agent))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    Text(agent.hostName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(isWorking)
+                        }
+                    }
+                    if !launchHosts.isEmpty {
+                        Button {
+                            prepareNewAgentHandOff()
+                        } label: {
+                            Label("Start New Agent Session", systemImage: "plus.circle")
+                        }
+                        .disabled(isWorking)
+                    }
+                } header: {
+                    Text("Send Redacted Record To")
+                } footer: {
+                    Text(
+                        "Kevin writes a redacted Markdown summary (excluding raw untrusted tool output and credentials) and stages it in that Agent's Composer. Nothing is sent until you tap Send."
+                    )
+                }
+            }
+            .navigationTitle("Send to Desktop Session")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $isStartingNewAgent) {
+                StartAgentView(
+                    hosts: launchHosts,
+                    console: console,
+                    onStarted: { startedID in
+                        guard let url = stagedRecordURL else { return }
+                        Task { await deliver(recordURL: url, toStarted: startedID) }
+                    })
+            }
+        }
+    }
+
+    private func deliver(to agentID: ConsoleAgent.ID) async {
+        await performDelivery(
+            fallbackError: String(localized: "Could not stage the Coordinator record into that Agent's Composer."),
+            agentID: agentID
+        ) {
+            try await controller.handOffConversation(to: agentID)
+        }
+    }
+
+    private func prepareNewAgentHandOff() {
+        do {
+            stagedRecordURL = try controller.writeRedactedHandOffRecord()
+            errorMessage = nil
+            isStartingNewAgent = true
+        } catch let error as CoordinatorControllerError {
+            errorMessage = error.errorDescription
+        } catch {
+            errorMessage = String(localized: "Could not write the Coordinator conversation record.")
+        }
+    }
+
+    private func deliver(recordURL: URL, toStarted agentID: ConsoleAgent.ID) async {
+        await performDelivery(
+            fallbackError: String(localized: "Could not stage the Coordinator record into the new Agent."),
+            agentID: agentID
+        ) {
+            try await controller.handOffConversation(recordURL: recordURL, toStarted: agentID)
+        }
+    }
+
+    private func performDelivery(
+        fallbackError: String,
+        agentID: ConsoleAgent.ID,
+        operation: () async throws -> Void
+    ) async {
+        isWorking = true
+        errorMessage = nil
+        defer { isWorking = false }
+        do {
+            try await operation()
+            onHandedOff(agentID)
+        } catch let error as CoordinatorControllerError {
+            errorMessage = error.errorDescription
+        } catch let error as HandOffError {
+            errorMessage = error.message
+        } catch {
+            errorMessage = fallbackError
+        }
+    }
+}
+
+/// Pinned quick-access Coordinator row shown at the top of the Agents list
+/// whenever Coordinator is enabled in Settings.
+struct CoordinatorPinnedRow: View {
+    let controller: CoordinatorController
+    let onOpenChat: @MainActor () -> Void
+    let onOpenDriveMode: @MainActor () -> Void
+
+    var body: some View {
+        let store = controller.store
+        HStack(spacing: 12) {
+            Button(action: onOpenChat) {
+                HStack(spacing: 12) {
+                    KevAvatarView(
+                        style: controller.settings.avatarStyle,
+                        color: controller.settings.avatarColor,
+                        customSymbol: controller.settings.avatarCustomSymbol,
+                        voiceState: store.voiceState,
+                        size: 38)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(controller.settings.displayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if let badge = statusBadge(for: store) {
+                                Text(badge.text)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(badge.color)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(badge.color.opacity(0.16), in: Capsule())
+                            }
+                        }
+                        Text(subtitle(for: store))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("console.agents.coordinator")
+
+            Button(action: onOpenDriveMode) {
+                Image(systemName: "car.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 30)
+                    .background(.secondary.opacity(0.18), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Coordinator Drive Mode")
+            .accessibilityIdentifier("console.agents.coordinator.driveMode")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    private func accentColor(for store: CoordinatorStore) -> Color {
+        if store.pendingAction != nil { return .orange }
+        if store.isHandsFreeActive || store.voiceState == .listening { return .green }
+        if store.voiceState == .error { return .red }
+        return .accentColor
+    }
+
+    private func statusBadge(for store: CoordinatorStore) -> (text: String, color: Color)? {
+        if store.pendingAction != nil {
+            return (String(localized: "Confirm"), .orange)
+        }
+        if store.isHandsFreeActive {
+            return (String(localized: "Live"), .green)
+        }
+        if store.voiceState == .thinking || store.voiceState == .executingTools {
+            return (String(localized: "Working"), .orange)
+        }
+        if controller.attentionCount > 0 {
+            return (String(localized: "\(controller.attentionCount) waiting"), .orange)
+        }
+        return nil
+    }
+
+    private func subtitle(for store: CoordinatorStore) -> String {
+        if let pending = store.pendingAction {
+            return pending.spokenSummary
+        }
+        if let last = store.messages.last {
+            return last.text
+        }
+        if controller.workingCount > 0 {
+            return String(localized: "\(controller.workingCount) working across Hosts")
+        }
+        return String(localized: "Ask across all Hosts or tap Drive Mode")
+    }
+}
+
+extension CoordinatorAvatarColor {
+    var swatchColor: Color {
+        switch self {
+        case .emerald: ChatVisualStyle.emerald
+        case .cyan: ChatVisualStyle.cyanInk
+        case .violet: ChatVisualStyle.violetBadgeFill
+        case .amber: ChatVisualStyle.amberInk
+        case .rose: ChatVisualStyle.diffRemovedInk
+        case .blue: Color(red: 0.24, green: 0.56, blue: 0.98)
+        }
+    }
+}
+
+/// Animated expressive avatar for Kev (and custom personas), reacting smoothly
+/// to idle breathing/blinking, listening sonar pulses, thinking scans,
+/// speaking voice energy, confirmation alerts, and error states.
+struct KevAvatarView: View {
+    let style: CoordinatorAvatarStyle
+    let color: CoordinatorAvatarColor
+    let customSymbol: String
+    let voiceState: CoordinatorStore.VoiceState
+    var size: CGFloat = 36
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isBlinking = false
+    @State private var pulsePhase = false
+    @State private var orbitAngle: Double = 0
+    @State private var glanceOffset: CGFloat = 0
+
+    private var activeTint: Color {
+        switch voiceState {
+        case .awaitingConfirmation: ChatVisualStyle.amberInk
+        case .error: ChatVisualStyle.diffRemovedInk
+        case .listening: ChatVisualStyle.diffRemovedInk
+        default: color.swatchColor
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            // Soft outer halo / sonar ring
+            Circle()
+                .fill(activeTint.opacity(pulsePhase ? 0.24 : 0.10))
+                .frame(width: size * (pulsePhase ? 1.18 : 1.0), height: size * (pulsePhase ? 1.18 : 1.0))
+
+            // Thinking / executing orbiting arc
+            if voiceState == .thinking || voiceState == .executingTools || voiceState == .transcribing {
+                Circle()
+                    .trim(from: 0.0, to: 0.34)
+                    .stroke(
+                        activeTint,
+                        style: StrokeStyle(lineWidth: max(1.5, size * 0.065), lineCap: .round))
+                    .frame(width: size * 1.06, height: size * 1.06)
+                    .rotationEffect(.degrees(orbitAngle))
+            }
+
+            // Core obsidian-tinted disc
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            activeTint.opacity(0.32),
+                            Color(red: 0.09, green: 0.10, blue: 0.12),
+                        ],
+                        center: .topLeading,
+                        startRadius: size * 0.05,
+                        endRadius: size * 0.62))
+                .frame(width: size, height: size)
+                .overlay(
+                    Circle()
+                        .strokeBorder(activeTint.opacity(0.75), lineWidth: max(1, size * 0.045)))
+
+            avatarGlyph
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .onAppear { startAnimations() }
+        .onChange(of: voiceState) { _, _ in startAnimations() }
+        .task(id: reduceMotion) {
+            guard !reduceMotion else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(Int.random(in: 2800...5200)))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: 0.10)) { isBlinking = true }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: 0.12)) { isBlinking = false }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var avatarGlyph: some View {
+        switch style {
+        case .orb:
+            expressiveFace(hasEars: false, hasAntenna: false)
+        case .bot:
+            expressiveFace(hasEars: false, hasAntenna: true)
+        case .cat:
+            expressiveFace(hasEars: true, hasAntenna: false)
+        case .spark:
+            Image(systemName: "sparkle")
+                .font(.system(size: size * 0.46, weight: .bold))
+                .foregroundStyle(activeTint)
+                .scaleEffect(pulsePhase ? 1.12 : 0.94)
+        case .emoji:
+            let trimmed = customSymbol.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text(trimmed.isEmpty ? CoordinatorPersonaDefaults.customSymbol : trimmed)
+                .font(.system(size: size * 0.50))
+                .scaleEffect(pulsePhase ? 1.06 : 0.96)
+        }
+    }
+
+    private func expressiveFace(hasEars: Bool, hasAntenna: Bool) -> some View {
+        let eyeW = max(2.2, size * 0.125)
+        let baseEyeH = max(3.0, size * (voiceState == .listening ? 0.22 : 0.18))
+        let eyeH: CGFloat = isBlinking ? max(1.2, size * 0.03) : (voiceState == .speaking ? baseEyeH * 0.78 : baseEyeH)
+        let spacing = size * 0.16
+
+        return ZStack {
+            if hasEars {
+                HStack(spacing: size * 0.30) {
+                    Image(systemName: "triangle.fill")
+                        .font(.system(size: size * 0.20))
+                        .foregroundStyle(activeTint.opacity(0.85))
+                        .rotationEffect(.degrees(-14))
+                    Image(systemName: "triangle.fill")
+                        .font(.system(size: size * 0.20))
+                        .foregroundStyle(activeTint.opacity(0.85))
+                        .rotationEffect(.degrees(14))
+                }
+                .offset(y: -size * 0.35)
+            }
+            if hasAntenna {
+                VStack(spacing: 0) {
+                    Circle()
+                        .fill(activeTint)
+                        .frame(width: max(2.5, size * 0.10), height: max(2.5, size * 0.10))
+                    Rectangle()
+                        .fill(activeTint.opacity(0.75))
+                        .frame(width: max(1.2, size * 0.04), height: size * 0.10)
+                }
+                .offset(y: -size * 0.42)
+            }
+
+            VStack(spacing: size * 0.08) {
+                HStack(spacing: spacing) {
+                    Capsule()
+                        .fill(activeTint)
+                        .frame(width: eyeW, height: eyeH)
+                    Capsule()
+                        .fill(activeTint)
+                        .frame(width: eyeW, height: eyeH)
+                }
+                .offset(x: glanceOffset)
+
+                if voiceState == .speaking || voiceState == .listening {
+                    HStack(spacing: max(1.5, size * 0.05)) {
+                        ForEach(0..<3, id: \.self) { index in
+                            let h: CGFloat = pulsePhase
+                                ? size * (index == 1 ? 0.16 : 0.09)
+                                : size * (index == 1 ? 0.08 : 0.14)
+                            Capsule()
+                                .fill(activeTint.opacity(0.9))
+                                .frame(width: max(1.6, size * 0.055), height: h)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func startAnimations() {
+        guard !reduceMotion else {
+            pulsePhase = false
+            orbitAngle = 0
+            glanceOffset = 0
+            return
+        }
+        let pulseDuration: Double
+        switch voiceState {
+        case .listening, .speaking: pulseDuration = 0.45
+        case .thinking, .executingTools, .transcribing: pulseDuration = 0.85
+        case .awaitingConfirmation, .error: pulseDuration = 0.70
+        case .idle: pulseDuration = 2.2
+        }
+        pulsePhase = false
+        withAnimation(.easeInOut(duration: pulseDuration).repeatForever(autoreverses: true)) {
+            pulsePhase = true
+        }
+        if voiceState == .thinking || voiceState == .executingTools || voiceState == .transcribing {
+            orbitAngle = 0
+            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
+                orbitAngle = 360
+            }
+            glanceOffset = -size * 0.08
+            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
+                glanceOffset = size * 0.08
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                glanceOffset = 0
+            }
+        }
+    }
+}
+
+/// Leading-edge swipe strip for compact screens so swiping from the left edge
+/// inside Kev opens the Agents list just like a regular Agent conversation.
+private struct CoordinatorEdgeSwipeToAgents: View {
+    let onOpenAgentsList: @MainActor () -> Void
+    private static let hitWidth: CGFloat = 24
+    private static let minimumTranslation: CGFloat = 60
+
+    var body: some View {
+        Color.clear
+            .frame(width: Self.hitWidth)
+            .frame(maxHeight: .infinity)
+            .contentShape(.rect)
+            .gesture(
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                    .onEnded { value in
+                        let horizontal = value.translation.width
+                        guard value.startLocation.x <= Self.hitWidth + 8,
+                            horizontal >= Self.minimumTranslation,
+                            abs(value.translation.height) <= horizontal * 0.75
+                        else { return }
+                        onOpenAgentsList()
+                    }
+            )
+            .accessibilityHidden(true)
+    }
+}
+
+/// Thin SwiftUI wrapper around Agent Chat's `AgentComposerUITextView` so Kev's
+/// composer natively supports image paste (edit menu, keyboard suggestion, and
+/// Cmd+V), hardware Return-to-send, and multi-line auto-sizing identically to
+/// every Agent Chat screen.
+private struct CoordinatorComposerTextEditor: UIViewRepresentable {
+    @Binding var text: String
+    let placeholderLabel: String
+    let onHardwareReturn: () -> Void
+    let onPasteImage: () -> Void
+
+    private static let lineLimit = 5
+    private static let verticalInset: CGFloat = 10
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text)
+    }
+
+    func makeUIView(context: Context) -> AgentComposerUITextView {
+        let textView = AgentComposerUITextView()
+        textView.delegate = context.coordinator
+        textView.backgroundColor = .clear
+        textView.adjustsFontForContentSizeCategory = false
+        textView.textContainer.lineFragmentPadding = 0
+        textView.accessibilityLabel = placeholderLabel
+        textView.accessibilityIdentifier = "coordinator.textField"
+        textView.onHardwareReturn = onHardwareReturn
+        textView.onPasteImage = onPasteImage
+        return textView
+    }
+
+    func updateUIView(_ textView: AgentComposerUITextView, context: Context) {
+        let traits = UITraitCollection(
+            preferredContentSizeCategory: UIContentSizeCategory(context.environment.dynamicTypeSize))
+        let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
+        let font = body.withSize(body.pointSize * CGFloat(context.environment.chatTextPercent) / 100)
+        let inset = UIEdgeInsets(
+            top: Self.verticalInset, left: 0, bottom: Self.verticalInset, right: 0)
+        if textView.font != font || textView.textContainerInset != inset {
+            textView.font = font
+            textView.textContainerInset = inset
+            textView.requestCaretLayout()
+            textView.invalidateIntrinsicContentSize()
+        }
+        if textView.text != text {
+            textView.text = text
+        }
+        textView.updateLineLimit(Self.lineLimit)
+        textView.accessibilityLabel = placeholderLabel
+        textView.onHardwareReturn = onHardwareReturn
+        textView.onPasteImage = onPasteImage
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: AgentComposerUITextView,
+        context _: Context
+    ) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        let measured = uiView.draftSize(fitting: width)
+        let maximumHeight = uiView.draftLineHeight * CGFloat(Self.lineLimit)
+            + uiView.textContainerInset.top
+            + uiView.textContainerInset.bottom
+        let height = min(max(AgentDisplayDensity.controlHeight, ceil(measured.height)), maximumHeight)
+        return CGSize(width: width, height: height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        private var text: Binding<String>
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            text.wrappedValue = textView.text
+            textView.invalidateIntrinsicContentSize()
+            (textView as? AgentComposerUITextView)?.requestCaretLayout()
+        }
+
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextIn _: NSRange,
+            replacementText replacement: String
+        ) -> Bool {
+            (textView as? AgentComposerUITextView)?.acceptsReplacement(replacement) ?? true
+        }
+    }
+}

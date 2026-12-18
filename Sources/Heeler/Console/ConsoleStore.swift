@@ -456,6 +456,7 @@ final class ConsoleStore {
     @ObservationIgnored private var lastTerminalsByHost: [Host.ID: [String: ConsoleTerminal]] = [:]
     @ObservationIgnored private var lastDepartedByHost: [Host.ID: [String: ConsoleAgent]] = [:]
     @ObservationIgnored private var lastObservedUnreadObservations: [ConsoleAgent.ID: UnreadAgentsStore.AgentObservation] = [:]
+    @ObservationIgnored private var observedActivityAt: [ConsoleAgent.ID: Date] = [:]
     @ObservationIgnored private var lastSwitcherSignature: SwitcherOrderSignature?
     @ObservationIgnored private var cachedSwitcherAgents: [ConsoleAgent] = []
     #if DEBUG
@@ -1206,6 +1207,21 @@ final class ConsoleStore {
               let cell = cmux.summaryCells[agent.id.paneID] else { return nil }
         let title = agent.agent.terminalTitleStripped?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return AgentListMessageMember(cell: cell, status: agent.agent.status, name: title.isEmpty ? agent.agent.displayName : title)
+    }
+
+    /// Most recent known activity timestamp for `agent`, combining server-side
+    /// summary timestamps (cmux) with live observed status changes on this device.
+    func recentActivityDate(for agent: ConsoleAgent) -> Date? {
+        let cmuxDate: Date? = listMessageMember(for: agent)?.activityAt.map {
+            Date(timeIntervalSince1970: Double($0) / 1000)
+        }
+        let observed = observedActivityAt[agent.id]
+        switch (cmuxDate, observed) {
+        case (let lhs?, let rhs?): return max(lhs, rhs)
+        case (let lhs?, nil): return lhs
+        case (nil, let rhs?): return rhs
+        case (nil, nil): return nil
+        }
     }
 
     func tmuxProjection(on hostID: Host.ID) -> TmuxConsoleProjection? {
@@ -2891,16 +2907,19 @@ final class ConsoleStore {
     @discardableResult
     func startAgent(
         _ request: AgentLaunchRequest,
-        on hostID: Host.ID
+        on hostID: Host.ID,
+        recordAutoTrust: Bool = true
     ) async throws -> Agent {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgent(request)
-        let workspaceDirectory = request.workspaceID.flatMap { workspaceID in
-            workspaces(for: hostID).first(where: { $0.id == workspaceID })?.launchDirectory
+        if recordAutoTrust {
+            let workspaceDirectory = request.workspaceID.flatMap { workspaceID in
+                workspaces(for: hostID).first(where: { $0.id == workspaceID })?.launchDirectory
+            }
+            recordLaunchedTrustDirectory(
+                request.cwd ?? (agent.cwd.isEmpty ? workspaceDirectory : agent.cwd),
+                for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
         }
-        recordLaunchedTrustDirectory(
-            request.cwd ?? (agent.cwd.isEmpty ? workspaceDirectory : agent.cwd),
-            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
         flushScheduledRebuild()
         return agent
     }
@@ -2961,14 +2980,17 @@ final class ConsoleStore {
     func startAgentInNewWorktree(
         _ request: AgentLaunchRequest,
         worktree: WorktreeSpec,
-        on hostID: Host.ID
+        on hostID: Host.ID,
+        recordAutoTrust: Bool = true
     ) async throws -> Agent {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgentInNewWorktree(
             request, worktree: worktree)
-        recordLaunchedTrustDirectory(
-            agent.cwd.isEmpty ? request.cwd : agent.cwd,
-            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
+        if recordAutoTrust {
+            recordLaunchedTrustDirectory(
+                agent.cwd.isEmpty ? request.cwd : agent.cwd,
+                for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
+        }
         flushScheduledRebuild()
         return agent
     }
@@ -2977,14 +2999,17 @@ final class ConsoleStore {
     func startAgentInNewWorkspace(
         _ request: AgentLaunchRequest,
         workspace: NewWorkspaceSpec,
-        on hostID: Host.ID
+        on hostID: Host.ID,
+        recordAutoTrust: Bool = true
     ) async throws -> Agent {
         let request = DevinSession.localLaunch(request, platform: hostPlatforms[hostID])
         let agent = try await projection(for: hostID).startAgentInNewWorkspace(
             request, workspace: workspace)
-        recordLaunchedTrustDirectory(
-            workspace.directory,
-            for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
+        if recordAutoTrust {
+            recordLaunchedTrustDirectory(
+                workspace.directory,
+                for: ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID))
+        }
         flushScheduledRebuild()
         return agent
     }
@@ -5089,6 +5114,15 @@ final class ConsoleStore {
             }
         }
         if unreadChanged {
+            let previousObservations = lastObservedUnreadObservations
+            let wallNow = Date()
+            for (id, observation) in nextObservations {
+                if observation.status == .working {
+                    observedActivityAt[id] = wallNow
+                } else if let previous = previousObservations[id], previous.status != observation.status {
+                    observedActivityAt[id] = wallNow
+                }
+            }
             lastObservedUnreadObservations = nextObservations
             let viewed = Set(agentViewers.values.map(\.agent))
             unread.observe(observations: nextObservations, viewed: viewed)
@@ -6830,6 +6864,540 @@ extension ConsoleStore {
             }
         }
         return streamer
+    }
+
+    // MARK: - In-app Bug Reporting
+
+    /// Runs `operation` with `HostServices` on a currently connected Host.
+    func withConnectedHostServices<T: Sendable>(
+        for hostID: Host.ID,
+        _ operation: @escaping @Sendable (any HostServices) async throws -> T
+    ) async throws -> T {
+        guard let projection = projections[hostID],
+            projection.status == .connected,
+            !projection.isAwaitingSnapshot
+        else {
+            throw TransportError.sshUnreachable(detail: String(localized: "The Host is not connected."))
+        }
+        if let rex = projection as? RexConsoleProjection {
+            return try await rex.session.withConnection { connection in
+                guard let services = connection.transport.hostServices else {
+                    throw TransportError.hostFeatureUnavailable(feature: String(localized: "Bug reports"))
+                }
+                return try await operation(services)
+            }
+        }
+        return try await projection.withHostServices(operation)
+    }
+
+    /// Uploads a bug report bundle to `~/.kevin/bug-reports/<id>/` on `hostID`.
+    func uploadBugReport(_ bundle: BugReportBundle, to hostID: Host.ID) async throws -> UploadedBugReport {
+        try await withConnectedHostServices(for: hostID) { services in
+            try await BugReportUploader.upload(bundle, using: services)
+        }
+    }
+
+    /// Resolves the directory to use when creating a new `kevin` session on `hostID`.
+    func resolveBugReportCreateDirectory(_ configuredDirectory: String, on hostID: Host.ID) async throws -> String {
+        try await withConnectedHostServices(for: hostID) { services in
+            try await BugReportUploader.resolveNewSessionDirectory(
+                configuredDirectory: configuredDirectory,
+                using: services)
+        }
+    }
+
+    /// Launches a new Agent session for a bug report in `existingWorkspace` if
+    /// present, or opens a new Workspace named `"kevin"` at `directory`.
+    func launchBugReportSession(
+        on hostID: Host.ID,
+        existingWorkspace: ConsoleWorkspace?,
+        directory: String,
+        kind: SupportedAgentKind
+    ) async throws -> ConsoleAgent.ID {
+        let label = BugReportSettings.shared.sessionMatchQuery
+        let agent: Agent
+        if let workspace = existingWorkspace {
+            let request = AgentLaunchRequest(
+                kind: kind.rawValue,
+                name: "\(label)-bug",
+                workspaceID: workspace.id,
+                cwd: directory.isEmpty ? nil : directory,
+                tabLabel: "Bug Report")
+            agent = try await startAgent(request, on: hostID)
+        } else {
+            let request = AgentLaunchRequest(
+                kind: kind.rawValue,
+                name: "\(label)-bug",
+                cwd: directory,
+                tabLabel: "Bug Report")
+            let spec = NewWorkspaceSpec(directory: directory, label: label)
+            agent = try await startAgentInNewWorkspace(request, workspace: spec, on: hostID)
+        }
+        let id = ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID)
+        await waitForAgent(id, timeout: .seconds(12))
+        // Give the fresh harness a brief moment to draw its initial input box.
+        try? await Task.sleep(for: .milliseconds(1500))
+        return id
+    }
+
+    /// Returns the non-empty Composer draft currently staged for `agentID`, if any.
+    func stagedDraft(for agentID: ConsoleAgent.ID) -> String? {
+        if let liveDraft = composerSessions[agentID]?.composer.draft {
+            let trimmed = liveDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return liveDraft }
+        }
+        if let saved = composerDrafts.draft(for: agentID.hostID, paneID: agentID.paneID) {
+            let trimmed = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return saved }
+        }
+        return nil
+    }
+
+    /// Sends whatever draft is currently staged in `agentID`'s Composer using
+    /// the direct terminal route when supported (bypassing working-turn Chat
+    /// holds while still refusing blocked dialogs), and clears the draft on
+    /// successful submission.
+    func sendStagedDraft(for agentID: ConsoleAgent.ID) async -> AgentDeliveryOutcome {
+        guard let draft = stagedDraft(for: agentID) else {
+            return .stagedInComposer(agentID, reason: String(localized: "No staged message in Composer."))
+        }
+        let outcome = await deliverAgentPrompt(draft, to: agentID, allowTerminalRoute: true)
+        switch outcome {
+        case .sent, .sentUncertain:
+            clearStagedDraftIfUnchanged(draft, for: agentID)
+        case .stagedInComposer:
+            break
+        }
+        return outcome
+    }
+
+    /// Discards any Composer draft currently staged for `agentID` without
+    /// sending it. Returns true if a non-empty draft was cleared.
+    @discardableResult
+    func clearStagedDraft(for agentID: ConsoleAgent.ID) -> Bool {
+        guard stagedDraft(for: agentID) != nil else { return false }
+        if let session = composerSessions[agentID],
+            !session.composer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            session.composer.replaceDraft(with: "")
+        }
+        composerDrafts.clearDraft(for: agentID.hostID, paneID: agentID.paneID)
+        return true
+    }
+
+    private func clearStagedDraftIfUnchanged(_ sent: String, for agentID: ConsoleAgent.ID) {
+        if let session = composerSessions[agentID], session.composer.draft == sent {
+            session.composer.replaceDraft(with: "")
+        }
+        if composerDrafts.draft(for: agentID.hostID, paneID: agentID.paneID) == sent {
+            composerDrafts.clearDraft(for: agentID.hostID, paneID: agentID.paneID)
+        }
+    }
+
+    private func stageDraftIfNotAlreadyMatching(_ prompt: String, to agentID: ConsoleAgent.ID) async {
+        if stagedDraft(for: agentID) == prompt { return }
+        try? await deliverDraft(prompt, to: agentID)
+    }
+
+    /// Auto-sends a prompt directly to `agentID`, falling back to staging in
+    /// that Agent's Composer draft if direct send is refused or unavailable.
+    /// When `allowTerminalRoute` is true, submits any withheld paste first or
+    /// sends on `.terminal` for headless-capable transports (`cmux`, `rex`) so
+    /// confirmed sends and staged drafts can steer working sessions without
+    /// bypassing blocked-dialog or foreground-process safety checks.
+    func deliverAgentPrompt(
+        _ prompt: String,
+        to agentID: ConsoleAgent.ID,
+        allowTerminalRoute: Bool = false
+    ) async -> AgentDeliveryOutcome {
+        await waitForAgent(agentID, timeout: .seconds(6))
+        guard let target = agents.first(where: { $0.id == agentID }) else {
+            return .stagedInComposer(agentID, reason: String(localized: "That Agent is no longer listed."))
+        }
+        let hostID = target.hostID
+        let corePin = self.corePin(on: hostID)
+        if let sender = projections[hostID]?.checkedComposerSend(
+            for: target.agent.paneID,
+            keepingTo: corePin,
+            live: { [weak self] in self?.projections[hostID] })
+        {
+            if allowTerminalRoute, let ticket = sender.withheldTicket {
+                let withheldOutcome = await sender.submitWithheld(ticket: ticket, verifying: nil)
+                switch withheldOutcome {
+                case .submitted:
+                    return .sent(agentID)
+                case .outcomeUnknown:
+                    return .sentUncertain(agentID)
+                case .refused, .failed:
+                    break
+                }
+            }
+            let route: ComposerRoute =
+                allowTerminalRoute && (sender is CmuxComposerSend || sender is RexComposerSend)
+                ? .terminal : .chat
+            let outcome = await sender.send(prompt, route: route, attach: nil)
+            switch outcome {
+            case .submitted:
+                return .sent(agentID)
+            case .outcomeUnknown:
+                return .sentUncertain(agentID)
+            case .refused(let refusal):
+                await stageDraftIfNotAlreadyMatching(prompt, to: agentID)
+                return .stagedInComposer(agentID, reason: refusal.message)
+            case .failed(let detail):
+                await stageDraftIfNotAlreadyMatching(prompt, to: agentID)
+                return .stagedInComposer(agentID, reason: detail)
+            }
+        }
+        do {
+            _ = try await promptAgent(AgentPromptParams(target: target.agent.paneID, text: prompt), on: hostID)
+            return .sent(agentID)
+        } catch {
+            await stageDraftIfNotAlreadyMatching(prompt, to: agentID)
+            let reason = (error as? TransportError)?.presentation.message ?? String(describing: error)
+            return .stagedInComposer(agentID, reason: reason)
+        }
+    }
+
+    /// Bug Report wrapper over `deliverAgentPrompt`.
+    func deliverBugReportPrompt(
+        _ prompt: String,
+        to agentID: ConsoleAgent.ID
+    ) async -> BugReportAgentDeliveryOutcome {
+        switch await deliverAgentPrompt(prompt, to: agentID) {
+        case .sent(let id):
+            return .sent(id)
+        case .sentUncertain(let id):
+            return .sentUncertain(id)
+        case .stagedInComposer(let id, let reason):
+            return .stagedInComposer(id, reason: reason)
+        }
+    }
+
+    /// Launches a new Agent session inside an existing known `workspace` and
+    /// returns immediately with its `ConsoleAgent.ID` without blocking on
+    /// harness boot sleeps. Suppresses `autoTrustDirectory` when requested.
+    func launchAgentSession(
+        on hostID: Host.ID,
+        workspace: ConsoleWorkspace,
+        kind: SupportedAgentKind,
+        suppressAutoTrust: Bool
+    ) async throws -> ConsoleAgent.ID {
+        let directory = workspace.launchDirectory ?? workspace.checkoutPath
+        let request = AgentLaunchRequest(
+            kind: kind.rawValue,
+            name: kind.rawValue,
+            workspaceID: workspace.id,
+            cwd: directory?.isEmpty == false ? directory : nil)
+        let agent = try await startAgent(request, on: hostID, recordAutoTrust: !suppressAutoTrust)
+        return ConsoleAgent.ID(hostID: hostID, paneID: agent.paneID)
+    }
+
+    /// Headless stop for a live Agent: strictly gates `status == .working`
+    /// before sending any interrupt keys, refuses `.blocked` without sending Esc,
+    /// and awaits `interrupt.wait.window` before claiming `.stopped`.
+    func stopAgent(_ agentID: ConsoleAgent.ID) async -> AgentStopOutcome {
+        guard let target = agents.first(where: { $0.id == agentID }) else {
+            return .failed(String(localized: "That Agent is no longer listed."))
+        }
+        let initialStatus = target.agent.status
+        switch initialStatus {
+        case .blocked:
+            return .blockedRequiresPromptAnswer
+        case .working:
+            break
+        default:
+            return .notRunning(currentStatus: initialStatus)
+        }
+
+        let hostID = target.hostID
+        let paneID = target.agent.paneID
+        let corePin = self.corePin(on: hostID)
+        let interrupt = terminalInterrupt(
+            for: target,
+            keepingTo: corePin,
+            attach: nil,
+            pressEsc: { [weak self] in
+                guard let self else { return .failed(String(localized: "Console closed.")) }
+                do {
+                    try await self.sendAgentKeys(["esc"], to: paneID, on: hostID, keepingTo: corePin)
+                    return .sent
+                } catch {
+                    let message = (error as? TransportError)?.presentation.message ?? String(describing: error)
+                    return .failed(message)
+                }
+            })
+        guard let interrupt else {
+            return .unsupportedWithoutOpenTerminal
+        }
+        let outcome = await interrupt.perform()
+        switch outcome {
+        case .failed(let message):
+            return .failed(message)
+        case .sentLeavingWork(let note):
+            return .leftRunning(note)
+        case .sent:
+            let deadline = ContinuousClock.now + interrupt.wait.window
+            while ContinuousClock.now < deadline {
+                if let current = agents.first(where: { $0.id == agentID })?.agent.status,
+                    current != .working
+                {
+                    return .stopped
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let current = agents.first(where: { $0.id == agentID })?.agent.status ?? .working
+            return current != .working ? .stopped : .keysSent(currentStatus: current)
+        }
+    }
+
+    /// Refreshes `ActionQueueStore` using the same live-agent set as
+    /// `rebuildChatDisplayAgents()`.
+    func refreshActionQueue() {
+        syncActionQueue(
+            displayedLive: agentsWithVisibleDialogs(),
+            reconnectingHostIDs: currentReconnectingHostIDs())
+    }
+
+    /// Read-only tail of an already-loaded `AgentChatStore`'s transcript without
+    /// creating a store, touching cache priority, or mutating UI state.
+    func recentChatTail(
+        for agentID: ConsoleAgent.ID,
+        maxEntries: Int = 6,
+        maxBytes: Int = 2048
+    ) -> [CoordinatorTranscriptSnippet]? {
+        guard let chat = chatStores[agentID] else { return nil }
+        let entries = chat.conversation.transcript.entries
+        guard !entries.isEmpty else { return [] }
+        return Self.extractTranscriptSnippets(
+            from: Array(entries.suffix(maxEntries)),
+            maxBytes: maxBytes,
+            includeTools: true,
+            includeReasoning: true)
+    }
+
+    /// Loads a session's transcript on demand through Kevin's standard Chat
+    /// transcript pipeline (Host Helper `transcript-index.sock`, SFTP disk
+    /// transcripts, and local cache), paging backward through earlier history
+    /// when `offset != nil` so the Coordinator can inspect an entire session.
+    func loadSessionTranscript(
+        for agentID: ConsoleAgent.ID,
+        offset: Int?,
+        limit: Int = 40,
+        maxBytes: Int = 16_384,
+        includeTools: Bool = true,
+        includeReasoning: Bool = false
+    ) async -> CoordinatorTranscriptPage? {
+        guard let agent = agents.first(where: { $0.id == agentID })
+            ?? chatDisplayAgents.first(where: { $0.id == agentID })
+        else { return nil }
+        guard let program = ChatProgram(rawValue: agent.agent.kind),
+            let chat = chatStore(for: agent, program: program)
+        else { return nil }
+
+        let viewerID = UUID()
+        chat.show(viewerID)
+        defer { chat.hide(viewerID) }
+
+        let initialDeadline = ContinuousClock.now + .seconds(6)
+        while ContinuousClock.now < initialDeadline {
+            if Task.isCancelled { return nil }
+            let phase = chat.conversation.phase
+            let hasEntries = !chat.conversation.transcript.entries.isEmpty
+            switch phase {
+            case .following:
+                if hasEntries || !chat.isReadingSavedCopy {
+                    break
+                }
+            case .unavailable:
+                break
+            case .locating:
+                try? await Task.sleep(for: .milliseconds(80))
+                continue
+            }
+            if case .following = phase, !hasEntries, chat.isReadingSavedCopy {
+                try? await Task.sleep(for: .milliseconds(80))
+                continue
+            }
+            break
+        }
+
+        let needsFullHistory = offset != nil
+        let targetCount = max(1, limit)
+        let historyDeadline = ContinuousClock.now + .seconds(12)
+        var pagesLoaded = 0
+        while pagesLoaded < 24,
+            ContinuousClock.now < historyDeadline,
+            !Task.isCancelled,
+            case .following = chat.conversation.phase,
+            chat.conversation.older == .available
+        {
+            if !needsFullHistory && chat.conversation.transcript.entries.count >= targetCount {
+                break
+            }
+            chat.loadOlder(automatic: false)
+            let pageDeadline = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < pageDeadline,
+                !Task.isCancelled,
+                chat.conversation.older == .loading
+            {
+                try? await Task.sleep(for: .milliseconds(60))
+            }
+            pagesLoaded += 1
+        }
+
+        let sourceNote: String?
+        switch chat.conversation.phase {
+        case .following:
+            sourceNote = nil
+        case .locating:
+            sourceNote = "still locating transcript on Host"
+        case .unavailable(let reason):
+            sourceNote = "transcript unavailable (\(reason.title))"
+        }
+
+        let filteredEntries = Self.filteredTranscriptEntries(
+            chat.conversation.transcript.entries,
+            includeTools: includeTools,
+            includeReasoning: includeReasoning)
+        let total = filteredEntries.count
+        let clampedLimit = max(1, min(limit, 100))
+        let startIndex: Int
+        if let offset {
+            startIndex = max(0, min(offset, total))
+        } else {
+            startIndex = max(0, total - clampedLimit)
+        }
+        let window = Array(filteredEntries[startIndex..<min(total, startIndex + clampedLimit)])
+        let snippets = Self.extractTranscriptSnippets(
+            from: window,
+            maxBytes: maxBytes,
+            includeTools: includeTools,
+            includeReasoning: includeReasoning)
+        return CoordinatorTranscriptPage(
+            totalEntries: total,
+            startIndex: startIndex,
+            endIndex: startIndex + snippets.count,
+            hasEarlierOnDisk: chat.conversation.older == .available,
+            sourceNote: sourceNote,
+            entries: snippets)
+    }
+
+    private static func filteredTranscriptEntries(
+        _ entries: [ChatEntry],
+        includeTools: Bool,
+        includeReasoning: Bool
+    ) -> [ChatEntry] {
+        entries.filter { entry in
+            switch entry.content {
+            case .tool: return includeTools
+            case .reasoning: return includeReasoning
+            default: return true
+            }
+        }
+    }
+
+    private static func extractTranscriptSnippets(
+        from entries: [ChatEntry],
+        maxBytes: Int,
+        includeTools: Bool,
+        includeReasoning: Bool
+    ) -> [CoordinatorTranscriptSnippet] {
+        var snippets: [CoordinatorTranscriptSnippet] = []
+        var usedBytes = 0
+        for entry in entries {
+            let (role, raw): (String, String)
+            switch entry.content {
+            case .user(let msg):
+                (role, raw) = ("user", msg.text)
+            case .assistant(let msg):
+                (role, raw) = ("assistant", msg.text)
+            case .reasoning(let r):
+                guard includeReasoning else { continue }
+                (role, raw) = ("reasoning", r.text)
+            case .tool(let t):
+                guard includeTools else { continue }
+                var summary = "\(t.name): \(t.title) (\(t.status.rawValue))"
+                if let preview = t.preview?.text.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
+                    let shortPreview = String(preview.prefix(240))
+                    summary += "\n\(shortPreview)"
+                }
+                (role, raw) = ("tool", summary)
+            case .plan(let p):
+                (role, raw) = ("plan", p.filePath ?? p.text)
+            case .questions(let q):
+                (role, raw) = ("questions", "\(q.questions.count) question(s)")
+            case .notice(let n):
+                (role, raw) = ("notice", n.detail.map { "\(n.title) - \($0)" } ?? n.title)
+            case .divider(let d):
+                (role, raw) = ("divider", d.detail ?? d.kind.rawValue)
+            }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let remaining = max(0, maxBytes - usedBytes)
+            guard remaining > 0 else { break }
+            let clipped = trimmed.utf8.count > remaining ? String(trimmed.prefix(remaining)) : trimmed
+            snippets.append(CoordinatorTranscriptSnippet(role: role, text: clipped))
+            usedBytes += clipped.utf8.count
+        }
+        return snippets
+    }
+
+    /// Convenience factory for the Report Bug sheet's store.
+    func makeBugReportStore(request: BugReportRequest, hosts: [Host]) -> BugReportStore {
+        let connected = Set(
+            hosts.map(\.id).filter {
+                hostStatuses[$0] == .connected && !hostsAwaitingSnapshot.contains($0)
+            })
+        return BugReportStore(
+            request: request,
+            hosts: hosts,
+            connectedHostIDs: connected,
+            agents: agents,
+            savedAgentIDs: Set(savedChatEntries.keys),
+            workspacesByHost: workspacesByHost,
+            remoteLogHostID: remoteLogStreamer.settings.targetHostID,
+            canStartAgentsForHost: { [weak self] hostID in
+                self?.capabilities(for: hostID).startsAgents ?? false
+            },
+            uploadBundle: { [weak self] hostID, bundle in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.uploadBugReport(bundle, to: hostID)
+            },
+            resolveCreateDirectory: { [weak self] hostID, configured in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.resolveBugReportCreateDirectory(configured, on: hostID)
+            },
+            launchSession: { [weak self] hostID, workspace, directory, kind in
+                guard let self else { throw TransportError.cancelled }
+                return try await self.launchBugReportSession(
+                    on: hostID, existingWorkspace: workspace, directory: directory, kind: kind)
+            },
+            deliverPrompt: { [weak self] prompt, agentID in
+                guard let self else {
+                    return .stagedInComposer(agentID, reason: String(localized: "Console closed."))
+                }
+                return await self.deliverBugReportPrompt(prompt, to: agentID)
+            },
+            settings: .shared,
+            spool: .shared,
+            diagnostics: .shared,
+            includeOSLog: remoteLogStreamer.settings.includeOSLog)
+    }
+
+    /// Captures a pre-sheet `BugReportRequest` (window screenshot + full live app state).
+    func makeBugReportRequest(
+        activeAgent: ConsoleAgent?,
+        hosts: [Host],
+        session: AgentComposerSession? = nil
+    ) -> BugReportRequest {
+        let screenshot = BugReportScreenshot.captureKeyWindowPNG()
+        let appState = BugReportBuilder.captureState(
+            activeAgent: activeAgent,
+            console: self,
+            hosts: hosts,
+            session: session)
+        return BugReportRequest(activeAgent: activeAgent, screenshotPNG: screenshot, appState: appState)
     }
 
     private func copyDiagnosticsToConnectedHosts() {

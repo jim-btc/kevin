@@ -23,6 +23,7 @@ struct ConsoleView: View {
     @AppStorage("console.last-list-tab") var lastListTab: ConsoleTab = .agents
     @State var listTab: ConsoleTab? = nil
     @State var isSettingsTabSelected = false
+    @State var isCoordinatorTabSelected = false
     @State var isQueueTabSelected = false
     @State var isUsageTabSelected = false
     @State var isSwarmsTabSelected = false
@@ -74,6 +75,9 @@ struct ConsoleView: View {
     @State var connectionDetailRequest: ConsoleConnectionDetailRequest? = nil
     @State var isShowingHostIssues = false
     @State var isShowingActionQueueTriage = false
+    @State var isShowingSwarmsSheet = false
+    @State var isShowingCoordinatorSheet = false
+    @State var launchCoordinatorInDriveMode = false
     @State private var queueSceneID = UUID()
     @State var hostIssuesLastFailures: [Host.ID: TransportError] = [:]
     @State var manualReconnectInFlightHostIDs: Set<Host.ID> = []
@@ -113,6 +117,7 @@ struct ConsoleView: View {
     @Environment(\.supportsMultipleWindows) var supportsMultipleWindows
     @Environment(\.agentSceneRouting) var sceneRouting
     @Environment(HostUpdatesStore.self) var hostUpdates: HostUpdatesStore?
+    @Environment(CoordinatorController.self) var coordinator: CoordinatorController?
 
     init(
         hosts: HostStore,
@@ -215,6 +220,33 @@ struct ConsoleView: View {
                     onOpenTerminal: { openAgentInTerminal($0) },
                     onDismissItem: { dismissActionQueueItem($0) })
             }
+            .sheet(isPresented: $isShowingSwarmsSheet) {
+                SwarmsTabView(
+                    console: console,
+                    terminal: terminal,
+                    isSelected: isShowingSwarmsSheet && scenePhase == .active,
+                    onDone: { isShowingSwarmsSheet = false })
+            }
+            .sheet(isPresented: $isShowingCoordinatorSheet, onDismiss: {
+                launchCoordinatorInDriveMode = false
+            }) {
+                if let coordinator {
+                    CoordinatorChatView(
+                        controller: coordinator,
+                        console: console,
+                        initialDriveMode: launchCoordinatorInDriveMode,
+                        onOpenAgent: { id, surface in
+                            openAgentFromCoordinator(id, surface: surface)
+                        })
+                }
+            }
+            .onChange(of: coordinator?.settings.isEnabled) { _, enabled in
+                if enabled == false {
+                    isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
+                    isCoordinatorTabSelected = false
+                }
+            }
             .onOpenURL { url in
                 guard let link = UsageWidgetLink.target(from: url) else { return }
                 openUsage(link)
@@ -298,6 +330,19 @@ struct ConsoleView: View {
             Tab(ConsoleTab.agents.title, systemImage: "sparkles", value: ConsoleTab.agents) {
                 splitView(for: usesSidebarNavigation ? shownListTab : .agents)
             }
+            Tab(
+                coordinator?.settings.displayName ?? ConsoleTab.coordinator.title,
+                systemImage: ConsoleTab.coordinator.symbol,
+                value: ConsoleTab.coordinator
+            ) {
+                if let coordinator {
+                    coordinatorTab(coordinator: coordinator)
+                } else {
+                    Color.clear
+                }
+            }
+            .badge(coordinatorBadgeCount)
+            .hidden(!tabVisibility.isShown(.coordinator))
             Tab(ConsoleTab.queue.title, systemImage: ConsoleTab.queue.symbol, value: ConsoleTab.queue) {
                 ActionQueueTabView(
                     store: console.actionQueue,
@@ -308,6 +353,9 @@ struct ConsoleView: View {
                     onOpenTerminal: { openAgentInTerminal($0) },
                     onDismiss: { dismissActionQueueItem($0) },
                     onDismissAllRead: { dismissAllActionQueueReadItems() },
+                    onOpenCoordinator: coordinator?.settings.isEnabled == true
+                        ? { openCoordinator(driveMode: false) }
+                        : nil,
                     showsTabMenu: usesSidebarNavigation || movesTabsForTyping,
                     hidesTabBar: movesTabsForTyping || usesSidebarNavigation
                 ) {
@@ -325,17 +373,6 @@ struct ConsoleView: View {
                 Label(ConsoleTab.terminals.title, systemImage: "terminal")
                     .environment(\.symbolVariants, .none)
             }
-            Tab(ConsoleTab.swarms.title, systemImage: ConsoleTab.swarms.symbol, value: ConsoleTab.swarms) {
-                SwarmsTabView(
-                    console: console, terminal: terminal,
-                    isSelected: currentTab == .swarms && scenePhase == .active,
-                    hidesTabBar: usesSidebarNavigation
-                ) {
-                    tabMenu(for: .swarms)
-                }
-            }
-            .badge(console.swarmTab.unseenBells)
-            .hidden(!tabVisibility.isShown(.swarms))
             Tab(value: ConsoleTab.settings) {
                 MainActorContent { settingsView() }
                     .id(settingsTabGeneration)
@@ -356,12 +393,16 @@ struct ConsoleView: View {
         .onChange(of: tabVisibility.isShown(.swarms)) { _, isShown in
             if !isShown { isSwarmsTabSelected = false }
         }
+        .onChange(of: tabVisibility.isShown(.coordinator)) { _, isShown in
+            if !isShown { isCoordinatorTabSelected = false }
+        }
     }
 
     var selectedTab: Binding<ConsoleTab> {
         Binding(
             get: {
                 if isSettingsTabSelected { return .settings }
+                if isCoordinatorTabSelected, tabVisibility.isShown(.coordinator) { return .coordinator }
                 if isQueueTabSelected { return .queue }
                 if isSwarmsTabSelected, tabVisibility.isShown(.swarms) { return .swarms }
                 return shownListTab
@@ -381,10 +422,15 @@ struct ConsoleView: View {
                     isShowingGitHubSheet = true
                     if usesSidebarNavigation { return }
                 }
+                if destination.opensSwarms {
+                    isShowingSwarmsSheet = true
+                    return
+                }
                 let tab = destination.tab
                 let leavingList = shownListTab
                 if tab != currentTab { focusedSearch = nil }
                 isSettingsTabSelected = tab == .settings
+                isCoordinatorTabSelected = tab == .coordinator
                 isQueueTabSelected = tab == .queue
                 isUsageTabSelected = false
                 isSwarmsTabSelected = tab == .swarms
@@ -425,8 +471,16 @@ struct ConsoleView: View {
 
     var tabVisibility: ConsoleTabVisibility {
         ConsoleTabVisibility(
-            isGitHubEnabled: console.isGitHubEnabled, isUsageEnabled: console.isUsageEnabled,
-            isSwarmsShown: console.swarmTab.isTabShown)
+            isGitHubEnabled: console.isGitHubEnabled,
+            isUsageEnabled: console.isUsageEnabled,
+            isSwarmsShown: console.swarmTab.isTabShown,
+            isCoordinatorShown: coordinator?.settings.isEnabled == true)
+    }
+
+    var coordinatorBadgeCount: Int {
+        guard let coordinator, coordinator.settings.isEnabled else { return 0 }
+        if coordinator.store.pendingAction != nil { return 1 }
+        return coordinator.attentionCount
     }
 
     /// Every tab the tab bar and the sidebar list, in order.
@@ -528,7 +582,7 @@ struct ConsoleView: View {
         let ownsPresentation = startAgentRequest != nil || isStartingTerminal
             || connectionDetailRequest != nil || isShowingHostIssues
             || isShowingHostsSheet || isShowingUsageSheet || isShowingGitHubSheet
-            || isShowingSettingsSheet || isShowingActionQueueTriage
+            || isShowingSettingsSheet || isShowingActionQueueTriage || isShowingSwarmsSheet || isShowingCoordinatorSheet
         if isPresentingOverConsole, !ownsPresentation {
             if isSettingsTabSelected { settingsTabGeneration += 1 }
         }
@@ -544,6 +598,8 @@ struct ConsoleView: View {
         connectionDetailRequest = nil
         isShowingHostIssues = false
         isShowingActionQueueTriage = false
+        isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
         closeHostsSheet()
         closeUsageSheet()
         closeGitHubSheet()
@@ -690,7 +746,7 @@ struct ConsoleView: View {
                         || connectionDetailRequest != nil || isShowingHostIssues
                         || isShowingHostsSheet || isShowingUsageSheet || isShowingGitHubSheet
                         || isShowingSettingsSheet || isShowingActionQueueTriage
-                        || isPresentingOverConsole,
+                        || isShowingSwarmsSheet || isShowingCoordinatorSheet || isPresentingOverConsole,
                     inputMode: inputMode.mode,
                     navigationAnchor: agentsListAnchor,
                     offersNewItem: offersNewItem(on: currentTab))
@@ -822,6 +878,7 @@ struct ConsoleView: View {
             openAnew(.agent(id))
             showAgentsList(parking: parkedSelection)
             isSettingsTabSelected = false
+            isCoordinatorTabSelected = false
             isQueueTabSelected = false
             isUsageTabSelected = false
             isSwarmsTabSelected = false
@@ -835,8 +892,45 @@ struct ConsoleView: View {
     /// current detail surface mode (Terminal or Chat).
     func openAgentFromQueue(_ id: ConsoleAgent.ID) {
         isShowingActionQueueTriage = false
+        isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
         selectAgent(id)
         detailDidOpenFromSidebar()
+    }
+
+    func openCoordinator(driveMode: Bool = false) {
+        if !driveMode, tabVisibility.isShown(.coordinator) {
+            isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
+            launchCoordinatorInDriveMode = false
+            selectedTab.wrappedValue = .coordinator
+            return
+        }
+        launchCoordinatorInDriveMode = driveMode
+        isShowingCoordinatorSheet = true
+    }
+
+    func openAgentFromCoordinator(_ id: ConsoleAgent.ID, surface: AgentDetailSurface?) {
+        isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
+        isCoordinatorTabSelected = false
+        switch surface {
+        case .chat:
+            openAgentInChat(id)
+        case .terminal:
+            openAgentInTerminal(id)
+        case nil:
+            openAgentFromQueue(id)
+        }
+    }
+
+    func openAgentsListFromCoordinator() {
+        isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
+        isCoordinatorTabSelected = false
+        notificationRouter.path = []
+        selectedTerminal = nil
+        selectedTab.wrappedValue = .agents
     }
 
     func openAgentInChat(_ id: ConsoleAgent.ID) {

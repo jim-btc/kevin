@@ -1,0 +1,1295 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class CoordinatorStore {
+    enum VoiceState: Equatable, Sendable {
+        case idle
+        case listening
+        case transcribing
+        case thinking
+        case executingTools
+        case speaking
+        case awaitingConfirmation
+        case error
+    }
+
+    struct ConversationMessage: Identifiable, Equatable, Sendable {
+        enum Role: String, Equatable, Sendable {
+            case user
+            case assistant
+            case tool
+        }
+
+        let id: UUID
+        let role: Role
+        var text: String
+        var isUntrustedToolOutput: Bool
+
+        init(
+            id: UUID = UUID(),
+            role: Role,
+            text: String,
+            isUntrustedToolOutput: Bool = false
+        ) {
+            self.id = id
+            self.role = role
+            self.text = text
+            self.isUntrustedToolOutput = isUntrustedToolOutput
+        }
+    }
+
+    struct StagedDelivery: Equatable, Sendable {
+        let agentID: ConsoleAgent.ID
+        let reason: String
+    }
+
+    private(set) var messages: [ConversationMessage] = []
+    private(set) var voiceState: VoiceState = .idle
+    private(set) var pendingAction: CoordinatorPendingAction?
+    private(set) var lastStagedDelivery: StagedDelivery?
+    private(set) var liveCaption: String = ""
+    private(set) var inputAudioLevel: Double = 0
+    private(set) var outputAudioLevel: Double = 0
+    private(set) var toolActivity: String?
+    private(set) var errorMessage: String?
+    private(set) var isHandsFreeActive = false
+    private(set) var turnStartedAt: Date = Date()
+    /// Spoken replies for typed text chat are opt-in (off by default); voice
+    /// turns, Hands-Free, and Drive Mode always speak automatically.
+    var isVoiceRepliesEnabled = false
+
+    @ObservationIgnored private let bridge: CoordinatorConsoleBridge
+    @ObservationIgnored private let settings: CoordinatorSettingsReading
+    @ObservationIgnored private let audio: CoordinatorAudioIO
+    @ObservationIgnored private let transport: StudioTransport
+    @ObservationIgnored private let localTTS: (any CoordinatorLocalTTSProvider)?
+    @ObservationIgnored private let memoryStore: CoordinatorMemoryStore?
+    @ObservationIgnored private let gate: CoordinatorSafetyGate
+    @ObservationIgnored private let backend: CoordinatorBackend
+    @ObservationIgnored private var activeTurnTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTurnGeneration: UInt64?
+    @ObservationIgnored private var activeAssistantMessageID: UUID?
+    @ObservationIgnored private var receivedTextDeltaInTurn = false
+    @ObservationIgnored private var needsParagraphBreakBeforeNextDelta = false
+    @ObservationIgnored private var currentTurnSpeaks = false
+    @ObservationIgnored private var speechChain: Task<Void, Never>?
+    @ObservationIgnored private var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
+    @ObservationIgnored private var confirmationToken: UInt64?
+    @ObservationIgnored private var confirmationPlaybackCompleted = false
+    @ObservationIgnored private var nextConfirmationToken: UInt64 = 0
+    @ObservationIgnored private var awaitingSettledTranscript = false
+    @ObservationIgnored private var modelSpeechEnqueuedForTurn = false
+    @ObservationIgnored private var playbackFinishedCount = 0
+    @ObservationIgnored private var turnPlaybackBaseline = 0
+    @ObservationIgnored private var turnCounter: UInt64 = 0
+    @ObservationIgnored private var listeningEpoch: UInt64 = 0
+    @ObservationIgnored private var acceptsSettledUtterance = true
+    @ObservationIgnored private var audioCancelSuppressionDepth = 0
+    @ObservationIgnored private var isHandlingBargeIn = false
+    @ObservationIgnored private var isStartingListening = false
+
+    init(
+        bridge: CoordinatorConsoleBridge,
+        settings: CoordinatorSettingsReading,
+        audio: CoordinatorAudioIO,
+        transport: StudioTransport,
+        localTTS: (any CoordinatorLocalTTSProvider)? = nil,
+        memoryStore: CoordinatorMemoryStore? = nil,
+        gate: CoordinatorSafetyGate? = nil,
+        backend: CoordinatorBackend? = nil
+    ) {
+        let resolvedGate = gate ?? CoordinatorSafetyGate(bridge: bridge)
+        self.bridge = bridge
+        self.settings = settings
+        self.audio = audio
+        self.transport = transport
+        self.localTTS = localTTS
+        self.memoryStore = memoryStore
+        self.gate = resolvedGate
+        self.backend =
+            backend
+            ?? DirectModelCoordinatorBackend(
+                transport: transport,
+                bridge: bridge,
+                settings: settings,
+                gate: resolvedGate,
+                memoryStore: memoryStore)
+        if let persisted = memoryStore?.loadConversation(), !persisted.isEmpty {
+            self.messages = persisted.compactMap { item in
+                guard let role = ConversationMessage.Role(rawValue: item.role) else { return nil }
+                return ConversationMessage(id: item.id, role: role, text: item.text)
+            }
+        }
+        audio.onEvent = { [weak self] event in
+            self?.handleAudioEvent(event)
+        }
+    }
+
+    // MARK: Text and voice turns
+
+    func sendUserText(
+        _ text: String,
+        attachments: [CoordinatorAttachment] = [],
+        fromVoice: Bool = false
+    ) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        stopAcceptingUtterances()
+        turnCounter &+= 1
+        let generation = turnCounter
+
+        // Show the submitted message and thinking state immediately so Chat
+        // never stalls while cancelling any previous turn or audio playback.
+        activeAssistantMessageID = nil
+        let displayText = Self.formatDisplayedUserMessage(text: trimmed, attachments: attachments)
+        let userMessageID = appendMessage(role: .user, text: displayText)
+        liveCaption = ""
+        errorMessage = nil
+        toolActivity = nil
+        lastStagedDelivery = nil
+        turnStartedAt = Date()
+        voiceState = .thinking
+
+        if let previous = activeTurnTask {
+            let previousGeneration = activeTurnGeneration
+            previous.cancel()
+            speechChain?.cancel()
+            speechChain = nil
+            await backend.cancelCurrentTurn()
+            await transport.cancelInFlightRequests()
+            await previous.value
+            if activeTurnGeneration == previousGeneration {
+                activeTurnTask = nil
+                activeTurnGeneration = nil
+            }
+            guard turnCounter == generation else { return }
+        }
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        if gate.pendingAction != nil {
+            gate.cancelPendingAction()
+            refreshPendingAction()
+        }
+        await audio.stopListening()
+        guard turnCounter == generation else { return }
+        await interruptSpeech()
+        guard turnCounter == generation else { return }
+        if let existing = activeTurnTask {
+            let existingGeneration = activeTurnGeneration
+            existing.cancel()
+            speechChain?.cancel()
+            speechChain = nil
+            await backend.cancelCurrentTurn()
+            await transport.cancelInFlightRequests()
+            await existing.value
+            if activeTurnGeneration == existingGeneration {
+                activeTurnTask = nil
+                activeTurnGeneration = nil
+            }
+            guard turnCounter == generation else { return }
+        }
+        _ = userMessageID
+        liveCaption = ""
+        errorMessage = nil
+        toolActivity = nil
+        lastStagedDelivery = nil
+        turnStartedAt = Date()
+        voiceState = .thinking
+        currentTurnSpeaks = fromVoice || isHandsFreeActive || isVoiceRepliesEnabled
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeTurn(userText: trimmed, attachments: attachments)
+        }
+        activeTurnTask = task
+        activeTurnGeneration = generation
+        await task.value
+        if turnCounter == generation {
+            activeTurnTask = nil
+            activeTurnGeneration = nil
+        }
+    }
+
+    func setVoiceRepliesEnabled(_ enabled: Bool) async {
+        guard isVoiceRepliesEnabled != enabled else { return }
+        isVoiceRepliesEnabled = enabled
+        if enabled {
+            prewarmTTS()
+        }
+        if !enabled, !isHandsFreeActive {
+            currentTurnSpeaks = false
+            speechChain?.cancel()
+            speechChain = nil
+            if audio.isSpeaking {
+                await cancelAllAudioFromStore()
+            }
+            if voiceState == .speaking {
+                voiceState = pendingAction != nil ? .awaitingConfirmation : .idle
+            }
+        }
+    }
+
+    private func executeTurn(userText: String, attachments: [CoordinatorAttachment] = []) async {
+        activeAssistantMessageID = nil
+        receivedTextDeltaInTurn = false
+        needsParagraphBreakBeforeNextDelta = false
+        modelSpeechEnqueuedForTurn = false
+        turnPlaybackBaseline = playbackFinishedCount
+        let result = await backend.runTurn(
+            userText: userText,
+            attachments: attachments,
+            onTextDelta: { [weak self] delta in
+                self?.handleTextDelta(delta)
+            },
+            onSentence: { [weak self] sentence in
+                self?.handleModelSentence(sentence)
+            },
+            onToolActivity: { [weak self] activity in
+                self?.handleToolActivity(activity)
+            })
+        if Task.isCancelled {
+            if voiceState != .listening {
+                voiceState = .idle
+            }
+            return
+        }
+        switch result {
+        case .completed:
+            toolActivity = nil
+            persistConversation()
+            if currentTurnSpeaks {
+                await drainSpeech()
+                await audio.finishSpeechQueue()
+            }
+            await settleAfterTurn()
+        case .pendingUserConfirmation:
+            toolActivity = nil
+            await handlePendingConfirmation()
+        case .cancelled:
+            toolActivity = nil
+            if voiceState != .listening {
+                await settleAfterTurn()
+            }
+        case .failed(let message):
+            toolActivity = nil
+            voiceState = .error
+            errorMessage = CoordinatorSecretRedactor.redact(message)
+        }
+    }
+
+    private func handleTextDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        receivedTextDeltaInTurn = true
+        if let id = activeAssistantMessageID,
+            let index = messages.lastIndex(where: { $0.id == id && $0.role == .assistant })
+        {
+            if needsParagraphBreakBeforeNextDelta {
+                needsParagraphBreakBeforeNextDelta = false
+                let existing = messages[index].text
+                if !existing.isEmpty, !existing.hasSuffix("\n\n") {
+                    messages[index].text += existing.hasSuffix("\n") ? "\n" : "\n\n"
+                }
+            }
+            messages[index].text += delta
+        } else {
+            needsParagraphBreakBeforeNextDelta = false
+            let cleaned = delta.drop(while: { $0 == "\n" || $0 == "\r" })
+            guard !cleaned.isEmpty else { return }
+            activeAssistantMessageID = appendMessage(role: .assistant, text: String(cleaned))
+        }
+        gate.clearConfirmationPromptRecency()
+    }
+
+    private func handleModelSentence(_ sentence: String) {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !receivedTextDeltaInTurn {
+            if let id = activeAssistantMessageID,
+                let index = messages.lastIndex(where: { $0.id == id && $0.role == .assistant })
+            {
+                messages[index].text += " " + trimmed
+            } else {
+                activeAssistantMessageID = appendMessage(role: .assistant, text: trimmed)
+            }
+        }
+        gate.clearConfirmationPromptRecency()
+        guard currentTurnSpeaks else { return }
+        modelSpeechEnqueuedForTurn = true
+        if pendingAction == nil {
+            voiceState = .speaking
+        }
+        enqueueSpeech(trimmed)
+    }
+
+    private func handleToolActivity(_ activity: String) {
+        toolActivity = activity
+        voiceState = .executingTools
+        if activeAssistantMessageID != nil {
+            needsParagraphBreakBeforeNextDelta = true
+        }
+    }
+
+    private func handlePendingConfirmation() async {
+        pendingAction = gate.pendingAction
+        guard let action = pendingAction else {
+            voiceState = .idle
+            return
+        }
+        guard !Task.isCancelled else { return }
+        if currentTurnSpeaks {
+            await drainSpeech()
+            guard !Task.isCancelled, gate.pendingAction?.nonce == action.nonce else {
+                refreshPendingAction()
+                return
+            }
+            await audio.finishSpeechQueue()
+            guard !Task.isCancelled, gate.pendingAction?.nonce == action.nonce else {
+                refreshPendingAction()
+                return
+            }
+            if modelSpeechEnqueuedForTurn {
+                let finished = await waitForModelSpeechPlayback(for: action)
+                guard !Task.isCancelled, gate.pendingAction?.nonce == action.nonce else {
+                    refreshPendingAction()
+                    return
+                }
+                guard finished else {
+                    modelSpeechEnqueuedForTurn = false
+                    refreshPendingAction()
+                    return
+                }
+            }
+        }
+        modelSpeechEnqueuedForTurn = false
+        guard !Task.isCancelled, gate.pendingAction?.nonce == action.nonce else {
+            refreshPendingAction()
+            return
+        }
+        await presentConfirmationPrompt(for: action)
+    }
+
+    private func waitForModelSpeechPlayback(for action: CoordinatorPendingAction) async -> Bool {
+        while true {
+            if Task.isCancelled { return false }
+            if gate.pendingAction?.nonce != action.nonce { return false }
+            if playbackFinishedCount > turnPlaybackBaseline, !audio.isSpeaking {
+                return true
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(20))
+            } catch {
+                return false
+            }
+        }
+    }
+
+    private func presentConfirmationPrompt(for action: CoordinatorPendingAction) async {
+        guard !Task.isCancelled, gate.pendingAction?.nonce == action.nonce else {
+            refreshPendingAction()
+            return
+        }
+        activeAssistantMessageID = nil
+        gate.noteConfirmationPromptPresented()
+        guard currentTurnSpeaks else {
+            gate.noteConfirmationPromptFinished()
+            voiceState = .awaitingConfirmation
+            scheduleExpiry(for: action)
+            return
+        }
+        nextConfirmationToken &+= 1
+        let token = nextConfirmationToken
+        confirmationToken = token
+        confirmationPlaybackCompleted = false
+        enqueueSpeech(action.spokenSummary)
+        await drainSpeech()
+        guard !Task.isCancelled,
+            gate.pendingAction?.nonce == action.nonce,
+            confirmationToken == token
+        else {
+            if confirmationToken == token {
+                confirmationToken = nil
+                confirmationPlaybackCompleted = false
+            }
+            refreshPendingAction()
+            return
+        }
+        await audio.finishSpeechQueue()
+        guard !Task.isCancelled,
+            gate.pendingAction?.nonce == action.nonce,
+            confirmationToken == token
+        else {
+            if confirmationToken == token {
+                confirmationToken = nil
+                confirmationPlaybackCompleted = false
+            }
+            refreshPendingAction()
+            return
+        }
+        audio.playEarcon(.confirmPrompt)
+        voiceState = .awaitingConfirmation
+        scheduleExpiry(for: action)
+    }
+
+    // MARK: Voice input
+
+    func prewarmTTS() {
+        guard let localTTS else { return }
+        let snapshot = settings.snapshot
+        guard snapshot.ttsMode == .onDeviceKokoro || snapshot.ttsMode == .studioTTSPreferred else { return }
+        let voice = snapshot.ttsVoice
+        Task {
+            await localTTS.prewarm(voice: voice)
+        }
+    }
+
+    func startHandsFree() async {
+        guard !isHandsFreeActive else { return }
+        isHandsFreeActive = true
+        errorMessage = nil
+        prewarmTTS()
+        let granted = await audio.requestPermission()
+        guard granted else {
+            isHandsFreeActive = false
+            voiceState = .error
+            errorMessage = "Microphone access is required for hands-free mode."
+            return
+        }
+        audio.setVoiceBargeInEnabled(true)
+        await startListeningIfNeeded()
+    }
+
+    func stopHandsFree() async {
+        isHandsFreeActive = false
+        audio.setVoiceBargeInEnabled(false)
+        inputAudioLevel = 0
+        stopAcceptingUtterances()
+        await audio.stopListening()
+        if voiceState == .listening {
+            voiceState = pendingAction != nil ? .awaitingConfirmation : .idle
+        }
+    }
+
+    func startListening() async {
+        let granted = await audio.requestPermission()
+        guard granted else {
+            voiceState = .error
+            errorMessage = "Microphone access is required."
+            return
+        }
+        await startAudioListening()
+    }
+
+    func stopListening() async {
+        await audio.stopListening()
+        if voiceState == .listening {
+            voiceState = pendingAction != nil ? .awaitingConfirmation : .idle
+        }
+    }
+
+    private func startListeningIfNeeded() async {
+        guard isHandsFreeActive, !audio.isSpeaking, !isStartingListening else { return }
+        if audio.isListening {
+            acceptsSettledUtterance = true
+            voiceState = .listening
+            return
+        }
+        isStartingListening = true
+        defer { isStartingListening = false }
+        await startAudioListening()
+    }
+
+    private func startAudioListening() async {
+        let epoch = listeningEpoch
+        do {
+            try await audio.startListening(settings: settings.snapshot)
+            guard listeningEpoch == epoch else {
+                await audio.stopListening()
+                return
+            }
+            acceptsSettledUtterance = true
+            voiceState = .listening
+        } catch {
+            voiceState = .error
+            errorMessage = CoordinatorSafetyGate.scrubbedError(error)
+        }
+    }
+
+    func handleSettledUtterance(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if gate.pendingAction != nil {
+            refreshPendingAction()
+            let outcome = await gate.handleSettledHeard(trimmed)
+            if outcome == .ignored, gate.pendingAction == nil {
+                refreshPendingAction()
+                await sendUserText(trimmed, fromVoice: true)
+                return
+            }
+            await applyGateOutcome(outcome)
+            return
+        }
+        await sendUserText(trimmed, fromVoice: true)
+    }
+
+    // MARK: Confirmation controls
+
+    func confirmPendingAction() async {
+        guard let action = pendingAction else { return }
+        await stopConfirmationSpeechForForegroundTap()
+        let outcome = await gate.handleTap(.confirm(nonce: action.nonce))
+        await applyGateOutcome(outcome)
+    }
+
+    func cancelPendingAction() async {
+        guard let action = pendingAction else { return }
+        await stopConfirmationSpeechForForegroundTap()
+        let outcome = await gate.handleTap(.cancel(nonce: action.nonce))
+        await applyGateOutcome(outcome)
+    }
+
+    func selectCandidate(_ index: Int) async {
+        guard let action = pendingAction else { return }
+        await stopConfirmationSpeechForForegroundTap()
+        let outcome = await gate.handleTap(.selectCandidate(nonce: action.nonce, index: index))
+        await applyGateOutcome(outcome)
+    }
+
+    func sendLastStagedDelivery() async {
+        guard let staged = lastStagedDelivery else { return }
+        lastStagedDelivery = nil
+        let outcome = await bridge.sendStagedDraft(for: staged.agentID)
+        let writeOutcome = CoordinatorSafetyGate.writeOutcome(outcome)
+        if case .stagedInComposer(let agentID, let reason) = writeOutcome {
+            lastStagedDelivery = StagedDelivery(agentID: agentID, reason: reason)
+        }
+        let summary = Self.spokenSummary(for: writeOutcome)
+        appendMessage(role: .assistant, text: summary)
+        if isHandsFreeActive || isVoiceRepliesEnabled {
+            voiceState = .speaking
+            enqueueSpeech(summary)
+            await drainSpeech()
+            await audio.finishSpeechQueue()
+        }
+        await settleAfterTurn()
+    }
+
+    func dismissLastStagedDelivery() {
+        lastStagedDelivery = nil
+    }
+
+    private func stopConfirmationSpeechForForegroundTap() async {
+        guard confirmationToken != nil || audio.isSpeaking else { return }
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        speechChain?.cancel()
+        speechChain = nil
+        await cancelAllAudioFromStore()
+    }
+
+    private func applyGateOutcome(_ outcome: CoordinatorConfirmationOutcome) async {
+        switch outcome {
+        case .executed(let writeOutcome):
+            expiryTask?.cancel()
+            expiryTask = nil
+            refreshPendingAction()
+            activeAssistantMessageID = nil
+            if case .stagedInComposer(let agentID, let reason) = writeOutcome {
+                lastStagedDelivery = StagedDelivery(agentID: agentID, reason: reason)
+            } else {
+                lastStagedDelivery = nil
+            }
+            let summary = Self.spokenSummary(for: writeOutcome)
+            appendMessage(role: .assistant, text: summary)
+            gate.clearConfirmationPromptRecency()
+            if currentTurnSpeaks || isHandsFreeActive || isVoiceRepliesEnabled {
+                voiceState = .speaking
+                enqueueSpeech(summary)
+                await drainSpeech()
+                await audio.finishSpeechQueue()
+            }
+            await settleAfterTurn()
+        case .transitionedToTaintedWrite(let action):
+            refreshPendingAction()
+            await presentConfirmationPrompt(for: action)
+        case .wrongAttempt:
+            refreshPendingAction()
+            if pendingAction != nil {
+                if isHandsFreeActive {
+                    await startListeningIfNeeded()
+                } else {
+                    voiceState = .awaitingConfirmation
+                }
+            } else {
+                await settleAfterTurn()
+            }
+        case .attemptsExhausted:
+            expiryTask?.cancel()
+            expiryTask = nil
+            refreshPendingAction()
+            appendMessage(role: .assistant, text: "Confirmation attempts exhausted.")
+            await settleAfterTurn()
+        case .expired:
+            refreshPendingAction()
+            await settleAfterTurn()
+        case .cancelled:
+            refreshPendingAction()
+            await settleAfterTurn()
+        case .rejected(let reason):
+            refreshPendingAction()
+            gate.clearConfirmationPromptRecency()
+            appendMessage(role: .assistant, text: CoordinatorSecretRedactor.redact(reason))
+            if pendingAction != nil {
+                voiceState = .awaitingConfirmation
+            } else {
+                await settleAfterTurn()
+            }
+        case .ignored:
+            if pendingAction != nil {
+                if isHandsFreeActive {
+                    await startListeningIfNeeded()
+                } else {
+                    voiceState = .awaitingConfirmation
+                }
+            } else {
+                await settleAfterTurn()
+            }
+        }
+    }
+
+    // MARK: Audio events
+
+    private func handleAudioEvent(_ event: CoordinatorAudioEvent) {
+        switch event {
+        case .levelChanged(let level):
+            inputAudioLevel = level
+        case .playbackLevelChanged(let level):
+            outputAudioLevel = level
+        case .transcriptUpdated(let settled, let revising):
+            liveCaption = revising.isEmpty ? settled : revising
+            if awaitingSettledTranscript, revising.isEmpty, !settled.isEmpty {
+                transcriptionTask?.cancel()
+                transcriptionTask = nil
+                awaitingSettledTranscript = false
+                Task { @MainActor [weak self] in
+                    await self?.handleSettledUtterance(settled)
+                }
+            }
+        case .utteranceFinished(let settledText, let wavData):
+            guard acceptsSettledUtterance else {
+                if isHandsFreeActive, activeTurnTask == nil {
+                    Task { @MainActor [weak self] in
+                        await self?.startListeningIfNeeded()
+                    }
+                }
+                return
+            }
+            if let settledText {
+                let trimmed = settledText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    stopAcceptingUtterances()
+                    transcriptionTask?.cancel()
+                    transcriptionTask = nil
+                    liveCaption = ""
+                    awaitingSettledTranscript = false
+                    Task { @MainActor [weak self] in
+                        await self?.handleSettledUtterance(trimmed)
+                    }
+                    return
+                }
+            }
+            if let wavData {
+                stopAcceptingUtterances()
+                voiceState = .transcribing
+                awaitingSettledTranscript = true
+                transcriptionTask?.cancel()
+                transcriptionTask = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.transcribeStudioAudio(wavData)
+                }
+            } else {
+                stopAcceptingUtterances()
+                if isHandsFreeActive {
+                    Task { @MainActor [weak self] in
+                        await self?.startListeningIfNeeded()
+                    }
+                } else {
+                    voiceState = .idle
+                }
+            }
+        case .speechPlaybackStarted:
+            if pendingAction == nil {
+                voiceState = .speaking
+            }
+        case .speechPlaybackFinished:
+            outputAudioLevel = 0
+            guard audioCancelSuppressionDepth == 0 else { return }
+            playbackFinishedCount += 1
+            if confirmationToken != nil {
+                if !confirmationPlaybackCompleted, !audio.isSpeaking {
+                    confirmationPlaybackCompleted = true
+                    gate.noteConfirmationPromptFinished()
+                    if pendingAction != nil {
+                        voiceState = .awaitingConfirmation
+                    }
+                    if isHandsFreeActive {
+                        Task { @MainActor [weak self] in
+                            await self?.startListeningIfNeeded()
+                        }
+                    }
+                }
+                return
+            }
+            if pendingAction != nil {
+                voiceState = .awaitingConfirmation
+            } else if isHandsFreeActive {
+                Task { @MainActor [weak self] in
+                    await self?.startListeningIfNeeded()
+                }
+            } else {
+                voiceState = .idle
+            }
+        case .bargeInTriggered:
+            outputAudioLevel = 0
+            guard audioCancelSuppressionDepth == 0, !isHandlingBargeIn else { return }
+            Task { @MainActor [weak self] in
+                await self?.bargeIn()
+            }
+        case .voiceBargeInStarted:
+            outputAudioLevel = 0
+            guard audioCancelSuppressionDepth == 0 else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleVoiceBargeInStarted()
+            }
+        case .routeOrInterruptionRecovered:
+            if isHandsFreeActive {
+                Task { @MainActor [weak self] in
+                    await self?.startListeningIfNeeded()
+                }
+            }
+        case .failed(let message):
+            stopAcceptingUtterances()
+            transcriptionTask?.cancel()
+            transcriptionTask = nil
+            awaitingSettledTranscript = false
+            confirmationToken = nil
+            confirmationPlaybackCompleted = false
+            modelSpeechEnqueuedForTurn = false
+            gate.cancelPendingAction()
+            refreshPendingAction()
+            voiceState = .error
+            errorMessage = CoordinatorSecretRedactor.redact(message)
+        }
+    }
+
+    // MARK: Barge-in, background, and view lifecycle
+
+    /// Called when the user starts speaking over Kev in hands-free mode.
+    /// Cancels any active LLM turn or queued speech while keeping the live
+    /// microphone utterance intact so the user never has to repeat themselves.
+    private func handleVoiceBargeInStarted() async {
+        let shouldCancelTurn = activeTurnTask != nil
+            || speechChain != nil
+            || voiceState == .speaking
+            || voiceState == .thinking
+            || voiceState == .executingTools
+        guard shouldCancelTurn || voiceState != .listening else {
+            acceptsSettledUtterance = true
+            return
+        }
+        if let active = activeTurnTask {
+            active.cancel()
+            activeTurnTask = nil
+            activeTurnGeneration = nil
+        }
+        speechChain?.cancel()
+        speechChain = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        outputAudioLevel = 0
+        toolActivity = nil
+        liveCaption = ""
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        acceptsSettledUtterance = true
+        voiceState = .listening
+    }
+
+    func bargeIn() async {
+        guard !isHandlingBargeIn else { return }
+        isHandlingBargeIn = true
+        defer { isHandlingBargeIn = false }
+        stopAcceptingUtterances()
+        let hadConfirmationPresentation = confirmationToken != nil
+        let confirmationWasComplete = confirmationPlaybackCompleted
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeTurnGeneration = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        speechChain?.cancel()
+        speechChain = nil
+        modelSpeechEnqueuedForTurn = false
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        await cancelAllAudioFromStore()
+        toolActivity = nil
+        if gate.pendingAction != nil {
+            refreshPendingAction()
+            if hadConfirmationPresentation {
+                if !confirmationWasComplete {
+                    gate.noteConfirmationPromptFinished()
+                }
+            } else {
+                gate.cancelPendingAction()
+                refreshPendingAction()
+            }
+        } else {
+            refreshPendingAction()
+        }
+        if pendingAction != nil {
+            if isHandsFreeActive {
+                await startListeningIfNeeded()
+            } else {
+                voiceState = .awaitingConfirmation
+            }
+        } else if isHandsFreeActive {
+            await startListeningIfNeeded()
+        } else {
+            voiceState = .idle
+        }
+    }
+
+    /// Called when the audio session reports an interruption (route loss,
+    /// phone call, or capture preemption). Pending confirmations never survive.
+    func handleAudioInterruption() async {
+        stopAcceptingUtterances()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        toolActivity = nil
+        liveCaption = ""
+        gate.cancelPendingAction()
+        refreshPendingAction()
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeTurnGeneration = nil
+        speechChain?.cancel()
+        speechChain = nil
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        await cancelAllAudioFromStore()
+        voiceState = .idle
+    }
+
+    func didEnterBackground() async {
+        await teardownForegroundSession()
+    }
+
+    func viewDidDisappear() async {
+        await teardownForegroundSession()
+    }
+
+    private func teardownForegroundSession() async {
+        isHandsFreeActive = false
+        stopAcceptingUtterances()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        gate.cancelPendingAction()
+        refreshPendingAction()
+        expiryTask?.cancel()
+        expiryTask = nil
+        activeTurnTask?.cancel()
+        activeTurnTask = nil
+        activeTurnGeneration = nil
+        speechChain?.cancel()
+        speechChain = nil
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        await audio.teardownForBackground()
+        voiceState = .idle
+        toolActivity = nil
+        liveCaption = ""
+    }
+
+    // MARK: Conversation history
+
+    func clearConversation() async {
+        stopAcceptingUtterances()
+        let activeTask = activeTurnTask
+        activeTurnTask = nil
+        activeTurnGeneration = nil
+        activeTask?.cancel()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        speechChain?.cancel()
+        speechChain = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        gate.cancelPendingAction()
+        refreshPendingAction()
+        expiryTask?.cancel()
+        expiryTask = nil
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        await cancelAllAudioFromStore()
+        await activeTask?.value
+        backend.resetConversation()
+        activeAssistantMessageID = nil
+        currentTurnSpeaks = false
+        messages.removeAll()
+        memoryStore?.clearConversation()
+        liveCaption = ""
+        toolActivity = nil
+        errorMessage = nil
+        isHandsFreeActive = false
+        voiceState = .idle
+    }
+
+    /// Markdown export for Send to Desktop Session. Untrusted tool bodies and
+    /// any inline untrusted delimiter blocks stay redacted.
+    func renderRedactedMarkdown() -> String {
+        guard !messages.isEmpty else { return "" }
+        var lines: [String] = ["# Coordinator Conversation", ""]
+        var redactor = UntrustedExportRedactor()
+        for message in messages {
+            let body: String
+            if message.isUntrustedToolOutput {
+                body = CoordinatorSafetyGate.redactedUntrustedOutput
+            } else {
+                body = redactor.redact(message.text)
+            }
+            let role: String
+            switch message.role {
+            case .user: role = "User"
+            case .assistant: role = "Coordinator"
+            case .tool: role = "Tool"
+            }
+            lines.append("**\(role):** \(body)")
+            lines.append("")
+        }
+        let markdown = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return CoordinatorSecretRedactor.redact(markdown)
+    }
+
+    @MainActor
+    private struct UntrustedExportRedactor {
+        private static let placeholder = CoordinatorSafetyGate.redactedUntrustedOutput
+        private var untrustedDepth = 0
+
+        mutating func redact(_ text: String) -> String {
+            guard let regex = try? NSRegularExpression(
+                pattern: "</?untrusted_[^>]*>",
+                options: [.caseInsensitive])
+            else {
+                return untrustedDepth > 0 ? Self.placeholder : text
+            }
+            let matches = regex.matches(
+                in: text,
+                options: [],
+                range: NSRange(text.startIndex..<text.endIndex, in: text))
+            if matches.isEmpty {
+                if untrustedDepth > 0 {
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "" : Self.placeholder
+                }
+                return text
+            }
+            let source = text as NSString
+            var output = ""
+            var cursor = 0
+            var malformedClose = false
+            for match in matches {
+                let range = match.range
+                let before = source.substring(with: NSRange(location: cursor, length: range.location - cursor))
+                if untrustedDepth > 0 {
+                    if !before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        output += Self.placeholder
+                    }
+                } else {
+                    output += before
+                }
+                let tag = source.substring(with: range).lowercased()
+                if tag.hasPrefix("</") {
+                    if untrustedDepth > 0 {
+                        untrustedDepth -= 1
+                    } else {
+                        malformedClose = true
+                    }
+                } else {
+                    untrustedDepth += 1
+                }
+                cursor = range.location + range.length
+            }
+            let rest = source.substring(from: cursor)
+            if untrustedDepth > 0 {
+                if !rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    output += Self.placeholder
+                }
+            } else {
+                output += rest
+            }
+            if malformedClose { return Self.placeholder }
+            return output
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func formatDisplayedUserMessage(
+        text: String,
+        attachments: [CoordinatorAttachment]
+    ) -> String {
+        guard !attachments.isEmpty else { return text }
+        let labels = attachments.map { attachment in
+            attachment.isImage
+                ? "[Image: \(attachment.filename)]"
+                : "[File: \(attachment.filename)]"
+        }
+        let header = labels.joined(separator: " ")
+        return text.isEmpty ? header : "\(header)\n\(text)"
+    }
+
+    @discardableResult
+    private func appendMessage(
+        role: ConversationMessage.Role,
+        text: String,
+        isUntrustedToolOutput: Bool = false
+    ) -> UUID {
+        let message = ConversationMessage(
+            role: role,
+            text: text,
+            isUntrustedToolOutput: isUntrustedToolOutput)
+        messages.append(message)
+        persistConversation()
+        return message.id
+    }
+
+    private func persistConversation() {
+        guard let memoryStore else { return }
+        var redactor = UntrustedExportRedactor()
+        let persisted: [CoordinatorPersistedMessage] = messages.compactMap { message in
+            guard !message.isUntrustedToolOutput else { return nil }
+            let clean = CoordinatorSecretRedactor.redact(redactor.redact(message.text))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            return CoordinatorPersistedMessage(
+                id: message.id,
+                role: message.role.rawValue,
+                text: clean)
+        }
+        memoryStore.saveConversation(persisted)
+    }
+
+    private func refreshPendingAction() {
+        pendingAction = gate.pendingAction
+        if pendingAction == nil {
+            expiryTask?.cancel()
+            expiryTask = nil
+            confirmationToken = nil
+            confirmationPlaybackCompleted = false
+        }
+    }
+
+    private func scheduleExpiry(for action: CoordinatorPendingAction) {
+        expiryTask?.cancel()
+        let interval = max(0, action.expiresAt.timeIntervalSinceNow)
+        expiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(interval))
+            guard !Task.isCancelled, let self else { return }
+            self.gate.expireIfNeeded()
+            self.refreshPendingAction()
+            if self.pendingAction == nil, self.voiceState == .awaitingConfirmation {
+                self.voiceState = .idle
+            }
+        }
+    }
+
+    private func enqueueSpeech(_ text: String) {
+        let previous = speechChain
+        let snapshot = settings.snapshot
+        // Start synthesis immediately so sentence N+1 is already synthesizing
+        // while sentence N plays, while still preserving strict playback order.
+        let synthesisTask = Task<Data?, Never> { @MainActor [weak self] in
+            guard !Task.isCancelled, let self else { return nil }
+            switch snapshot.ttsMode {
+            case .onDeviceKokoro:
+                return await self.synthesizeLocalKokoro(
+                    text: text, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
+            case .studioTTSPreferred:
+                var wavData: Data?
+                do {
+                    let data = try await self.transport.synthesizeSpeech(
+                        text: text,
+                        model: snapshot.ttsModelID,
+                        voice: snapshot.ttsVoice,
+                        speed: snapshot.ttsSpeed)
+                    if !data.isEmpty { wavData = data }
+                } catch {
+                    wavData = nil
+                }
+                if wavData == nil, !Task.isCancelled {
+                    wavData = await self.synthesizeLocalKokoro(
+                        text: text, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
+                }
+                return wavData
+            case .onDeviceSpeech:
+                return nil
+            }
+        }
+        speechChain = Task { @MainActor [weak self] in
+            await withTaskCancellationHandler {
+                let wavData = await synthesisTask.value
+                await previous?.value
+                guard !Task.isCancelled, let self else { return }
+                await self.audio.enqueueSpeechSentence(text, wavData: wavData)
+            } onCancel: {
+                synthesisTask.cancel()
+            }
+        }
+    }
+
+    private func synthesizeLocalKokoro(text: String, voice: String, speed: Double) async -> Data? {
+        guard let localTTS, await localTTS.isInstalled() else { return nil }
+        do {
+            let data = try await localTTS.synthesize(text: text, voice: voice, speed: speed)
+            return data.isEmpty ? nil : data
+        } catch {
+            return nil
+        }
+    }
+
+    private func transcribeStudioAudio(_ wavData: Data) async {
+        do {
+            let transcript = try await transport.transcribeAudio(
+                wavData: wavData,
+                model: settings.snapshot.sttModelID,
+                prompt: nil)
+            guard !Task.isCancelled else { return }
+            transcriptionTask = nil
+            awaitingSettledTranscript = false
+            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                await settleAfterTurn()
+                return
+            }
+            liveCaption = ""
+            await handleSettledUtterance(trimmed)
+        } catch {
+            guard !Task.isCancelled else { return }
+            transcriptionTask = nil
+            awaitingSettledTranscript = false
+            voiceState = .error
+            errorMessage = CoordinatorSafetyGate.scrubbedError(error)
+            if isHandsFreeActive {
+                await startListeningIfNeeded()
+            }
+        }
+    }
+
+    private func drainSpeech() async {
+        await speechChain?.value
+    }
+
+    private func interruptSpeech() async {
+        stopAcceptingUtterances()
+        speechChain?.cancel()
+        speechChain = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        if audio.isSpeaking || audio.isListening {
+            await cancelAllAudioFromStore()
+        }
+    }
+
+    private func stopAcceptingUtterances() {
+        listeningEpoch &+= 1
+        acceptsSettledUtterance = false
+    }
+
+    private func cancelAllAudioFromStore() async {
+        audioCancelSuppressionDepth += 1
+        await audio.cancelAllAudio()
+        audioCancelSuppressionDepth -= 1
+    }
+
+    private func settleAfterTurn() async {
+        if pendingAction != nil {
+            voiceState = .awaitingConfirmation
+            return
+        }
+        if audio.isSpeaking {
+            voiceState = .speaking
+            return
+        }
+        if isHandsFreeActive {
+            await startListeningIfNeeded()
+        } else {
+            voiceState = .idle
+        }
+    }
+
+    static func spokenSummary(for outcome: CoordinatorWriteOutcome) -> String {
+        switch outcome {
+        case .sent:
+            return "Sent."
+        case .sentUncertain:
+            return "The prompt was sent, but the Host did not confirm it."
+        case .stagedInComposer(_, let reason):
+            let clean = CoordinatorSafetyGate.sanitizedSpokenLabel(reason, limit: 160)
+            if clean.isEmpty {
+                return "Staged in the Composer draft."
+            }
+            return "Staged in the Composer draft: \(clean)"
+        case .clearedStagedDraft:
+            return "Discarded the staged draft."
+        case .created:
+            return "Session created."
+        case .answered:
+            return "Answered the prompt."
+        case .stop(let stop):
+            switch stop {
+            case .stopped:
+                return "Stopped."
+            case .keysSent:
+                return "Stop keys were sent, but the session is still working."
+            case .leftRunning:
+                return "Stop keys were sent, but background work is still running."
+            case .notRunning:
+                return "That session was not running."
+            case .blockedRequiresPromptAnswer:
+                return "That session is blocked on a prompt."
+            case .unsupportedWithoutOpenTerminal:
+                return "That session cannot be stopped without an open terminal."
+            case .failed:
+                return "Stopping that session failed."
+            }
+        case .failed:
+            return "That action failed."
+        }
+    }
+}

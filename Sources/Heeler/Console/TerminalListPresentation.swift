@@ -7,6 +7,7 @@ import Observation
 /// open from the top of Settings (and from the Console tabs menu).
 enum ConsoleTab: String, CaseIterable, Identifiable, Sendable {
     case agents
+    case coordinator
     case queue
     case terminals
     case github
@@ -20,6 +21,7 @@ enum ConsoleTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .agents: String(localized: "Agents")
+        case .coordinator: String(localized: "Kev")
         case .queue: String(localized: "Queue")
         case .terminals: String(localized: "Terminals")
         case .github: String(localized: "GitHub")
@@ -34,13 +36,14 @@ enum ConsoleTab: String, CaseIterable, Identifiable, Sendable {
     static let gitHubSymbol = "arrow.triangle.pull"
 
     /// Agents and Terminals are the lists the Console reopens on; Queue, Swarms,
-    /// and Settings sit on top of the remembered one.
+    /// Coordinator, and Settings sit on top of the remembered one.
     var isList: Bool { self == .agents || self == .terminals }
 
     /// The tab's symbol in the sidebar's menu and the compact list's tab menu.
     var symbol: String {
         switch self {
         case .agents: "sparkles"
+        case .coordinator: "waveform.circle"
         case .queue: "tray.full"
         case .terminals: "terminal"
         case .github: Self.gitHubSymbol
@@ -53,31 +56,35 @@ enum ConsoleTab: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Which tabs are on offer. The tab bar and every sidebar list derive from
-/// `ConsoleTab.shown(_:)`, so a tab added here and to `isShown` appears in all
-/// of them. Hosts, Usage, and GitHub are not bottom tabs: they open from rows
-/// at the top of Settings (and from the tabs menu).
+/// `ConsoleTab.shown(_:)`, keeping top-level navigation at five slots maximum
+/// even when Kev is enabled: Agents, optional Kev, Queue, Terminals, Settings.
+/// Swarms opens from an icon in the Agents toolbar; Hosts, Usage, and GitHub
+/// open from the top of Settings (and from the tabs menu).
 struct ConsoleTabVisibility: Equatable, Sendable {
     var isGitHubEnabled: Bool
     var isUsageEnabled: Bool
     /// Some connected Host has the swarm CLI (`SwarmTabStore.isTabShown`).
     var isSwarmsShown = false
+    /// Top-level Kev (Coordinator) tab when Coordinator is enabled.
+    var isCoordinatorShown = false
 
     func isShown(_ tab: ConsoleTab) -> Bool {
         switch tab {
         case .agents, .queue, .terminals, .settings: true
-        case .swarms: isSwarmsShown
-        case .hosts, .usage, .github: false
+        case .coordinator: isCoordinatorShown
+        case .swarms, .hosts, .usage, .github: false
         }
     }
 }
 
 /// Where a request for a tab lands: the tab to show, and whether Hosts, Usage,
-/// or GitHub opens over it.
+/// GitHub, or Swarms opens as a sheet over it.
 struct ConsoleTabDestination: Equatable, Sendable {
     let tab: ConsoleTab
     let opensHosts: Bool
     var opensUsage: Bool = false
     var opensGitHub: Bool = false
+    var opensSwarms: Bool = false
 }
 
 extension ConsoleTab {
@@ -87,7 +94,8 @@ extension ConsoleTab {
     }
 
     /// Where a request for `requested` lands. Hosts, Usage, and GitHub open
-    /// as sheets over Settings when enabled (or land on `fallback` if disabled).
+    /// as sheets over Settings when enabled; Swarms opens as a sheet over
+    /// Agents when available (or lands on `fallback` if unavailable).
     static func destination(
         of requested: ConsoleTab, visibility: ConsoleTabVisibility, fallback: ConsoleTab
     ) -> ConsoleTabDestination {
@@ -101,6 +109,10 @@ extension ConsoleTab {
         case .github:
             return visibility.isGitHubEnabled
                 ? ConsoleTabDestination(tab: .settings, opensHosts: false, opensGitHub: true)
+                : ConsoleTabDestination(tab: fallback, opensHosts: false)
+        case .swarms:
+            return visibility.isSwarmsShown
+                ? ConsoleTabDestination(tab: .agents, opensHosts: false, opensSwarms: true)
                 : ConsoleTabDestination(tab: fallback, opensHosts: false)
         default:
             return ConsoleTabDestination(tab: visibility.isShown(requested) ? requested : fallback, opensHosts: false)
