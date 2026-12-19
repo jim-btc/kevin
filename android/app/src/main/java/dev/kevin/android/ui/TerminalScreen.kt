@@ -90,6 +90,7 @@ private val QUICK_KEYS = listOf(
     QuickKey("Tab", "tab", byteArrayOf('\t'.code.toByte())),
     QuickKey("⇧Tab", "shift-tab", "\u001B[Z".toByteArray()),
     QuickKey("^C", "ctrl-c", byteArrayOf(0x03)),
+    QuickKey("⌥M", "alt-m", "\u001Bm".toByteArray()),
     QuickKey("^D", "ctrl-d", byteArrayOf(0x04)),
     QuickKey("^Z", "ctrl-z", byteArrayOf(0x1A)),
     QuickKey("↑", "up", "\u001B[A".toByteArray()),

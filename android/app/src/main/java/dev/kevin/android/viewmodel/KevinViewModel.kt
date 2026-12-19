@@ -1109,16 +1109,18 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         flushAfterStopJobs.remove(surfaceId)?.cancel()
         val job = viewModelScope.launch(Dispatchers.IO) {
             val cClient = cmux ?: return@launch
-            // Give the CLI time to process the interrupt and abort the active command
+            // Give the CLI time to process the interrupt and abort the active command.
+            // Use an explicit loop with `break` (never `return@repeat`) so we exit promptly
+            // once the agent leaves WORKING, while waiting up to ~7.5s for long tool calls.
             delay(500L)
-            repeat(14) {
+            for (attempt in 0 until 24) {
                 runCatching { cClient.refreshInventory() }
                 val status = agents.value.firstOrNull { it.surfaceId == surfaceId }?.status
-                if (status != AgentStatus.WORKING) return@repeat
-                delay(250L)
+                if (status != AgentStatus.WORKING) break
+                delay(300L)
             }
             // Brief settle for idle prompt redraw after status leaves WORKING
-            delay(200L)
+            delay(250L)
 
             // Reconcile against the latest transcript tail first so we never resend a consumed message
             val kClient = kevind
@@ -1188,10 +1190,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val nowMs = System.currentTimeMillis()
+            val stillWorkingAfterFlush =
+                agents.value.firstOrNull { it.surfaceId == surfaceId }?.status == AgentStatus.WORKING
             val afterFlush = updatePendingEchoes(surfaceId) { echoes ->
                 echoes.map {
                     if (it.id in toFlushIds) {
-                        it.copy(isSending = false, isQueued = false, sentAtMs = nowMs)
+                        it.copy(isSending = false, isQueued = stillWorkingAfterFlush, sentAtMs = nowMs)
                     } else {
                         it
                     }
@@ -1320,6 +1324,83 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 syncActiveChatPendingEchoes(surfaceId, restored)
                 showToast(err.message ?: "Failed to resend message")
+            }
+        }
+    }
+
+    fun forceSendQueuedEcho(surfaceId: String, echoId: String) {
+        val echo = pendingEchoesFor(surfaceId).firstOrNull { it.id == echoId } ?: return
+        if (echo.isSending) return
+        val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        val displayName = agent?.displayName ?: "agent"
+        val isAgy = isAgyAgent(agent)
+        if (!isAgy) {
+            // Claude Code / Codex don't support Alt+M mid-turn steer: interrupt & auto-flush cleanly.
+            stopAgent(surfaceId)
+            return
+        }
+        val markedSending = updatePendingEchoes(surfaceId) { echoes ->
+            echoes.map { if (it.id == echoId) it.copy(isSending = true, isQueued = false) else it }
+        }
+        syncActiveChatPendingEchoes(surfaceId, markedSending)
+        viewModelScope.launch(Dispatchers.IO) {
+            val cClient = cmux
+            if (cClient == null) {
+                val restored = updatePendingEchoes(surfaceId) { echoes ->
+                    echoes.map { if (it.id == echoId) it.copy(isSending = false, isQueued = true) else it }
+                }
+                syncActiveChatPendingEchoes(surfaceId, restored)
+                showToast("cmux not connected")
+                return@launch
+            }
+            runCatching {
+                cClient.sendKey(surfaceId, "alt-m")
+            }.onSuccess {
+                val nowMs = System.currentTimeMillis()
+                val updated = updatePendingEchoes(surfaceId) { echoes ->
+                    val marked = echoes.map {
+                        if (it.id == echoId) it.copy(isSending = false, isQueued = false, sentAtMs = nowMs) else it
+                    }
+                    val cur = _chatState.value
+                    if (cur.surfaceId == surfaceId && cur.rows.isNotEmpty()) {
+                        reconcilePendingEchoes(marked, cur.rows)
+                    } else {
+                        marked
+                    }
+                }
+                syncActiveChatPendingEchoes(surfaceId, updated)
+                showToast("Force-sent queued message to $displayName (Alt+M)")
+                runCatching { cClient.refreshInventory() }
+                delay(1_200L)
+                val cur = _chatState.value
+                val path = cur.transcriptPath
+                val kClient = kevind
+                if (_selectedSurfaceId.value == surfaceId && cur.surfaceId == surfaceId &&
+                    !path.isNullOrBlank() && kClient != null && kClient.connected.value &&
+                    pendingEchoesFor(surfaceId).any { it.id == echoId }
+                ) {
+                    runCatching { kClient.subscribeChat(path, limit = maxOf(200, cur.rows.size)) }
+                        .onSuccess { tail ->
+                            val remaining = updatePendingEchoes(surfaceId) { echoes ->
+                                reconcilePendingEchoes(echoes, tail.rows)
+                            }
+                            val latest = _chatState.value
+                            if (latest.surfaceId == surfaceId) {
+                                val oldestSeq = tail.rows.firstOrNull()?.seq ?: 0
+                                _chatState.value = latest.copy(
+                                    rows = tail.rows,
+                                    pendingEchoes = remaining,
+                                    hasMoreOlder = oldestSeq > 0,
+                                )
+                            }
+                        }
+                }
+            }.onFailure { err ->
+                val restored = updatePendingEchoes(surfaceId) { echoes ->
+                    echoes.map { if (it.id == echoId) it.copy(isSending = false, isQueued = true) else it }
+                }
+                syncActiveChatPendingEchoes(surfaceId, restored)
+                showToast(err.message ?: "Failed to force-send message")
             }
         }
     }
@@ -1668,7 +1749,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             if (_selectedSurfaceId.value != surfaceId) return@launch
             refreshSlashCommandsForAgent(agent)
             val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
-            val path = cachedPath ?: agent?.transcriptPath ?: retainedPath ?: discoverTranscriptPath(agent)
+            val path = if (isAgyAgent(agent)) {
+                // Always unwrap potential subagent sessionIds/transcriptPaths from agy SessionStart hooks
+                // unless we already resolved & cached the verified parent path for this PID.
+                cachedPath ?: discoverTranscriptPath(agent) ?: agent?.transcriptPath ?: retainedPath
+            } else {
+                cachedPath ?: agent?.transcriptPath ?: retainedPath ?: discoverTranscriptPath(agent)
+            }
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (path == null) {
                 _chatState.value = ChatSessionState(
@@ -1776,12 +1863,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
                     if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
                     val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
-                    val cachedPath = agent?.let { resolveCachedTranscriptPath(_transcriptCache.value, it) }
-                    val path = cachedPath
+                    val prevPath = cur.transcriptPath?.takeIf { cur.surfaceId == surfaceId && it.isNotBlank() }
+                    // Manual refresh always re-discovers the transcript path so a session switch
+                    // or an earlier agy subagent SessionStart hijack heals immediately.
+                    val discoveredPath = discoverTranscriptPath(agent)
+                    val path = discoveredPath
                         ?: agent?.transcriptPath
-                        ?: cur.transcriptPath?.takeIf { cur.surfaceId == surfaceId && it.isNotBlank() }
+                        ?: prevPath
                         ?: _transcriptCache.value[surfaceId]?.path
-                        ?: discoverTranscriptPath(agent)
 
                     if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
                     if (path == null) {
@@ -1806,9 +1895,17 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         return@runWithMinRefreshDuration
                     }
 
-                    val limit = maxOf(200, _chatState.value.rows.size)
+                    val pathChanged = prevPath != null && prevPath != path
+                    if (pathChanged) {
+                        runCatching { kClient.unsubscribeChat(prevPath) }
+                    }
+                    val limit = if (pathChanged) 200 else maxOf(200, _chatState.value.rows.size)
                     runCatching { kClient.subscribeChat(path, limit = limit) }
                         .onSuccess { tail ->
+                            val activeHostId = _activeHost.value?.id.orEmpty()
+                            if (activeHostId.isNotBlank()) {
+                                runCatching { chatDiskCache.replaceRows(activeHostId, path, tail.rows) }
+                            }
                             val remainingEchoes = updatePendingEchoes(surfaceId) { echoes ->
                                 reconcilePendingEchoes(echoes, tail.rows)
                             }
@@ -2152,93 +2249,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun discoverTranscriptPath(agent: AgentItem?): String? {
         if (agent == null || !ssh.isConnected) return null
-        val sid = agent.sessionId?.trim().orEmpty()
-        val cwd = agent.cwd.trim()
-        val src = agent.agentSource?.lowercase().orEmpty()
-        val titleLower = agent.title.lowercase()
-        val isAgy = src.contains("antigravity") || src.contains("agy") || titleLower.contains("agy")
-        val isClaude = src.contains("claude") || titleLower.contains("claude")
-        val isCodex = src.contains("codex") || titleLower.contains("codex")
-        val pid = agent.foregroundPid ?: 0
-
-        fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
-        val sanitizedCwd = if (cwd.isNotEmpty()) cwd.replace(Regex("[^A-Za-z0-9]"), "-") else ""
-
-        // Run inside /bin/sh so unmatched globs never abort under macOS zsh
-        val innerScript = buildString {
-            appendLine("check_agy_sid() {")
-            appendLine("  sid=\"\$1\"")
-            appendLine("  base=\"\$2\"")
-            appendLine("  [ -z \"\$sid\" ] && return 1")
-            appendLine("  for root in \"\$base\" \"\$HOME/.gemini/antigravity-cli\" \"\$HOME/.gemini/antigravity\" \"\$HOME\"/.agy*; do")
-            appendLine("    [ -d \"\$root/brain/\$sid\" ] || continue")
-            appendLine("    for f in transcript_full.jsonl transcript.jsonl; do")
-            appendLine("      p=\"\$root/brain/\$sid/.system_generated/logs/\$f\"")
-            appendLine("      if [ -f \"\$p\" ]; then printf '%s\\n' \"\$p\"; return 0; fi")
-            appendLine("    done")
-            appendLine("  done")
-            appendLine("  return 1")
-            appendLine("}")
-
-            appendLine("resolve_agy_pid() {")
-            appendLine("  target_pid=\"\$1\"")
-            appendLine("  [ -z \"\$target_pid\" ] || [ \"\$target_pid\" -le 0 ] 2>/dev/null && return 1")
-            appendLine("  lsof_out=\$(lsof -p \"\$target_pid\" 2>/dev/null)")
-            appendLine("  # Prefer active presence lock, then conversations db, then brain dir (avoids subagent brain dirs)")
-            appendLine("  for kind in presence conversations brain; do")
-            appendLine("    pairs=\$(printf '%s\\n' \"\$lsof_out\" | sed -nE \"s|.* (/[^ ]+)/\${kind}/([0-9a-fA-F-]{36}).*|\\1|\\2|p\")")
-            appendLine("    for pair in \$pairs; do")
-            appendLine("      base=\${pair%%|*}")
-            appendLine("      sid=\${pair#*|}")
-            appendLine("      check_agy_sid \"\$sid\" \"\$base\" && return 0")
-            appendLine("    done")
-            appendLine("  done")
-            appendLine("  return 1")
-            appendLine("}")
-
-            // 1. Direct sessionId lookup (from kevind statuses.json / summaries.json)
-            if (sid.isNotEmpty()) {
-                val qSid = shQuote(sid)
-                appendLine("check_agy_sid $qSid '' && exit 0")
-                if (sanitizedCwd.isNotEmpty()) {
-                    appendLine("p=\"\$HOME/.claude/projects/${sanitizedCwd}/${sid.replace("'", "")}.jsonl\"; [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0")
-                }
-                appendLine("for p in \"\$HOME/.claude/projects\"/*/${sid.replace("'", "")}.jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done")
-                appendLine("c=\$(find \"\$HOME/.codex/sessions\" -maxdepth 4 -name \"*${sid.replace("'", "")}*.jsonl\" 2>/dev/null | head -n 1); [ -n \"\$c\" ] && printf '%s\\n' \"\$c\" && exit 0")
-            }
-
-            // 2. Direct PID inspection (works for both agy and claude --session-id when sessionId wasn't in statuses.json)
-            if (pid > 0) {
-                appendLine("resolve_agy_pid $pid && exit 0")
-                appendLine("csid=\$(ps -p $pid -o args= 2>/dev/null | sed -nE 's/.*--session-id[= ]+([0-9a-fA-F-]{36}).*/\\1/p' | head -n 1)")
-                appendLine("if [ -n \"\$csid\" ]; then for p in \"\$HOME/.claude/projects\"/*/\"\$csid\".jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done; fi")
-            }
-
-            // 3. Match running agy process by working directory -> exact conversation UUID
-            if ((isAgy || (!isClaude && !isCodex)) && cwd.isNotEmpty()) {
-                val qCwd = shQuote(cwd)
-                appendLine("TARGET_CWD=$qCwd")
-                appendLine("for p in \$(ps -eo pid=,comm= 2>/dev/null | awk '\$2 ~ /(^|\\/)agy\$/ {print \$1}'); do")
-                appendLine("  pcwd=\$(lsof -a -p \"\$p\" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)")
-                appendLine("  if [ \"\$pcwd\" = \"\$TARGET_CWD\" ]; then")
-                appendLine("    resolve_agy_pid \"\$p\" && exit 0")
-                appendLine("  fi")
-                appendLine("done")
-            }
-
-            // 4. Fallback: newest transcript for the known harness
-            if (isAgy) {
-                appendLine("ls -t \"\$HOME/.gemini/antigravity-cli/brain\"/*/.system_generated/logs/transcript_full.jsonl \"\$HOME/.gemini/antigravity-cli/brain\"/*/.system_generated/logs/transcript.jsonl 2>/dev/null | head -n 1")
-            }
-            if (sanitizedCwd.isNotEmpty() && (isClaude || (!isAgy && !isCodex))) {
-                appendLine("ls -t \"\$HOME/.claude/projects/${sanitizedCwd}\"/*.jsonl 2>/dev/null | head -n 1")
-            }
-            if (isCodex) {
-                appendLine("find \"\$HOME/.codex/sessions\" -maxdepth 4 -name \"rollout-*.jsonl\" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -n 1")
-            }
-        }
-
-        val cmd = "/bin/sh -c " + shQuote(innerScript)
+        val innerScript = buildDiscoverTranscriptScript(agent)
+        val cmd = "/bin/sh -c " + shellSingleQuote(innerScript)
         val result = runCatching { ssh.execOneShot(cmd, timeoutMs = 8_000) }.getOrNull() ?: return null
         return result.stdout.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("/") }
     }
@@ -3173,12 +3185,149 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 .replace(Regex("\\s+"), " ")
                 .trim()
 
-        private val PROMPT_LINE_REGEX = Regex("^\\s*[❯›>]\\s*(.*)$")
-        private val HORIZONTAL_RULE_REGEX = Regex("^\\s*[─━═\\-_]{6,}\\s*$")
+        private val PROMPT_LINE_REGEX = Regex("^\\s*(?:[│┃|]\\s*)?[❯›>]\\s*(.*)$")
+        private val HORIZONTAL_RULE_REGEX = Regex("^\\s*[╭╮╰╯├┤┌┐└┘─━═\\-_]{6,}\\s*$")
         private val STATUS_FOOTER_REGEX = Regex(
-            "(shift\\+tab|ctrl\\+[a-z]|esc to interrupt|\\? for shortcuts|\\bctx\\b)",
+            "(shift\\+tab|ctrl\\+[a-z]|alt\\+[a-z]|esc to interrupt|\\? for shortcuts|\\bctx\\b)",
             RegexOption.IGNORE_CASE,
         )
+
+        private val AGY_BRAIN_UUID_REGEX = Regex(
+            "/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/",
+        )
+
+        fun isAgyAgent(agent: AgentItem?): Boolean {
+            if (agent == null) return false
+            val src = agent.agentSource?.lowercase().orEmpty()
+            val title = agent.title.lowercase()
+            return src.contains("antigravity") || src.contains("agy") || title.contains("agy")
+        }
+
+        fun extractAgySessionIdFromPath(path: String?): String? {
+            if (path.isNullOrBlank()) return null
+            return AGY_BRAIN_UUID_REGEX.find(path)?.groupValues?.getOrNull(1)
+        }
+
+        private fun shellSingleQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+
+        /**
+         * Builds the POSIX `/bin/sh` script that resolves an agent pane's structured transcript file.
+         * For Antigravity (`agy`), every candidate UUID is unwrapped through
+         * `<root>/brain/<parent>/.system_generated/subagents/<sid>.json` so a subagent's `SessionStart`
+         * hook can never hijack the parent conversation's Chat view.
+         */
+        fun buildDiscoverTranscriptScript(agent: AgentItem): String {
+            val sid = agent.sessionId?.trim().orEmpty()
+                .ifEmpty { extractAgySessionIdFromPath(agent.transcriptPath).orEmpty() }
+            val cwd = agent.cwd.trim()
+            val src = agent.agentSource?.lowercase().orEmpty()
+            val titleLower = agent.title.lowercase()
+            val isAgy = isAgyAgent(agent)
+            val isClaude = src.contains("claude") || titleLower.contains("claude")
+            val isCodex = src.contains("codex") || titleLower.contains("codex")
+            val pid = agent.foregroundPid ?: 0
+            val sanitizedCwd = if (cwd.isNotEmpty()) cwd.replace(Regex("[^A-Za-z0-9]"), "-") else ""
+
+            return buildString {
+                // Walk up parent pointers if `sid` is a subagent registered in a parent brain's
+                // `.system_generated/subagents/<sid>.json` directory (handles nested subagents up to 4 levels).
+                appendLine("unwrap_agy_subagent() {")
+                appendLine("  cur=\"\$1\"")
+                appendLine("  root=\"\$2\"")
+                appendLine("  [ -z \"\$cur\" ] || [ -z \"\$root\" ] && { printf '%s\\n' \"\$cur\"; return 0; }")
+                appendLine("  depth=0")
+                appendLine("  while [ \"\$depth\" -lt 4 ]; do")
+                appendLine("    parent=\"\"")
+                appendLine("    for subfile in \"\$root/brain\"/*/.system_generated/subagents/\"\$cur\".json; do")
+                appendLine("      if [ -f \"\$subfile\" ]; then")
+                appendLine("        parent=\$(basename \"\$(dirname \"\$(dirname \"\$(dirname \"\$subfile\")\")\")\")")
+                appendLine("        break")
+                appendLine("      fi")
+                appendLine("    done")
+                appendLine("    if [ -z \"\$parent\" ] || [ \"\$parent\" = \"\$cur\" ]; then break; fi")
+                appendLine("    cur=\"\$parent\"")
+                appendLine("    depth=\$((depth + 1))")
+                appendLine("  done")
+                appendLine("  printf '%s\\n' \"\$cur\"")
+                appendLine("}")
+
+                appendLine("check_agy_sid() {")
+                appendLine("  raw_sid=\"\$1\"")
+                appendLine("  base=\"\$2\"")
+                appendLine("  [ -z \"\$raw_sid\" ] && return 1")
+                appendLine("  for root in \"\$base\" \"\$HOME/.gemini/antigravity-cli\" \"\$HOME/.gemini/antigravity\" \"\$HOME\"/.agy*; do")
+                appendLine("    [ -d \"\$root/brain\" ] || continue")
+                appendLine("    resolved_sid=\$(unwrap_agy_subagent \"\$raw_sid\" \"\$root\")")
+                appendLine("    [ -d \"\$root/brain/\$resolved_sid\" ] || continue")
+                appendLine("    for f in transcript_full.jsonl transcript.jsonl; do")
+                appendLine("      p=\"\$root/brain/\$resolved_sid/.system_generated/logs/\$f\"")
+                appendLine("      if [ -f \"\$p\" ]; then printf '%s\\n' \"\$p\"; return 0; fi")
+                appendLine("    done")
+                appendLine("  done")
+                appendLine("  return 1")
+                appendLine("}")
+
+                appendLine("resolve_agy_pid() {")
+                appendLine("  target_pid=\"\$1\"")
+                appendLine("  [ -z \"\$target_pid\" ] || [ \"\$target_pid\" -le 0 ] 2>/dev/null && return 1")
+                appendLine("  lsof_out=\$(lsof -p \"\$target_pid\" 2>/dev/null)")
+                appendLine("  # Prefer active presence lock, then conversations db, then brain dir (and unwrap any subagent)")
+                appendLine("  for kind in presence conversations brain; do")
+                appendLine("    pairs=\$(printf '%s\\n' \"\$lsof_out\" | sed -nE \"s|.* (/[^ ]+)/\${kind}/([0-9a-fA-F-]{36}).*|\\1|\\2|p\")")
+                appendLine("    for pair in \$pairs; do")
+                appendLine("      base=\${pair%%|*}")
+                appendLine("      cand_sid=\${pair#*|}")
+                appendLine("      check_agy_sid \"\$cand_sid\" \"\$base\" && return 0")
+                appendLine("    done")
+                appendLine("  done")
+                appendLine("  return 1")
+                appendLine("}")
+
+                // 1. Direct sessionId lookup (unwraps agy subagents to their root parent conversation)
+                if (sid.isNotEmpty()) {
+                    val qSid = shellSingleQuote(sid)
+                    appendLine("check_agy_sid $qSid '' && exit 0")
+                    if (sanitizedCwd.isNotEmpty()) {
+                        appendLine("p=\"\$HOME/.claude/projects/${sanitizedCwd}/${sid.replace("'", "")}.jsonl\"; [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0")
+                    }
+                    appendLine("for p in \"\$HOME/.claude/projects\"/*/${sid.replace("'", "")}.jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done")
+                    appendLine("c=\$(find \"\$HOME/.codex/sessions\" -maxdepth 4 -name \"*${sid.replace("'", "")}*.jsonl\" 2>/dev/null | head -n 1); [ -n \"\$c\" ] && printf '%s\\n' \"\$c\" && exit 0")
+                }
+
+                // 2. Direct PID inspection (works for both agy and claude --session-id)
+                if (pid > 0) {
+                    appendLine("resolve_agy_pid $pid && exit 0")
+                    appendLine("csid=\$(ps -p $pid -o args= 2>/dev/null | sed -nE 's/.*--session-id[= ]+([0-9a-fA-F-]{36}).*/\\1/p' | head -n 1)")
+                    appendLine("if [ -n \"\$csid\" ]; then for p in \"\$HOME/.claude/projects\"/*/\"\$csid\".jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done; fi")
+                }
+
+                // 3. Match running agy process by working directory -> exact conversation UUID
+                if ((isAgy || (!isClaude && !isCodex)) && cwd.isNotEmpty()) {
+                    val qCwd = shellSingleQuote(cwd)
+                    appendLine("TARGET_CWD=$qCwd")
+                    appendLine("for p in \$(ps -eo pid=,comm= 2>/dev/null | awk '\$2 ~ /(^|\\/)agy\$/ {print \$1}'); do")
+                    appendLine("  pcwd=\$(lsof -a -p \"\$p\" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)")
+                    appendLine("  if [ \"\$pcwd\" = \"\$TARGET_CWD\" ]; then")
+                    appendLine("    resolve_agy_pid \"\$p\" && exit 0")
+                    appendLine("  fi")
+                    appendLine("done")
+                }
+
+                // 4. Fallback: newest top-level transcript for the known harness (unwrapping subagents)
+                if (isAgy) {
+                    appendLine("for cand in \$(ls -t \"\$HOME/.gemini/antigravity-cli/brain\"/*/.system_generated/logs/transcript_full.jsonl \"\$HOME/.gemini/antigravity-cli/brain\"/*/.system_generated/logs/transcript.jsonl 2>/dev/null | head -n 8); do")
+                    appendLine("  cand_sid=\$(basename \"\$(dirname \"\$(dirname \"\$(dirname \"\$cand\")\")\")\")")
+                    appendLine("  check_agy_sid \"\$cand_sid\" \"\$HOME/.gemini/antigravity-cli\" && exit 0")
+                    appendLine("done")
+                }
+                if (sanitizedCwd.isNotEmpty() && (isClaude || (!isAgy && !isCodex))) {
+                    appendLine("ls -t \"\$HOME/.claude/projects/${sanitizedCwd}\"/*.jsonl 2>/dev/null | head -n 1")
+                }
+                if (isCodex) {
+                    appendLine("find \"\$HOME/.codex/sessions\" -maxdepth 4 -name \"rollout-*.jsonl\" -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -n 1")
+                }
+            }
+        }
 
         /**
          * Extracts the current unsubmitted input draft from the bottom prompt box of a live CLI grid.
@@ -3194,14 +3343,19 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             if (nonBlank.isEmpty()) return ""
             val promptIdx = nonBlank.indexOfLast { PROMPT_LINE_REGEX.containsMatchIn(it) }
             if (promptIdx < 0) return ""
-            val firstLine = PROMPT_LINE_REGEX.find(nonBlank[promptIdx])?.groupValues?.getOrNull(1).orEmpty().trim()
+            val firstLine = PROMPT_LINE_REGEX.find(nonBlank[promptIdx])
+                ?.groupValues?.getOrNull(1).orEmpty()
+                .trimEnd()
+                .trimEnd('│', '┃', '|')
+                .trim()
             val parts = mutableListOf<String>()
             if (firstLine.isNotEmpty()) parts.add(firstLine)
             for (i in (promptIdx + 1) until nonBlank.size) {
                 val line = nonBlank[i].trim()
                 if (HORIZONTAL_RULE_REGEX.matches(line) || STATUS_FOOTER_REGEX.containsMatchIn(line)) break
                 if (PROMPT_LINE_REGEX.containsMatchIn(line)) break
-                parts.add(line)
+                val stripped = line.trimStart('│', '┃', '|').trimEnd('│', '┃', '|').trim()
+                if (stripped.isNotEmpty()) parts.add(stripped)
             }
             return parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
         }
