@@ -86,6 +86,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -999,6 +1000,7 @@ private fun PendingEchoRow(
     onForceSend: () -> Unit = {},
     onDismiss: () -> Unit = {},
 ) {
+    val context = LocalContext.current
     val bubbleShape = RoundedCornerShape(
         topStart = 18.dp,
         topEnd = 18.dp,
@@ -1052,8 +1054,11 @@ private fun PendingEchoRow(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     SelectionContainer {
+                        val echoAnnotated = remember(echo.text) {
+                            linkifyPlainText(echo.text) { url -> openUrlInBrowser(context, url) }
+                        }
                         Text(
-                            text = echo.text,
+                            text = echoAnnotated,
                             style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                             color = ChatVisualPalette.TextPrimary.copy(alpha = 0.92f),
                         )
@@ -1142,6 +1147,7 @@ private fun UserPromptRow(
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
 ) {
+    val context = LocalContext.current
     val bubbleShape = RoundedCornerShape(
         topStart = 18.dp,
         topEnd = 18.dp,
@@ -1177,9 +1183,12 @@ private fun UserPromptRow(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (item.text.isNotBlank()) {
+                        val userAnnotated = remember(item.text) {
+                            linkifyPlainText(item.text) { url -> openUrlInBrowser(context, url) }
+                        }
                         SelectionContainer {
                             Text(
-                                text = item.text,
+                                text = userAnnotated,
                                 style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                                 color = ChatVisualPalette.TextPrimary,
                                 softWrap = true,
@@ -1220,6 +1229,7 @@ private fun AssistantOutputRow(
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
 ) {
+    val context = LocalContext.current
     val fullCopyText = remember(item.text, item.questions) {
         buildList {
             if (item.text.isNotBlank()) add(item.text)
@@ -1239,43 +1249,47 @@ private fun AssistantOutputRow(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        SelectionContainer {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (item.text.isNotBlank()) {
-                    MarkdownBlocks(text = item.text)
-                }
-                if (item.interactiveQuestions.isEmpty()) {
-                    item.questions.forEach { q ->
-                        Surface(
-                            color = ChatVisualPalette.ApprovalCardBackground,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, ChatVisualPalette.ApprovalCardBorder),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(3.dp)
-                                        .height(18.dp)
-                                        .clip(RoundedCornerShape(2.dp))
-                                        .background(ChatVisualPalette.AmberInk),
+        if (item.text.isNotBlank()) {
+            MarkdownBlocks(
+                text = item.text,
+                onOpenUrl = { url -> openUrlInBrowser(context, url) },
+            )
+        }
+        if (item.interactiveQuestions.isEmpty()) {
+            item.questions.forEach { q ->
+                Surface(
+                    color = ChatVisualPalette.ApprovalCardBackground,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ChatVisualPalette.ApprovalCardBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(18.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(ChatVisualPalette.AmberInk),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "QUESTION",
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                color = ChatVisualPalette.AmberInk,
+                            )
+                            val questionAnnotated = remember(q) {
+                                linkifyPlainText(q) { url -> openUrlInBrowser(context, url) }
+                            }
+                            SelectionContainer {
+                                Text(
+                                    text = questionAnnotated,
+                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                    color = ChatVisualPalette.TextPrimary,
+                                    softWrap = true,
                                 )
-                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    Text(
-                                        text = "QUESTION",
-                                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
-                                        color = ChatVisualPalette.AmberInk,
-                                    )
-                                    Text(
-                                        text = q,
-                                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                                        color = ChatVisualPalette.TextPrimary,
-                                        softWrap = true,
-                                    )
-                                }
                             }
                         }
                     }
@@ -1501,6 +1515,7 @@ private fun ToolActivityLine(
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
 ) {
+    val context = LocalContext.current
     var showDetail by remember(entry) { mutableStateOf(false) }
     val hasExpandableDetail = !entry.detail.isNullOrBlank()
     val copyPayload = entry.detail?.takeIf { it.isNotBlank() } ?: entry.summary
@@ -1524,8 +1539,11 @@ private fun ToolActivityLine(
                 color = if (entry.isResult) ChatVisualPalette.DimInk else ChatVisualPalette.EmeraldPillInk,
             )
             SelectionContainer(modifier = Modifier.weight(1f)) {
+                val summaryAnnotated = remember(entry.summary) {
+                    linkifyPlainText(entry.summary) { url -> openUrlInBrowser(context, url) }
+                }
                 Text(
-                    text = entry.summary,
+                    text = summaryAnnotated,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = if (entry.isResult) ChatVisualPalette.MutedInk else ChatVisualPalette.TextPrimary,
                     maxLines = if (showDetail) Int.MAX_VALUE else 3,
@@ -1553,9 +1571,12 @@ private fun ToolActivityLine(
             )
         }
         if (showDetail && !entry.detail.isNullOrBlank()) {
+            val detailAnnotated = remember(entry.detail) {
+                linkifyPlainText(entry.detail.take(4000)) { url -> openUrlInBrowser(context, url) }
+            }
             SelectionContainer {
                 Text(
-                    text = entry.detail.take(4000),
+                    text = detailAnnotated,
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
                         lineHeight = 16.sp,
@@ -1628,10 +1649,11 @@ private fun parseFencedBlocks(input: String): List<TextSegment> {
 }
 
 private val INLINE_MD_TOKEN = Regex(
-    """(`[^`\n]+`|(?<![!\\])\[[^\]\n]*\]\(https?://[^\s\n)]+(?:\([^\s\n)]*\)[^\s\n)]*)*\)|<https?://[^\s<>"]+>|https?://[^\s<>"]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""",
+    """(`[^`\n]+`|(?<![!\\])\[[^\]\n]*\]\((?:<https?://[^\s\n<>"]+>|https?://[^\s\n)]+(?:\([^\s\n)]*\)[^\s\n)]*)*)\)|<https?://[^\s<>"]+>|https?://[^\s<>"]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""",
 )
-private val MD_LINK_REGEX = Regex("""^\[([^\]\n]*)\]\((https?://.+)\)$""")
-private val CHAT_TRAILING_URL_PUNCT = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '>')
+private val MD_LINK_REGEX = Regex("""^\[([^\]\n]*)\]\(<?(https?://[^>]+)>?\)$""")
+private val BARE_URL_REGEX = Regex("""https?://[^\s<>"]+""")
+private val CHAT_TRAILING_URL_PUNCT = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '>', '`')
 
 /**
  * Rewrites empty-label Markdown web links (`[](https://...)` or `[  ](https://...)`) to
@@ -1758,8 +1780,31 @@ private fun trimBareUrlTrailingPunct(raw: String): Pair<String, String> {
     return url to raw.substring(url.length)
 }
 
-internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedString {
-    val normalized = normalizeEmptyWebLinks(text)
+private fun openUrlInBrowser(context: Context, url: String) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }
+}
+
+private fun makeUrlLinkAnnotation(
+    url: String,
+    styles: TextLinkStyles,
+    onOpenUrl: ((String) -> Unit)?,
+): LinkAnnotation.Url = LinkAnnotation.Url(
+    url = url,
+    styles = styles,
+    linkInteractionListener = onOpenUrl?.let { handler ->
+        LinkInteractionListener { handler(url) }
+    },
+)
+
+internal fun linkifyPlainText(
+    text: String,
+    onOpenUrl: ((String) -> Unit)? = null,
+): AnnotatedString = buildAnnotatedString {
     val linkStyles = TextLinkStyles(
         style = SpanStyle(
             color = ChatVisualPalette.Emerald,
@@ -1767,85 +1812,239 @@ internal fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotated
         ),
     )
     var cursor = 0
-    for (match in INLINE_MD_TOKEN.findAll(normalized)) {
+    for (match in BARE_URL_REGEX.findAll(text)) {
         if (match.range.first > cursor) {
-            append(normalized.substring(cursor, match.range.first))
+            append(text.substring(cursor, match.range.first))
+        }
+        val raw = match.value
+        val (url, trailing) = trimBareUrlTrailingPunct(raw)
+        if (url.length > "https://".length) {
+            withLink(makeUrlLinkAnnotation(url, linkStyles, onOpenUrl)) {
+                append(url)
+            }
+            if (trailing.isNotEmpty()) append(trailing)
+        } else {
+            append(raw)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < text.length) {
+        append(text.substring(cursor))
+    }
+}
+
+internal fun linkifyAnnotatedString(
+    base: AnnotatedString,
+    onOpenUrl: ((String) -> Unit)? = null,
+): AnnotatedString {
+    val rawText = base.text
+    if (!rawText.contains("http://", ignoreCase = true) && !rawText.contains("https://", ignoreCase = true)) {
+        return base
+    }
+    val linkStyles = TextLinkStyles(
+        style = SpanStyle(
+            color = ChatVisualPalette.Emerald,
+            textDecoration = TextDecoration.Underline,
+        ),
+    )
+    return buildAnnotatedString {
+        append(base)
+        for (match in BARE_URL_REGEX.findAll(rawText)) {
+            val (url, _) = trimBareUrlTrailingPunct(match.value)
+            if (url.length > "https://".length) {
+                val start = match.range.first
+                val end = (start + url.length).coerceAtMost(rawText.length)
+                if (end > start) {
+                    addLink(
+                        url = makeUrlLinkAnnotation(url, linkStyles, onOpenUrl),
+                        start = start,
+                        end = end,
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun parseInlineMarkdown(
+    text: String,
+    onOpenUrl: ((String) -> Unit)? = null,
+): AnnotatedString = buildAnnotatedString {
+    val normalized = normalizeEmptyWebLinks(text)
+    val linkStyles = TextLinkStyles(
+        style = SpanStyle(
+            color = ChatVisualPalette.Emerald,
+            textDecoration = TextDecoration.Underline,
+        ),
+    )
+    val codeLinkStyles = TextLinkStyles(
+        style = SpanStyle(
+            fontFamily = FontFamily.Monospace,
+            background = ChatVisualPalette.InlineCodeBackground,
+            color = ChatVisualPalette.Emerald,
+            fontSize = 13.sp,
+            textDecoration = TextDecoration.Underline,
+        ),
+    )
+    appendInlineMarkdownTokens(
+        source = normalized,
+        linkStyles = linkStyles,
+        codeLinkStyles = codeLinkStyles,
+        onOpenUrl = onOpenUrl,
+        baseSpanStyle = null,
+    )
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdownTokens(
+    source: String,
+    linkStyles: TextLinkStyles,
+    codeLinkStyles: TextLinkStyles,
+    onOpenUrl: ((String) -> Unit)?,
+    baseSpanStyle: SpanStyle?,
+) {
+    var cursor = 0
+    for (match in INLINE_MD_TOKEN.findAll(source)) {
+        if (match.range.first > cursor) {
+            val plainStart = length
+            append(source.substring(cursor, match.range.first))
+            if (baseSpanStyle != null) addStyle(baseSpanStyle, plainStart, length)
         }
         val token = match.value
         val start = length
         when {
             token.startsWith("`") && token.endsWith("`") && token.length >= 2 -> {
-                append(token.substring(1, token.length - 1))
-                addStyle(
-                    SpanStyle(
-                        fontFamily = FontFamily.Monospace,
-                        background = ChatVisualPalette.InlineCodeBackground,
-                        color = ChatVisualPalette.InlineCodeInk,
-                        fontSize = 13.sp,
-                    ),
-                    start,
-                    length,
-                )
+                val inner = token.substring(1, token.length - 1)
+                val trimmedInner = inner.trim()
+                val (candidateUrl, trailing) = if (
+                    trimmedInner.startsWith("http://", ignoreCase = true) ||
+                    trimmedInner.startsWith("https://", ignoreCase = true)
+                ) {
+                    trimBareUrlTrailingPunct(trimmedInner)
+                } else {
+                    "" to ""
+                }
+                if (candidateUrl.length > "https://".length && trailing.isEmpty() && !candidateUrl.any { it.isWhitespace() }) {
+                    withLink(makeUrlLinkAnnotation(candidateUrl, codeLinkStyles, onOpenUrl)) {
+                        append(inner)
+                    }
+                } else {
+                    append(inner)
+                    addStyle(
+                        SpanStyle(
+                            fontFamily = FontFamily.Monospace,
+                            background = ChatVisualPalette.InlineCodeBackground,
+                            color = ChatVisualPalette.InlineCodeInk,
+                            fontSize = 13.sp,
+                        ),
+                        start,
+                        length,
+                    )
+                    // Linkify any embedded URLs inside inline code spans (e.g., `curl https://...`)
+                    for (urlMatch in BARE_URL_REGEX.findAll(inner)) {
+                        val (url, _) = trimBareUrlTrailingPunct(urlMatch.value)
+                        if (url.length > "https://".length) {
+                            val uStart = start + urlMatch.range.first
+                            val uEnd = (uStart + url.length).coerceAtMost(length)
+                            if (uEnd > uStart) {
+                                addLink(
+                                    url = makeUrlLinkAnnotation(url, codeLinkStyles, onOpenUrl),
+                                    start = uStart,
+                                    end = uEnd,
+                                )
+                            }
+                        }
+                    }
+                }
             }
             token.startsWith("[") && token.endsWith(")") -> {
                 val linkMatch = MD_LINK_REGEX.matchEntire(token)
                 if (linkMatch != null) {
                     val label = linkMatch.groupValues[1].trim()
-                    val url = linkMatch.groupValues[2]
-                    withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                    val url = linkMatch.groupValues[2].trim()
+                    val effectiveLinkStyles = if (baseSpanStyle != null) {
+                        TextLinkStyles(style = baseSpanStyle.merge(linkStyles.style))
+                    } else {
+                        linkStyles
+                    }
+                    withLink(makeUrlLinkAnnotation(url, effectiveLinkStyles, onOpenUrl)) {
                         append(label.ifEmpty { url })
                     }
                 } else {
                     append(token)
+                    if (baseSpanStyle != null) addStyle(baseSpanStyle, start, length)
                 }
             }
             token.startsWith("<") && token.endsWith(">") -> {
                 val url = token.substring(1, token.length - 1)
-                withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                withLink(makeUrlLinkAnnotation(url, linkStyles, onOpenUrl)) {
                     append(url)
                 }
             }
             token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
                 val (url, trailing) = trimBareUrlTrailingPunct(token)
                 if (url.length > "https://".length) {
-                    withLink(LinkAnnotation.Url(url = url, styles = linkStyles)) {
+                    val effectiveLinkStyles = if (baseSpanStyle != null) {
+                        TextLinkStyles(style = baseSpanStyle.merge(linkStyles.style))
+                    } else {
+                        linkStyles
+                    }
+                    withLink(makeUrlLinkAnnotation(url, effectiveLinkStyles, onOpenUrl)) {
                         append(url)
                     }
-                    if (trailing.isNotEmpty()) append(trailing)
+                    if (trailing.isNotEmpty()) {
+                        val trailStart = length
+                        append(trailing)
+                        if (baseSpanStyle != null) addStyle(baseSpanStyle, trailStart, length)
+                    }
                 } else {
                     append(token)
+                    if (baseSpanStyle != null) addStyle(baseSpanStyle, start, length)
                 }
             }
             token.startsWith("**") && token.endsWith("**") && token.length >= 4 -> {
-                append(token.substring(2, token.length - 2))
-                addStyle(
-                    SpanStyle(
-                        fontWeight = FontWeight.SemiBold,
-                        color = ChatVisualPalette.TextPrimary,
-                    ),
-                    start,
-                    length,
+                val boldStyle = SpanStyle(
+                    fontWeight = FontWeight.SemiBold,
+                    color = ChatVisualPalette.TextPrimary,
+                )
+                val mergedStyle = baseSpanStyle?.merge(boldStyle) ?: boldStyle
+                appendInlineMarkdownTokens(
+                    source = token.substring(2, token.length - 2),
+                    linkStyles = linkStyles,
+                    codeLinkStyles = codeLinkStyles,
+                    onOpenUrl = onOpenUrl,
+                    baseSpanStyle = mergedStyle,
                 )
             }
             token.startsWith("*") && token.endsWith("*") && token.length >= 2 -> {
-                append(token.substring(1, token.length - 1))
-                addStyle(
-                    SpanStyle(fontStyle = FontStyle.Italic),
-                    start,
-                    length,
+                val italicStyle = SpanStyle(fontStyle = FontStyle.Italic)
+                val mergedStyle = baseSpanStyle?.merge(italicStyle) ?: italicStyle
+                appendInlineMarkdownTokens(
+                    source = token.substring(1, token.length - 1),
+                    linkStyles = linkStyles,
+                    codeLinkStyles = codeLinkStyles,
+                    onOpenUrl = onOpenUrl,
+                    baseSpanStyle = mergedStyle,
                 )
             }
-            else -> append(token)
+            else -> {
+                append(token)
+                if (baseSpanStyle != null) addStyle(baseSpanStyle, start, length)
+            }
         }
         cursor = match.range.last + 1
     }
-    if (cursor < normalized.length) {
-        append(normalized.substring(cursor))
+    if (cursor < source.length) {
+        val tailStart = length
+        append(source.substring(cursor))
+        if (baseSpanStyle != null) addStyle(baseSpanStyle, tailStart, length)
     }
 }
 
 @Composable
-private fun MarkdownBlocks(text: String) {
+private fun MarkdownBlocks(
+    text: String,
+    onOpenUrl: ((String) -> Unit)? = null,
+) {
     val segments = remember(text) { parseFencedBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         segments.forEach { seg ->
@@ -1879,20 +2078,26 @@ private fun MarkdownBlocks(text: String) {
                             }
                         }
                         HorizontalDivider(color = ChatVisualPalette.CodeBorder)
-                        Text(
-                            text = remember(seg.content, seg.lang) {
-                                SyntaxHighlighter.highlight(seg.content, seg.lang)
-                            },
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                lineHeight = 18.sp,
-                            ),
-                            color = ChatVisualPalette.TextPrimary,
-                            softWrap = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        )
+                        val highlightedCode = remember(seg.content, seg.lang) {
+                            linkifyAnnotatedString(
+                                base = SyntaxHighlighter.highlight(seg.content, seg.lang),
+                                onOpenUrl = onOpenUrl,
+                            )
+                        }
+                        SelectionContainer {
+                            Text(
+                                text = highlightedCode,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    lineHeight = 18.sp,
+                                ),
+                                color = ChatVisualPalette.TextPrimary,
+                                softWrap = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
             } else if (seg.content.isNotBlank()) {
@@ -1902,41 +2107,58 @@ private fun MarkdownBlocks(text: String) {
                         val trimmed = rawLine.trimStart()
                         when {
                             trimmed.isEmpty() -> Spacer(Modifier.height(4.dp))
-                            trimmed.startsWith("### ") -> Text(
-                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("### ")) },
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = KevinColors.TextPrimary,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                            trimmed.startsWith("## ") -> Text(
-                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("## ")) },
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = KevinColors.TextPrimary,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
-                            trimmed.startsWith("# ") -> Text(
-                                text = remember(trimmed) { parseInlineMarkdown(trimmed.removePrefix("# ")) },
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = KevinColors.TextPrimary,
-                                modifier = Modifier.padding(top = 6.dp),
-                            )
+                            trimmed.startsWith("### ") -> SelectionContainer {
+                                Text(
+                                    text = remember(trimmed) {
+                                        parseInlineMarkdown(trimmed.removePrefix("### "), onOpenUrl)
+                                    },
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = KevinColors.TextPrimary,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                            }
+                            trimmed.startsWith("## ") -> SelectionContainer {
+                                Text(
+                                    text = remember(trimmed) {
+                                        parseInlineMarkdown(trimmed.removePrefix("## "), onOpenUrl)
+                                    },
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = KevinColors.TextPrimary,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                            trimmed.startsWith("# ") -> SelectionContainer {
+                                Text(
+                                    text = remember(trimmed) {
+                                        parseInlineMarkdown(trimmed.removePrefix("# "), onOpenUrl)
+                                    },
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = KevinColors.TextPrimary,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
                             trimmed.startsWith("- ") || trimmed.startsWith("* ") -> Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(start = 4.dp),
                             ) {
                                 Text("•", color = KevinColors.TextSecondary, style = MaterialTheme.typography.bodyMedium)
+                                SelectionContainer(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = remember(trimmed) {
+                                            parseInlineMarkdown(trimmed.drop(2), onOpenUrl)
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
+                                        color = KevinColors.TextPrimary,
+                                    )
+                                }
+                            }
+                            else -> SelectionContainer {
                                 Text(
-                                    text = remember(trimmed) { parseInlineMarkdown(trimmed.drop(2)) },
+                                    text = remember(rawLine) { parseInlineMarkdown(rawLine, onOpenUrl) },
                                     style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                                     color = KevinColors.TextPrimary,
-                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            else -> Text(
-                                text = remember(rawLine) { parseInlineMarkdown(rawLine) },
-                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                                color = KevinColors.TextPrimary,
-                            )
                         }
                     }
                 }

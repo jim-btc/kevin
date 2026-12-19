@@ -1,9 +1,14 @@
 package dev.kevin.android
 
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.buildAnnotatedString
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.CmuxSpan
+import dev.kevin.android.ui.linkifyAnnotatedString
+import dev.kevin.android.ui.linkifyPlainText
+import dev.kevin.android.ui.parseInlineMarkdown
 import dev.kevin.android.viewmodel.KevinViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -152,5 +157,36 @@ class V061AgyTranscriptAndForceSendTest {
                 "I love the 5 episode thing but they really do need to follow an arc",
             ),
         )
+    }
+
+    @Test
+    fun chatMarkdownAndPlainTextLinkifyBackticksBoldItalicAndCodeBlocks() {
+        val opened = mutableListOf<String>()
+        val md = parseInlineMarkdown(
+            text = "Open `https://backtick.example/a`, **[Bold Link](https://bold.example/b)**, *https://italic.example/c*, and [Angle](<https://angle.example/d>).",
+            onOpenUrl = { opened.add(it) },
+        )
+        val links = md.getLinkAnnotations(0, md.length).mapNotNull { it.item as? LinkAnnotation.Url }
+        assertEquals(
+            listOf(
+                "https://backtick.example/a",
+                "https://bold.example/b",
+                "https://italic.example/c",
+                "https://angle.example/d",
+            ),
+            links.map { it.url },
+        )
+        links.forEach { link -> link.linkInteractionListener?.onClick(link) }
+        assertEquals(links.map { it.url }, opened)
+
+        val plain = linkifyPlainText("Check http://localhost:3000/app and https://docs.example.com/guide).")
+        val plainUrls = plain.getLinkAnnotations(0, plain.length)
+            .mapNotNull { (it.item as? LinkAnnotation.Url)?.url }
+        assertEquals(listOf("http://localhost:3000/app", "https://docs.example.com/guide"), plainUrls)
+
+        val codeBlock = linkifyAnnotatedString(buildAnnotatedString { append("curl -s https://api.example.com/v1/status") })
+        val codeUrls = codeBlock.getLinkAnnotations(0, codeBlock.length)
+            .mapNotNull { (it.item as? LinkAnnotation.Url)?.url }
+        assertEquals(listOf("https://api.example.com/v1/status"), codeUrls)
     }
 }
