@@ -158,8 +158,9 @@ struct CoordinatorHandleRegistry: Equatable, Sendable {
         let liveIDs = Set(agents.values.map(\.agentID))
         let saved = savedAgentIDs.filter { !liveIDs.contains($0) }
         var scored: [CoordinatorTargetCandidate] = []
+        let hostNamesByID = Dictionary(hosts.values.map { ($0.id, $0.hostName) }, uniquingKeysWith: { first, _ in first })
         for id in saved.sorted(by: Self.savedSort) {
-            let hostName = hosts.values.first(where: { $0.id == id.hostID })?.hostName ?? "that Host"
+            let hostName = hostNamesByID[id.hostID] ?? "that Host"
             let paneTokens = Self.searchTokens(id.paneID)
             let hostTokens = Self.searchTokens(hostName)
             var score = 0
@@ -329,6 +330,54 @@ enum CoordinatorTargetResolution: Equatable, Sendable {
     case notFound
 }
 
+/// Sticky per-conversation handle table so `a1`, `host1`, and `ws1` never
+/// silently shift to a different session when another session opens, closes,
+/// or reorders between turns. Retired handles are never reassigned.
+final class CoordinatorHandleTable {
+    private var nextHostIndex = 0
+    private var nextWorkspaceIndex = 0
+    private var nextAgentIndex = 0
+    private var hostHandles: [Host.ID: String] = [:]
+    private var workspaceHandles: [String: String] = [:]
+    private var agentHandles: [String: String] = [:]
+
+    func reset() {
+        nextHostIndex = 0
+        nextWorkspaceIndex = 0
+        nextAgentIndex = 0
+        hostHandles.removeAll()
+        workspaceHandles.removeAll()
+        agentHandles.removeAll()
+    }
+
+    func handle(for hostID: Host.ID) -> String {
+        if let existing = hostHandles[hostID] { return existing }
+        nextHostIndex += 1
+        let allocated = "host\(nextHostIndex)"
+        hostHandles[hostID] = allocated
+        return allocated
+    }
+
+    func handle(forWorkspaceID workspaceID: String, hostID: Host.ID) -> String {
+        let key = "\(hostID.uuidString)::\(workspaceID)"
+        if let existing = workspaceHandles[key] { return existing }
+        nextWorkspaceIndex += 1
+        let allocated = "ws\(nextWorkspaceIndex)"
+        workspaceHandles[key] = allocated
+        return allocated
+    }
+
+    func handle(for agent: ConsoleAgent) -> String {
+        let sessionTag = agent.agent.agentSession.map { "\($0.agent):\($0.kind.rawValue):\($0.value)" } ?? ""
+        let key = "\(agent.id.hostID.uuidString)::\(agent.id.paneID)::\(sessionTag)"
+        if let existing = agentHandles[key] { return existing }
+        nextAgentIndex += 1
+        let allocated = "a\(nextAgentIndex)"
+        agentHandles[key] = allocated
+        return allocated
+    }
+}
+
 /// Zero-injection structural snapshot. Every line is derived from Swift
 /// ordinals, mapped harness kinds, status enums, and the user-entered Host
 /// name. Remote workspace ids, agent titles, kinds, and summaries never enter
@@ -338,7 +387,10 @@ struct CoordinatorWorldSnapshot: Equatable, Sendable {
     let registry: CoordinatorHandleRegistry
 
     @MainActor
-    static func build(from bridge: CoordinatorConsoleBridge) -> CoordinatorWorldSnapshot {
+    static func build(
+        from bridge: CoordinatorConsoleBridge,
+        handleTable: CoordinatorHandleTable? = nil
+    ) -> CoordinatorWorldSnapshot {
         var registry = CoordinatorHandleRegistry()
         var hostLines: [(handle: String, lines: [String])] = []
         var agentsByHostHandle: [String: [String]] = [:]
@@ -349,7 +401,7 @@ struct CoordinatorWorldSnapshot: Equatable, Sendable {
         var hostCounter = 0
         for host in bridge.hosts {
             hostCounter += 1
-            let handle = "host\(hostCounter)"
+            let handle = handleTable?.handle(for: host.id) ?? "host\(hostCounter)"
             let connected = bridge.connectedHostIDs.contains(host.id)
             let hostName = sanitizedLine(host.hostName)
             let entry = CoordinatorHandleRegistry.HostEntry(
@@ -374,7 +426,7 @@ struct CoordinatorWorldSnapshot: Equatable, Sendable {
             guard let hostHandle = hostHandlesByID[host.id] else { continue }
             for workspace in bridge.workspacesByHost[host.id] ?? [] {
                 workspaceCounter += 1
-                let handle = "ws\(workspaceCounter)"
+                let handle = handleTable?.handle(forWorkspaceID: workspace.id, hostID: host.id) ?? "ws\(workspaceCounter)"
                 let entry = CoordinatorHandleRegistry.WorkspaceEntry(
                     handle: handle,
                     hostID: host.id,
@@ -390,7 +442,7 @@ struct CoordinatorWorldSnapshot: Equatable, Sendable {
                 let hostEntry = registry.hosts[hostHandle]
             else { continue }
             agentCounter += 1
-            let handle = "a\(agentCounter)"
+            let handle = handleTable?.handle(for: agent) ?? "a\(agentCounter)"
             let mappedKind = mappedAgentKind(for: agent.agent.kind)
             let ordinal = (kindCounts[mappedKind] ?? 0) + 1
             kindCounts[mappedKind] = ordinal
@@ -574,71 +626,67 @@ struct CoordinatorWorldSnapshot: Equatable, Sendable {
 /// Strips lightweight credential shapes from text that leaves the device for
 /// an external model endpoint.
 enum CoordinatorSecretRedactor {
-    static func redact(_ text: String) -> String {
-        guard !text.isEmpty else { return text }
+    private struct CompiledRule {
+        let regex: NSRegularExpression
+        let escapedTemplate: String
+    }
+
+    private static let compiledRules: [CompiledRule] = {
         let patterns: [(pattern: String, replacement: String, options: NSRegularExpression.Options)] = [
             (
                 "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
                 "[redacted private key]",
                 [.dotMatchesLineSeparators]
             ),
-            (
-                "(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]+",
-                "Bearer [redacted]",
-                []
-            ),
-            (
-                "\\bsk-[A-Za-z0-9_-]{8,}\\b",
-                "[redacted]",
-                []
-            ),
-            (
-                "\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}\\b",
-                "[redacted]",
-                []
-            ),
-            (
-                "\\bAKIA[0-9A-Z]{16}\\b",
-                "[redacted]",
-                []
-            ),
-            (
-                "\\bASIA[0-9A-Z]{16}\\b",
-                "[redacted]",
-                []
-            ),
-            (
-                "(?i)\\bX-Heeler-Tunnel-Token\\s*[:=]\\s*[^\\s]+",
-                "X-Heeler-Tunnel-Token: [redacted]",
-                []
-            ),
-            (
-                "(?i)\\bx-api-key\\s*[:=]\\s*[^\\s]+",
-                "x-api-key: [redacted]",
-                []
-            ),
-            (
-                "(?i)\\bAuthorization\\s*:\\s*Basic\\s+[A-Za-z0-9+/=]+",
-                "Authorization: Basic [redacted]",
-                []
-            ),
-            (
-                "\\bgithub_pat_[A-Za-z0-9_]{8,}\\b",
-                "[redacted]",
-                []
-            ),
+            ("(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", []),
+            ("\\bsk-[A-Za-z0-9_-]{8,}\\b", "[redacted]", []),
+            ("\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{8,}\\b", "[redacted]", []),
+            ("\\bAKIA[0-9A-Z]{16}\\b", "[redacted]", []),
+            ("\\bASIA[0-9A-Z]{16}\\b", "[redacted]", []),
+            ("(?i)\\bX-Heeler-Tunnel-Token\\s*[:=]\\s*[^\\s]+", "X-Heeler-Tunnel-Token: [redacted]", []),
+            ("(?i)\\bx-api-key\\s*[:=]\\s*[^\\s]+", "x-api-key: [redacted]", []),
+            ("(?i)\\bAuthorization\\s*:\\s*Basic\\s+[A-Za-z0-9+/=]+", "Authorization: Basic [redacted]", []),
+            ("\\bgithub_pat_[A-Za-z0-9_]{8,}\\b", "[redacted]", []),
         ]
-        var result = text
-        for entry in patterns {
+        return patterns.compactMap { entry in
             guard let regex = try? NSRegularExpression(pattern: entry.pattern, options: entry.options) else {
-                continue
+                return nil
             }
+            return CompiledRule(
+                regex: regex,
+                escapedTemplate: NSRegularExpression.escapedTemplate(for: entry.replacement))
+        }
+    }()
+
+    /// Cheap literal pre-scan so ordinary prose skips all 10 regex passes completely.
+    private static func mightContainSecret(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("sk-")
+            || lower.contains("ghp_")
+            || lower.contains("gho_")
+            || lower.contains("ghu_")
+            || lower.contains("ghs_")
+            || lower.contains("ghr_")
+            || lower.contains("github_pat_")
+            || lower.contains("akia")
+            || lower.contains("asia")
+            || lower.contains("bearer")
+            || lower.contains("private key")
+            || lower.contains("x-heeler-tunnel-token")
+            || lower.contains("x-api-key")
+            || lower.contains("authorization")
+    }
+
+    static func redact(_ text: String) -> String {
+        guard !text.isEmpty, mightContainSecret(text) else { return text }
+        var result = text
+        for rule in compiledRules {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(
+            result = rule.regex.stringByReplacingMatches(
                 in: result,
                 options: [],
                 range: range,
-                withTemplate: NSRegularExpression.escapedTemplate(for: entry.replacement))
+                withTemplate: rule.escapedTemplate)
         }
         return result
     }

@@ -80,20 +80,21 @@ final class CmuxPaneAttach {
     private let writeTyped: @MainActor (Input) async throws -> CmuxReply?
     private let input: TerminalAttachInputQueue
     private let tally: TerminalInputTally
-    private var encoder = CmuxGridEncoder()
+    private var lastModes: Set<CmuxGrid.Mode> = []
+    private var lastActiveScreen: CmuxGrid.Screen?
+    private var hasEmittedInitialModeState = false
     private var pendingGrid: CmuxGrid?
     private var lastGrid: CmuxGrid?
     var onGridReceived: (@MainActor (CmuxGrid) -> Void)?
+    var onFullRepaint: (@MainActor () -> Void)?
     var currentGrid: CmuxGrid? { lastGrid }
     /// The screen the renderer last read, and the pane row at its top.
     private var shown: (grid: CmuxGrid, top: Int)?
     /// Predicted echo, where the Host fences typed input and a locator reads the program's editor.
     private var prediction: CmuxPrediction?
-    /// Whether the last paint carried a guess, so what is on screen is not what `lastGrid` says.
+    /// Whether the last frame carried a prediction guess.
     private var paintedGuess = false
-    private var paintNumber = 0
-    /// What the last paint that carried or dropped a guess says, until the store has fed its bytes.
-    private var paintMark: String?
+    private var pendingFullRepaintCallback = false
     private var reader: CheckedContinuation<Void, Never>?
     private var readID: UUID?
     private let reports = AsyncStream<TerminalSizeReport>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -108,6 +109,9 @@ final class CmuxPaneAttach {
     private var holdsSize = false
     private var asked: TerminalSizeReport.Grid?
     private var settling: Task<Void, Never>?
+    private var autoResyncTask: Task<Void, Never>?
+    private var autoResyncedForSize: TerminalSizeReport.Grid?
+    var autoResyncDelay: Duration = .milliseconds(350)
     private var convergenceRetries = 0
     private static let maxConvergenceRetries = 8
     private var openingOutcome: TerminalSizeTake?
@@ -137,6 +141,7 @@ final class CmuxPaneAttach {
          scroll: (@MainActor (Input, _ withdrawal: CmuxCancellation) async throws -> CmuxReply?)? = nil,
          typedWrite: (@MainActor (Input) async throws -> CmuxReply?)? = nil,
          predictionLocator: PredictionEngine.Locator? = nil,
+         predictionProgram: (@MainActor () -> ChatProgram?)? = nil,
          isPredictable: @escaping @MainActor () -> Bool = { true },
          lastHeard: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
          linkStaleAfter: Duration = .seconds(7),
@@ -169,6 +174,7 @@ final class CmuxPaneAttach {
         self.release = release
         prediction = predictionLocator.map { locate in
             CmuxPrediction(locate: locate, now: now, isReadable: isPredictable,
+                program: predictionProgram,
                 heardAt: lastHeard, staleAfter: linkStaleAfter, expiryFloor: predictionExpiryFloor,
                 repaint: { [weak self] in self?.repaint() })
         }
@@ -226,9 +232,39 @@ final class CmuxPaneAttach {
               size?.columns == local.columns, size?.rows == local.rows, viewport.count == local.rows,
               (0..<min(local.columns, shown.grid.columns)).contains(column), (0..<local.rows).contains(row),
               row + shown.top < shown.grid.rows,
-              encoder.matchesViewport(viewport)
+              Self.matchesViewport(shown.grid, top: shown.top, size: local, viewport: viewport)
         else { return nil }
         return MouseTarget(grid: shown.grid, size: local, column: column, row: row + shown.top, acceptedInput: tally.count, epoch: inputEpoch)
+    }
+
+    /// Direct-mode mouse target validated directly against `lastGrid` without
+    /// requiring a Ghostty viewport readback.
+    func directMouseTarget(column: Int, row: Int, size local: CmuxGrid.Size) -> MouseTarget? {
+        guard !closed, !paneHasPendingInput(), let grid = lastGrid, grid.showsLiveRows,
+              grid.tracksMouse,
+              size?.columns == local.columns, size?.rows == local.rows
+        else { return nil }
+        let top = CmuxGrid.firstRow(gridRows: grid.rows, localRows: local.rows, cursorRow: grid.cursor?.row)
+        guard (0..<min(local.columns, grid.columns)).contains(column),
+              (0..<local.rows).contains(row),
+              row + top < grid.rows
+        else { return nil }
+        return MouseTarget(grid: grid, size: local, column: column, row: row + top, acceptedInput: tally.count, epoch: inputEpoch)
+    }
+
+    private static func matchesViewport(_ grid: CmuxGrid, top: Int, size local: CmuxGrid.Size, viewport: [String]) -> Bool {
+        let rows = grid.rowTexts
+        guard rows.count == grid.rows, viewport.count == local.rows else { return false }
+        for i in 0..<local.rows {
+            let gridRow = i + top
+            let rawExpected = gridRow < rows.count ? rows[gridRow] : ""
+            let expected = rawExpected.prefix(local.columns)
+            let visible = viewport[i].prefix(local.columns)
+            let trimmedExpected = expected.dropLast(expected.reversed().prefix(while: { $0 == " " }).count)
+            let trimmedVisible = visible.dropLast(visible.reversed().prefix(while: { $0 == " " }).count)
+            guard trimmedExpected == trimmedVisible else { return false }
+        }
+        return true
     }
 
     func click(_ target: MouseTarget) {
@@ -486,6 +522,8 @@ final class CmuxPaneAttach {
         size = grid
         if changed {
             convergenceRetries = 0
+            autoResyncedForSize = nil
+            cancelAutoResync()
             wheel.rebase()
             prediction?.reset()
             receive(lastGrid, sequence: lastSequence)
@@ -494,8 +532,22 @@ final class CmuxPaneAttach {
         }
         report.local = grid
         reports.continuation.yield(report)
-        if (changed || (serverMismatch && settling == nil)), holdsSize {
+        if changed || serverMismatch {
+            AppLog.event(.info, .cmux, "cmux pane size", fields: [
+                "local": "\(grid.columns)x\(grid.rows)",
+                "server": report.server.map { "\($0.columns)x\($0.rows)" } ?? "nil",
+                "asked": asked.map { "\($0.columns)x\($0.rows)" } ?? "nil",
+                "holdsSize": "\(holdsSize)",
+                "retries": "\(convergenceRetries)",
+            ])
+        }
+        if (changed || (serverMismatch && settling == nil)), holdsSize, rows >= 2 {
             settle(after: sizeSettle, fatalOnError: changed)
+            if serverMismatch { scheduleAutoResyncIfNeeded(for: grid) }
+        } else if rows < 2 {
+            settling?.cancel()
+            settling = nil
+            cancelAutoResync()
         }
     }
 
@@ -508,9 +560,66 @@ final class CmuxPaneAttach {
         }
     }
 
+    private func cancelAutoResync() {
+        autoResyncTask?.cancel()
+        autoResyncTask = nil
+    }
+
+    private func scheduleAutoResyncIfNeeded(for target: TerminalSizeReport.Grid) {
+        guard !closed, holdsSize, target.rows >= 2,
+              autoResyncedForSize != target,
+              let server = report.server, server != target,
+              autoResyncTask == nil
+        else { return }
+        autoResyncTask = Task { [weak self] in
+            guard let self else { return }
+            let delay = self.autoResyncDelay
+            guard (try? await Task.sleep(for: delay)) != nil else { return }
+            self.autoResyncTask = nil
+            guard !self.closed, self.holdsSize, self.size == target,
+                  self.autoResyncedForSize != target,
+                  let currentServer = self.report.server, currentServer != target
+            else { return }
+            self.autoResyncedForSize = target
+            self.forceResyncSize(reason: "auto")
+        }
+    }
+
+    /// Breaks cmux's stale `mobileViewportCellLimit` / `MobileViewportApplyGovernor`
+    /// short-circuit by issuing `.clearViewport` followed immediately by a fresh
+    /// `.viewport(..., take: true)` cold-attach claim.
+    func forceResyncSize(reason: String = "tap") {
+        guard !closed, holdsSize, let target = size, target.rows >= 2 else { return }
+        settling?.cancel()
+        settling = nil
+        cancelAutoResync()
+        convergenceRetries = 0
+        if reason != "auto" {
+            autoResyncedForSize = nil
+        }
+        AppLog.event(.info, .cmux, "cmux pane force-resync", fields: [
+            "local": "\(target.columns)x\(target.rows)",
+            "server": report.server.map { "\($0.columns)x\($0.rows)" } ?? "nil",
+            "reason": reason,
+        ])
+        input.perform { await self.performForceResync(target) }
+    }
+
+    private func performForceResync(_ target: TerminalSizeReport.Grid) async {
+        guard !closed, holdsSize, size == target else { return }
+        let cleared = await clearsSize()
+        guard !closed, holdsSize, size == target else { return }
+        _ = cleared
+        do {
+            _ = try await ask(target, take: true)
+        } catch {
+            // Non-fatal: keep the live session running; the next resize or tap can retry.
+        }
+    }
+
     private func askSettled(after delay: Duration, fatalOnError: Bool) async {
         let serverMatches = report.server == nil || report.server == size
-        guard !closed, holdsSize, let size, size != asked || !serverMatches else { return }
+        guard !closed, holdsSize, let size, size.rows >= 2, size != asked || !serverMatches else { return }
         do {
             let accepted = try await ask(size, take: false)
             if !accepted, holdsSize {
@@ -590,8 +699,9 @@ final class CmuxPaneAttach {
         var accepted = false
         defer { if !accepted { releaseSizeClaim() } }
         accepted = try await ask(size, take: true)
-        if accepted, let server = report.server, server != size, settling == nil,
-           convergenceRetries < Self.maxConvergenceRetries
+        if accepted, settling == nil,
+           convergenceRetries < Self.maxConvergenceRetries,
+           (report.server == nil || report.server != size)
         {
             convergenceRetries += 1
             settle(after: sizeSettle * (3 * convergenceRetries), fatalOnError: false)
@@ -608,6 +718,8 @@ final class CmuxPaneAttach {
     private func releaseSizeClaim() {
         settling?.cancel()
         settling = nil
+        cancelAutoResync()
+        autoResyncedForSize = nil
         convergenceRetries = 0
         holdsSize = false
         asked = nil
@@ -674,6 +786,8 @@ final class CmuxPaneAttach {
         if holdsSize, let size {
             if dimensions == size {
                 convergenceRetries = 0
+                autoResyncedForSize = nil
+                cancelAutoResync()
                 if asked == size {
                     settling?.cancel()
                     settling = nil
@@ -686,6 +800,7 @@ final class CmuxPaneAttach {
                     convergenceRetries += 1
                     settle(after: min(sizeSettle * (3 * convergenceRetries), .seconds(2)), fatalOnError: false)
                 }
+                scheduleAutoResyncIfNeeded(for: size)
             }
         }
         lastGrid = grid
@@ -708,13 +823,29 @@ final class CmuxPaneAttach {
         deliverPending()
     }
 
-    /// The trace mark of the paint whose bytes the view has just taken, once.
-    func takePaintMark() -> String? {
-        defer { paintMark = nil }
-        return paintMark
+    /// Kept as a no-op hook for `AttachTerminalStore`.
+    func takePaintMark() -> String? { nil }
+
+    /// Resets cached mode state and re-arms size convergence + direct repaint
+    /// callback after a retained view remounts.
+    func forgetEncoderAndRepaint() {
+        lastModes = []
+        lastActiveScreen = nil
+        hasEmittedInitialModeState = false
+        shown = nil
+        paintedGuess = false
+        pendingFullRepaintCallback = true
+        asked = nil
+        convergenceRetries = 0
+        if holdsSize, size != nil {
+            settle(after: sizeSettle, fatalOnError: false)
+        }
+        guard !closed, let lastGrid else { return }
+        pendingGrid = lastGrid
+        deliverPending()
     }
 
-    /// Paints `lastGrid` again, for a guess the engine drew or took away.
+    /// Re-delivers `lastGrid` for mode/prediction updates.
     private func repaint() {
         guard !closed, let lastGrid else { return }
         pendingGrid = lastGrid
@@ -726,44 +857,38 @@ final class CmuxPaneAttach {
         reader = nil
     }
 
-    // One output reader owns the encoder. While it works, incoming frames and
-    // prediction updates replace pendingGrid for its next pass.
-    private func paint(_ grid: CmuxGrid) async throws -> Data? {
-        var drawn = prediction?.render(on: grid) ?? grid
-        // A slow reader can receive the backfill before it takes its first
-        // screen. Paint the viewport now, then diff the full grid on its next read.
-        let viewportOnly = shown == nil && grid.maxScrollbackRows != nil && drawn.scrollbackRows > 0
-        if viewportOnly {
-            drawn.scrollbackRows = 0
-            drawn.scrollbackSpans = []
+    /// Emits only terminal mode-delta VT escapes (direct CoreText rendering
+    /// owns all rows, styles, scrollback, and cursor).
+    private func paint(_ grid: CmuxGrid) -> Data? {
+        guard grid.isFull, grid.isPaintable else { return nil }
+        let localRows = size?.rows ?? grid.rows
+        let top = CmuxGrid.firstRow(gridRows: grid.rows, localRows: localRows, cursorRow: grid.cursor?.row)
+        shown = (grid, top)
+        paintedGuess = false
+        if pendingFullRepaintCallback {
+            pendingFullRepaintCallback = false
+            onFullRepaint?()
         }
-        let drawnIDs = prediction?.renderedIDs ?? []
-        let drewGuess = !drawnIDs.isEmpty
-        let local = size.map { CmuxGrid.Size(columns: $0.columns, rows: $0.rows) }
-        let (updated, painted) = await Task.detached(priority: .userInitiated) { [encoder, drawn] in
-            var updated = encoder
-            let paint = updated.encode(drawn, local: local)
-            return (updated, paint)
-        }.value
-        if Task.isCancelled {
-            if !closed, pendingGrid == nil { pendingGrid = grid }
-            throw CancellationError()
+        var out = ""
+        let screenChanged = lastActiveScreen != grid.activeScreen
+        let nextModes = Set(grid.modes)
+        let firstEmit = !hasEmittedInitialModeState
+        if firstEmit || screenChanged {
+            out += grid.activeScreen == .alternate ? "\u{1B}[?1049h" : "\u{1B}[?1049l"
+            lastActiveScreen = grid.activeScreen
         }
-        guard !closed else { return nil }
-        encoder = updated
-        if painted.kind != .skipped {
-            if viewportOnly && pendingGrid == nil { pendingGrid = grid }
-            let top = CmuxGridEncoder.firstRow(
-                gridRows: drawn.rows, localRows: local?.rows ?? drawn.rows, cursorRow: drawn.cursor?.row)
-            shown = (grid, top)
-            if let prediction, drewGuess || paintedGuess, !painted.bytes.isEmpty {
-                paintNumber += 1
-                paintMark = prediction.paintMark(number: paintNumber, drawn: drawnIDs)
-                PerfTrace.event("predict.encoded", paintMark ?? "")
-            }
-            paintedGuess = drewGuess
+        for mode in lastModes where !nextModes.contains(mode) && mode.on {
+            out += "\u{1B}[\(mode.ansi ? "" : "?")\(mode.code)l"
         }
-        return painted.bytes.isEmpty ? nil : painted.bytes
+        for mode in nextModes where firstEmit || !lastModes.contains(mode) {
+            out += "\u{1B}[\(mode.ansi ? "" : "?")\(mode.code)\(mode.on ? "h" : "l")"
+        }
+        lastModes = nextModes
+        if firstEmit {
+            hasEmittedInitialModeState = true
+            return Data(out.utf8)
+        }
+        return out.isEmpty ? nil : Data(out.utf8)
     }
 
     private func next() async throws -> Data? {
@@ -778,7 +903,7 @@ final class CmuxPaneAttach {
                 if closed { return nil }
                 if let grid = pendingGrid {
                     pendingGrid = nil
-                    if let bytes = try await paint(grid) { return bytes }
+                    if let bytes = paint(grid) { return bytes }
                 } else {
                     await withCheckedContinuation { reader = $0 }
                 }

@@ -26,12 +26,20 @@ struct CoordinatorSettingsView: View {
             enableSection
             if settings.isEnabled {
                 personaSection
-                destinationSection
-                consentSection
-                modelsSection
+                backendModeSection
+                if settings.backendMode == .hostSession {
+                    hostSessionSection
+                }
+                if needsRemoteEndpointSection {
+                    destinationSection
+                    consentSection
+                    modelsSection
+                }
                 voiceAudioSection
-                memoryAndSkillsSection
-                safetySection
+                if settings.backendMode == .directModel {
+                    memoryAndSkillsSection
+                    safetySection
+                }
             }
         }
         .navigationTitle(settings.displayName)
@@ -51,6 +59,14 @@ struct CoordinatorSettingsView: View {
         .task {
             await controller.refreshKokoroStatus()
             await refreshOnDeviceSTTStatus()
+            if settings.backendMode == .hostSession, settings.hostSessionHostID != nil {
+                await controller.refreshHostSessionDiscovery()
+            }
+        }
+        .task(id: settings.hostSessionHostID) {
+            if settings.backendMode == .hostSession, settings.hostSessionHostID != nil {
+                await controller.refreshHostSessionDiscovery()
+            }
         }
         .sheet(isPresented: $isShowingConsentSheet) {
             CoordinatorConsentSheet(
@@ -154,6 +170,199 @@ struct CoordinatorSettingsView: View {
             .accessibilityIdentifier("settings.coordinator.personaEditor")
         } header: {
             Text("Persona & Avatar")
+        }
+    }
+
+    /// True when the remote Studio/HTTPS destination has been approved by the user.
+    private var hasRemoteDestinationConsent: Bool {
+        guard let destination = settings.destinationID else { return false }
+        return settings.hasConsent(for: destination)
+    }
+
+    /// True when the user needs the Studio SSH Tunnel / Direct HTTPS endpoint
+    /// (either for In-App Model or for remote Studio STT/TTS).
+    private var needsRemoteEndpointSection: Bool {
+        settings.backendMode == .directModel
+            || settings.sttMode == .studioASR
+            || settings.ttsMode == .studioTTSPreferred
+    }
+
+    private var backendModeSection: some View {
+        Section {
+            Picker("Runtime", selection: $settings.backendMode) {
+                Text("Host Session").tag(CoordinatorBackendMode.hostSession)
+                Text("In-App Model").tag(CoordinatorBackendMode.directModel)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("settings.coordinator.backendMode")
+        } header: {
+            Text("Coordinator Runtime")
+        } footer: {
+            if settings.backendMode == .hostSession {
+                Text(
+                    "Runs \(settings.displayName) inside a real live Agent session (e.g. a cmux omp, claude, codex, or agy pane) on your chosen Host. Visible on desktop and automatically indexed by search-sessions."
+                )
+            } else {
+                Text(
+                    "Runs \(settings.displayName) directly inside Kevin using a Studio SSH tunnel or HTTPS OpenAI-compatible model endpoint."
+                )
+            }
+        }
+    }
+
+    private var hostSessionSection: some View {
+        let candidates = controller.hostSessionCandidateHosts
+        let discoveredKinds = controller.hostSessionDiscovery?.kinds ?? []
+        let harnessOptions: [SupportedAgentKind] = discoveredKinds.isEmpty
+            ? [.omp, .claude, .codex, .antigravity, .pi, .gemini, .opencode, .droid]
+            : discoveredKinds
+        let aliases = controller.hostSessionAccountAliases
+        return Section {
+            if candidates.isEmpty {
+                Text("No Hosts that can start Agents are configured yet.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Picker("Host", selection: $settings.hostSessionHostID) {
+                    Text("Choose a Host").tag(Host.ID?.none)
+                    ForEach(candidates) { host in
+                        let isConnected = controller.connectedHostSessionHostIDs.contains(host.id)
+                        Text(isConnected ? host.displayName : String(localized: "\(host.displayName) (Offline)"))
+                            .tag(Host.ID?.some(host.id))
+                    }
+                }
+                .accessibilityIdentifier("settings.coordinator.hostSessionHost")
+            }
+
+            if settings.hostSessionHostID != nil {
+                Picker("Workspace", selection: $settings.hostSessionWorkspaceID) {
+                    Text("Dedicated \(CoordinatorHostSessionLaunchConfig(hostID: settings.hostSessionHostID ?? UUID(), workspaceID: nil, harness: settings.hostSessionHarness, accountAlias: "", model: "", disableAdvisor: true, extraArgs: "", displayName: settings.displayName).sessionTitle)")
+                        .tag(String?.none)
+                    ForEach(controller.hostSessionWorkspaces) { ws in
+                        Text(ws.label).tag(String?.some(ws.id))
+                    }
+                }
+                .accessibilityIdentifier("settings.coordinator.hostSessionWorkspace")
+
+                Picker("Harness", selection: $settings.hostSessionHarness) {
+                    ForEach(harnessOptions) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+                .accessibilityIdentifier("settings.coordinator.hostSessionHarness")
+                .onChange(of: settings.hostSessionHarness) { _, _ in
+                    settings.hostSessionAccountAlias = ""
+                }
+
+                if !aliases.isEmpty {
+                    Picker("Account", selection: $settings.hostSessionAccountAlias) {
+                        Text("Default").tag("")
+                        ForEach(aliases) { alias in
+                            Text(alias.name).tag(alias.name)
+                        }
+                    }
+                    .accessibilityIdentifier("settings.coordinator.hostSessionAccountAlias")
+                }
+
+                LabeledContent("Account Alias") {
+                    TextField("Default (e.g. claude-rush)", text: $settings.hostSessionAccountAlias)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+                .accessibilityIdentifier("settings.coordinator.hostSessionAccountAliasField")
+
+                LabeledContent("Model") {
+                    TextField("Harness default", text: $settings.hostSessionModel)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+                .accessibilityIdentifier("settings.coordinator.hostSessionModel")
+
+                if settings.hostSessionHarness == .omp {
+                    Toggle("Disable OMP Advisor", isOn: $settings.hostSessionDisableAdvisor)
+                        .accessibilityIdentifier("settings.coordinator.hostSessionDisableAdvisor")
+                }
+
+                AgentArgumentsField(
+                    text: $settings.hostSessionExtraArgs,
+                    placeholder: String(localized: "Extra launch flags (optional)"))
+                    .accessibilityIdentifier("settings.coordinator.hostSessionExtraArgs")
+
+                Button {
+                    Task { await controller.refreshHostSessionDiscovery() }
+                } label: {
+                    HStack {
+                        Label("Detect Harnesses & Accounts", systemImage: "arrow.clockwise")
+                        Spacer()
+                        if controller.isRefreshingHostSessionDiscovery {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(controller.isRefreshingHostSessionDiscovery)
+
+                if let error = controller.hostSessionDiscoveryError {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+
+                if let linked = controller.linkedHostSession {
+                    HStack {
+                        Label(
+                            linked.agent.title.isEmpty
+                                ? (linked.workspaceLabel ?? String(localized: "Coordinator Session"))
+                                : linked.agent.title,
+                            systemImage: "bolt.circle.fill"
+                        )
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                        Spacer()
+                        Button("Open") {
+                            if isSheet { dismiss() }
+                            controller.openHostSession()
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await controller.startFreshHostSession() }
+                } label: {
+                    HStack {
+                        Label(
+                            controller.linkedHostSession == nil
+                                ? String(localized: "Launch Coordinator Session")
+                                : String(localized: "Start Fresh Coordinator Session"),
+                            systemImage: "play.circle")
+                        Spacer()
+                        if controller.isLaunchingHostSession {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(controller.isLaunchingHostSession)
+
+                if let launchError = controller.hostSessionLaunchError {
+                    Text(launchError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+        } header: {
+            Text("Host Session")
+        } footer: {
+            if settings.hostSessionHarness == .omp {
+                Text(
+                    "Uses the same launcher and account aliases as New Agent. With Disable OMP Advisor on, Kevin writes ~/.cache/kevin/omp-coordinator-no-advisor.yml (advisor.enabled: false) and passes --config so OMP stays fast and concise."
+                )
+            } else {
+                Text(
+                    "Uses the same launcher and account aliases (such as claude-rush, claude-sigint, agy-sigint) as New Agent. Voice capture and Kokoro TTS still run on-device."
+                )
+            }
         }
     }
 
@@ -370,7 +579,7 @@ struct CoordinatorSettingsView: View {
                     }
                 }
             }
-            .disabled(controller.isRefreshingModels || !controller.hasActiveConsent)
+            .disabled(controller.isRefreshingModels || !hasRemoteDestinationConsent)
             .accessibilityIdentifier("settings.coordinator.refreshModels")
 
             if let message = controller.lastConnectionCheckMessage {
@@ -527,19 +736,24 @@ struct CoordinatorSettingsView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: $settings.ttsSpeed, in: 0.75...1.5, step: 0.05)
+                Slider(value: $settings.ttsSpeed, in: 0.5...2.0, step: 0.05)
+                    .accessibilityIdentifier("settings.coordinator.ttsSpeed")
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("Pause Before Sending")
                     Spacer()
-                    Text(String(format: "%.1fs", settings.vadSilenceSeconds))
+                    Text(String(format: "%.2fs", settings.vadSilenceSeconds))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: $settings.vadSilenceSeconds, in: 0.5...2.5, step: 0.1)
+                Slider(value: $settings.vadSilenceSeconds, in: 0.25...5.0, step: 0.05)
+                    .accessibilityIdentifier("settings.coordinator.vadSilence")
+                    .onChange(of: settings.vadSilenceSeconds) { _, newSeconds in
+                        controller.store.updateVADSilenceDuration(newSeconds)
+                    }
             }
-            Toggle("Car Bluetooth Hands-Free (HFP)", isOn: $settings.useCarHandsFreeHFP)
+            Toggle("Use Connected Bluetooth Device", isOn: $settings.useCarHandsFreeHFP)
         } header: {
             Text("Voice & Audio")
         } footer: {
@@ -568,6 +782,19 @@ struct CoordinatorSettingsView: View {
             }
         }
         .accessibilityIdentifier("settings.coordinator.kokoroVoice")
+        .onChange(of: settings.ttsVoice) { _, newVoice in
+            controller.store.prewarmTTS(voice: newVoice)
+        }
+
+        if controller.store.isPreparingVoice {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading voice model…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
 
         switch controller.kokoroState {
         case .notDownloaded:
@@ -645,11 +872,53 @@ struct CoordinatorSettingsView: View {
                 }
             }
             .accessibilityIdentifier("settings.coordinator.memorySkills")
+
+            Toggle("Auto-Dream After Voice Sessions", isOn: Bindable(controller).isAutoDreamEnabled)
+                .accessibilityIdentifier("settings.coordinator.autoDreamEnabled")
+
+            NavigationLink {
+                CoordinatorDreamLogView(controller: controller)
+            } label: {
+                HStack {
+                    Label("Dream Log & Inbox", systemImage: "sparkles")
+                    Spacer()
+                    let inboxCount = controller.memoryStore.dreamProposals.count
+                    let logCount = controller.memoryStore.dreamLog.count
+                    if inboxCount > 0 {
+                        Text("\(inboxCount) to review")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(0.2), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("\(logCount)")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .accessibilityIdentifier("settings.coordinator.dreamLog")
+
+            Button {
+                Task { _ = await controller.runAutoDream(force: true) }
+            } label: {
+                HStack {
+                    Label("Dream Now", systemImage: "moon.stars")
+                    Spacer()
+                    if controller.isAutoDreamRunning {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(controller.isAutoDreamRunning || !settings.isEnabled)
+            .accessibilityIdentifier("settings.coordinator.dreamNow")
         } header: {
             Text("Memory & Skills")
         } footer: {
             Text(
-                "Ask Coordinator to remember preferences, host/project nicknames, or reusable skills. Memories and skills stay local on this device."
+                "After voice sessions, Auto-Dream quietly reflects on the redacted transcript to save clear memories, skills, and deduped bug reports automatically. Only genuinely ambiguous suggestions land in the Dream Inbox."
             )
         }
     }
@@ -657,6 +926,8 @@ struct CoordinatorSettingsView: View {
     private var safetySection: some View {
         Section {
             Picker("Confirmation Policy", selection: $settings.confirmationPolicy) {
+                Text("Approvals & Ambiguous Targets Only")
+                    .tag(CoordinatorConfirmationPolicy.confirmApprovalsOnly)
                 Text("Approvals & After Reading Output")
                     .tag(CoordinatorConfirmationPolicy.confirmApprovalsAndTaintedWrites)
                 Text("Confirm Every Write")
@@ -850,6 +1121,96 @@ private struct CoordinatorPersonaEditorView: View {
             }
         }
         .navigationTitle("Personality & Instructions")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct CoordinatorDreamLogView: View {
+    let controller: CoordinatorController
+
+    private var memoryStore: CoordinatorMemoryStore {
+        controller.memoryStore
+    }
+
+    var body: some View {
+        List {
+            if !memoryStore.dreamProposals.isEmpty {
+                Section("Needs Review") {
+                    ForEach(memoryStore.dreamProposals, id: \.id) { proposal in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(proposal.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(proposal.kind.rawValue)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(proposal.summary)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                if proposal.kind == .memory || proposal.kind == .skill {
+                                    Button("Apply") {
+                                        _ = memoryStore.approveDreamProposal(id: proposal.id)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                Button("Dismiss", role: .destructive) {
+                                    _ = memoryStore.dismissDreamProposal(id: proposal.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.top, 2)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("Activity Log") {
+                if memoryStore.dreamLog.isEmpty {
+                    Text("No Auto-Dream entries yet. End a voice session or tap Dream Now in Coordinator Settings.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(memoryStore.dreamLog, id: \.id) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(entry.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(entry.status.rawValue.capitalized)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(
+                                        entry.status == .reverted || entry.status == .dismissed
+                                            ? Color.secondary
+                                            : Color.green
+                                    )
+                            }
+                            Text(entry.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                            if entry.status == .applied && (entry.kind == .memory || entry.kind == .skill) {
+                                Button("Undo") {
+                                    _ = memoryStore.revertDreamLogEntry(id: entry.id)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    Button("Clear Dream History", role: .destructive) {
+                        memoryStore.clearDreamHistory()
+                    }
+                }
+            }
+        }
+        .navigationTitle("Dream Log")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

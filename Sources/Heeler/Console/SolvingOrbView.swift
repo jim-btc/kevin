@@ -289,7 +289,7 @@ struct SolvingOrbView: View {
 
     /// The orb is a 10–12 pt glyph: 12 Hz reads smoothly at badge scale while
     /// keeping shared CoreGraphics rasterization under 0.05 ms per tick.
-    static let frameInterval: TimeInterval = 1.0 / 12
+    static let frameInterval: TimeInterval = 1.0 / 8
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -422,13 +422,33 @@ private final class SolvingOrbClock: NSObject {
 
     static let shared = SolvingOrbClock()
 
+    private static let loopFrameCount = 12
     private var views: [ObjectIdentifier: WeakView] = [:]
     private var displayLink: CADisplayLink?
     private var lastTickMediaTime: CFTimeInterval = 0
+    private var frameIndex = 0
+    private var loopFrames: [FrameKey: [CGImage]] = [:]
     private var latestFrames: [FrameKey: CGImage] = [:]
     private var staticFrames: [FrameKey: CGImage] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private func ensureMemoryWarningObserver() {
+        guard memoryWarningObserver == nil else { return }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.loopFrames.removeAll()
+                self?.latestFrames.removeAll()
+                self?.staticFrames.removeAll()
+            }
+        }
+    }
 
     func register(_ view: SolvingOrbLayerView.OrbView) {
+        ensureMemoryWarningObserver()
         views[ObjectIdentifier(view)] = WeakView(value: view)
         startIfNeeded()
     }
@@ -458,9 +478,25 @@ private final class SolvingOrbClock: NSObject {
     private func startIfNeeded() {
         guard displayLink == nil, !views.isEmpty else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 8, maximum: 12, preferred: 12)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 6, maximum: 8, preferred: 8)
         link.add(to: .main, forMode: .common)
         displayLink = link
+    }
+
+    private func frames(for key: FrameKey) -> [CGImage] {
+        if let cached = loopFrames[key] { return cached }
+        let renderer = SolvingOrbRenderer(size: key.size)
+        var baked: [CGImage] = []
+        baked.reserveCapacity(Self.loopFrameCount)
+        let loopDuration = 1.6
+        for i in 0..<Self.loopFrameCount {
+            let phase = (Double(i) / Double(Self.loopFrameCount)) * loopDuration * renderer.preset.speed
+            if let image = renderer.renderCGImage(at: phase, dark: key.dark, scale: key.scale) {
+                baked.append(image)
+            }
+        }
+        loopFrames[key] = baked
+        return baked
     }
 
     private func stopIfIdle() {
@@ -493,13 +529,13 @@ private final class SolvingOrbClock: NSObject {
             return
         }
 
-        let referenceTime = Date().timeIntervalSinceReferenceDate
+        frameIndex &+= 1
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (key, group) in liveByKey {
-            let renderer = SolvingOrbRenderer(size: key.size)
-            let t = referenceTime * renderer.preset.speed
-            guard let image = renderer.renderCGImage(at: t, dark: key.dark, scale: key.scale) else { continue }
+            let baked = frames(for: key)
+            guard !baked.isEmpty else { continue }
+            let image = baked[frameIndex % baked.count]
             latestFrames[key] = image
             for view in group {
                 view.apply(image: image, scale: key.scale)

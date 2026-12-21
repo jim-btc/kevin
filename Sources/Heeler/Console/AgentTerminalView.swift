@@ -306,6 +306,7 @@ struct AgentTerminalView: View {
     @Environment(\.detailCrossfade) private var detailCrossfade
     @Environment(\.consoleHostFilter) private var hostFilter
     @Environment(\.revealDetailSidebar) private var revealDetailSidebar
+    @Environment(\.talkToAgent) private var talkToAgent
     @Environment(\.showsDetailBackButton) private var showsBackButton
     @Environment(\.usesVerticalToolbar) private var usesVerticalToolbar
     /// Whether the back header is out, or folded into its one button.
@@ -866,10 +867,8 @@ struct AgentTerminalView: View {
             // for Voice Input's text to wait in.
             if isDirect { composer.voice.cancel() }
         }
-        .onChange(of: composer.draft) { oldDraft, newDraft in
-            if oldDraft != newDraft, !newDraft.isEmpty {
-                noteUserTyping?()
-            }
+        .background {
+            TerminalComposerDraftObserver(composer: composer, noteUserTyping: noteUserTyping)
         }
         .onChange(of: agent.agent.status) { _, status in
             // A new turn may have pushed the conversation past the screen;
@@ -1111,7 +1110,8 @@ struct AgentTerminalView: View {
             reportBug: {
                 sharedModals.bugReportRequest = console.makeBugReportRequest(
                     activeAgent: agent, hosts: hosts, session: session)
-            })
+            },
+            talkToAgent: talkToAgent == nil ? nil : { [id = agent.id] in talkToAgent?(id) })
     }
 
     /// The More menu's Back to Console: the sidebar beside a detail that
@@ -2516,4 +2516,21 @@ private struct TerminalHostImagePreviewSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {}
+}
+
+/// Observes `composer.draft` in a leaf view so keystrokes in the Composer never
+/// invalidate the surrounding `AgentTerminalView.body`.
+private struct TerminalComposerDraftObserver: View {
+    let composer: AgentComposerStore
+    let noteUserTyping: (@MainActor () -> Void)?
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: composer.draft) { oldDraft, newDraft in
+                if oldDraft != newDraft, !newDraft.isEmpty {
+                    noteUserTyping?()
+                }
+            }
+    }
 }

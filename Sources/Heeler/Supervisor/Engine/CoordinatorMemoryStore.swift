@@ -49,6 +49,100 @@ struct CoordinatorPersistedMessage: Identifiable, Codable, Equatable, Sendable {
     let text: String
 }
 
+/// Kind of item produced by Auto-Dream.
+enum CoordinatorDreamItemKind: String, Codable, Equatable, Sendable {
+    case memory
+    case skill
+    case instructionRefinement
+    case bugReport
+}
+
+/// How an Auto-Dream item was handled.
+enum CoordinatorDreamItemStatus: String, Codable, Equatable, Sendable {
+    case applied
+    case reported
+    case parked
+    case reverted
+    case dismissed
+}
+
+/// Audit log entry for one Auto-Dream action (for power-user visibility and Undo).
+struct CoordinatorDreamLogEntry: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let createdAt: Date
+    let kind: CoordinatorDreamItemKind
+    let status: CoordinatorDreamItemStatus
+    let title: String
+    let detail: String
+    let key: String?
+    let previousContent: String?
+    let previousDescription: String?
+
+    init(
+        id: UUID = UUID(),
+        createdAt: Date = Date(),
+        kind: CoordinatorDreamItemKind,
+        status: CoordinatorDreamItemStatus,
+        title: String,
+        detail: String,
+        key: String? = nil,
+        previousContent: String? = nil,
+        previousDescription: String? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.kind = kind
+        self.status = status
+        self.title = title
+        self.detail = detail
+        self.key = key
+        self.previousContent = previousContent
+        self.previousDescription = previousDescription
+    }
+}
+
+/// Genuinely ambiguous Auto-Dream item parked in the optional inbox for review.
+struct CoordinatorDreamProposal: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let createdAt: Date
+    let kind: CoordinatorDreamItemKind
+    let title: String
+    let summary: String
+    let key: String
+    let content: String
+    let description: String?
+    let fingerprint: String?
+
+    init(
+        id: UUID = UUID(),
+        createdAt: Date = Date(),
+        kind: CoordinatorDreamItemKind,
+        title: String,
+        summary: String,
+        key: String,
+        content: String,
+        description: String? = nil,
+        fingerprint: String? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.kind = kind
+        self.title = title
+        self.summary = summary
+        self.key = key
+        self.content = content
+        self.description = description
+        self.fingerprint = fingerprint
+    }
+}
+
+/// Dedupe ledger entry preventing Auto-Dream from re-filing the same bug every session.
+struct CoordinatorDreamBugFingerprint: Codable, Equatable, Sendable {
+    let fingerprint: String
+    let title: String
+    let reportedAt: Date
+}
+
 /// Local on-device store for Coordinator memories, skills, and recent redacted
 /// conversation turns. Never syncs off-device; secrets and untrusted delimiter
 /// tags are stripped before persisting.
@@ -58,21 +152,57 @@ final class CoordinatorMemoryStore {
     static let maxMemories = 64
     static let maxSkills = 32
     static let maxPersistedMessages = 60
+    static let maxDreamLogEntries = 40
+    static let maxDreamProposals = 24
     static let maxKeyLength = 64
     static let maxMemoryLength = 500
     static let maxSkillDescriptionLength = 160
     static let maxSkillInstructionsLength = 1500
-    static let maxPromptContextChars = 6_000
+    static let maxPromptContextChars = 8_000
+    static let defaultBugDedupeCooldown: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Built-in default skill teaching Kev how to query cross-harness session
+    /// history through `search-sessions` (SQLite + FTS5). Seeded once on disk
+    /// so users can inspect, customize, or remove it in Coordinator Settings.
+    static let builtInRecallSkill = CoordinatorSkillItem(
+        name: "recall",
+        description: "Search past Claude Code, OMP, Codex, and agy sessions via search-sessions SQLite/FTS5 memory",
+        instructions:
+            "Whenever the user asks 'did we do X', 'why did we decide Y', 'how did we fix Z', or asks about earlier sessions or decisions across projects: "
+            + "1) Start with search_sessions(mode='fts', query=..., project=..., since=...) or mode='list' to browse recent sessions chronologically. "
+            + "FTS5 supports quoted phrases, AND/OR/NOT, prefix*, and column filters prose:, tool:, thinking:. "
+            + "2) Drill into matching sessions with search_sessions(mode='read', session_id=..., from_seq=..., to_seq=...) to read verbatim turns around a hit's seq. "
+            + "3) Use search_sessions(mode='sql', query='SELECT ...') for chronology, counts, or joins over sessions(session_id, harness, project_path, git_branch, title, started_at, updated_at, turn_count, is_subagent, preview) and turns(id, session_id, seq, timestamp, role, tool_name, content). "
+            + "4) Index syncs lazily automatically when >5 min stale; omit host_handle to search across all connected Hosts. Present hits with date, harness, project, and real session title."
+    )
+
+    private struct SeedState: Codable {
+        var seededSkillNames: [String]
+    }
 
     private(set) var memories: [CoordinatorMemoryItem] = []
     private(set) var skills: [CoordinatorSkillItem] = []
+    private(set) var dreamLog: [CoordinatorDreamLogEntry] = []
+    private(set) var dreamProposals: [CoordinatorDreamProposal] = []
+    private(set) var reportedBugFingerprints: [CoordinatorDreamBugFingerprint] = []
 
     @ObservationIgnored private let directoryURL: URL?
+    @ObservationIgnored private static let ioQueue = DispatchQueue(label: "kevin.coordinator.memory-io", qos: .utility)
+    @ObservationIgnored private static let jsonEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }()
+    @ObservationIgnored private static let jsonDecoder = JSONDecoder()
 
-    init(directory: URL? = nil, loadExisting: Bool = true) {
+    init(directory: URL? = nil, loadExisting: Bool = true, seedBuiltInSkills: Bool? = nil) {
         self.directoryURL = directory ?? Self.defaultDirectoryURL()
         if loadExisting {
             loadFromDisk()
+        }
+        let shouldSeed = seedBuiltInSkills ?? (directory == nil && loadExisting)
+        if shouldSeed {
+            seedBuiltInSkillsIfNeeded()
         }
     }
 
@@ -197,9 +327,10 @@ final class CoordinatorMemoryStore {
     // MARK: - Conversation persistence
 
     func loadConversation() -> [CoordinatorPersistedMessage] {
+        Self.ioQueue.sync {}
         guard let url = fileURL(named: "conversation.json"),
             let data = try? Data(contentsOf: url),
-            let decoded = try? JSONDecoder().decode([CoordinatorPersistedMessage].self, from: data)
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorPersistedMessage].self, from: data)
         else { return [] }
         return Array(decoded.suffix(Self.maxPersistedMessages))
     }
@@ -211,7 +342,161 @@ final class CoordinatorMemoryStore {
 
     func clearConversation() {
         guard let url = fileURL(named: "conversation.json") else { return }
-        try? FileManager.default.removeItem(at: url)
+        Self.ioQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Auto-Dream Log, Inbox & Bug Dedupe
+
+    func recordDreamLog(_ entry: CoordinatorDreamLogEntry) {
+        dreamLog.insert(entry, at: 0)
+        if dreamLog.count > Self.maxDreamLogEntries {
+            dreamLog.removeLast(dreamLog.count - Self.maxDreamLogEntries)
+        }
+        saveDreamLog()
+    }
+
+    func enqueueDreamProposal(_ proposal: CoordinatorDreamProposal) {
+        if let fp = proposal.fingerprint, !fp.isEmpty,
+            dreamProposals.contains(where: { $0.fingerprint == fp })
+        {
+            return
+        }
+        if dreamProposals.contains(where: { $0.kind == proposal.kind && $0.key == proposal.key }) {
+            return
+        }
+        dreamProposals.insert(proposal, at: 0)
+        if dreamProposals.count > Self.maxDreamProposals {
+            dreamProposals.removeLast(dreamProposals.count - Self.maxDreamProposals)
+        }
+        saveDreamProposals()
+    }
+
+    @discardableResult
+    func dismissDreamProposal(id: UUID) -> Bool {
+        guard let index = dreamProposals.firstIndex(where: { $0.id == id }) else { return false }
+        let removed = dreamProposals.remove(at: index)
+        saveDreamProposals()
+        recordDreamLog(CoordinatorDreamLogEntry(
+            kind: removed.kind,
+            status: .dismissed,
+            title: removed.title,
+            detail: removed.summary,
+            key: removed.key))
+        return true
+    }
+
+    @discardableResult
+    func approveDreamProposal(id: UUID) -> CoordinatorDreamProposal? {
+        guard let index = dreamProposals.firstIndex(where: { $0.id == id }) else { return nil }
+        let proposal = dreamProposals.remove(at: index)
+        saveDreamProposals()
+        switch proposal.kind {
+        case .memory:
+            let previous = memories.first(where: { $0.key == Self.canonicalSlug(proposal.key, limit: Self.maxKeyLength) })?.content
+            _ = upsertMemory(key: proposal.key, content: proposal.content)
+            recordDreamLog(CoordinatorDreamLogEntry(
+                kind: .memory,
+                status: .applied,
+                title: proposal.title,
+                detail: proposal.content,
+                key: proposal.key,
+                previousContent: previous))
+        case .skill:
+            let slug = Self.canonicalSlug(proposal.key, limit: Self.maxKeyLength)
+            let existing = skills.first(where: { $0.name == slug })
+            _ = upsertSkill(
+                name: proposal.key,
+                description: proposal.description ?? proposal.title,
+                instructions: proposal.content)
+            recordDreamLog(CoordinatorDreamLogEntry(
+                kind: .skill,
+                status: .applied,
+                title: proposal.title,
+                detail: proposal.summary,
+                key: proposal.key,
+                previousContent: existing?.instructions,
+                previousDescription: existing?.description))
+        case .instructionRefinement, .bugReport:
+            break
+        }
+        return proposal
+    }
+
+    @discardableResult
+    func revertDreamLogEntry(id: UUID) -> Bool {
+        guard let index = dreamLog.firstIndex(where: { $0.id == id }),
+            dreamLog[index].status == .applied,
+            let key = dreamLog[index].key
+        else { return false }
+        let entry = dreamLog[index]
+        switch entry.kind {
+        case .memory:
+            if let prev = entry.previousContent {
+                _ = upsertMemory(key: key, content: prev)
+            } else {
+                _ = deleteMemory(key: key)
+            }
+        case .skill:
+            if let prev = entry.previousContent {
+                _ = upsertSkill(
+                    name: key,
+                    description: entry.previousDescription ?? key,
+                    instructions: prev)
+            } else {
+                _ = deleteSkill(name: key)
+            }
+        case .instructionRefinement, .bugReport:
+            return false
+        }
+        dreamLog[index] = CoordinatorDreamLogEntry(
+            id: entry.id,
+            createdAt: entry.createdAt,
+            kind: entry.kind,
+            status: .reverted,
+            title: entry.title,
+            detail: entry.detail,
+            key: entry.key,
+            previousContent: entry.previousContent,
+            previousDescription: entry.previousDescription)
+        saveDreamLog()
+        return true
+    }
+
+    func hasRecentlyReportedBug(
+        fingerprint rawFingerprint: String,
+        within cooldown: TimeInterval = CoordinatorMemoryStore.defaultBugDedupeCooldown,
+        now: Date = Date()
+    ) -> Bool {
+        let fp = Self.canonicalSlug(rawFingerprint, limit: 96)
+        guard !fp.isEmpty else { return false }
+        return reportedBugFingerprints.contains {
+            $0.fingerprint == fp && now.timeIntervalSince($0.reportedAt) < cooldown
+        }
+    }
+
+    func markBugReported(fingerprint rawFingerprint: String, title: String, now: Date = Date()) {
+        let fp = Self.canonicalSlug(rawFingerprint, limit: 96)
+        guard !fp.isEmpty else { return }
+        reportedBugFingerprints.removeAll { $0.fingerprint == fp }
+        reportedBugFingerprints.insert(
+            CoordinatorDreamBugFingerprint(
+                fingerprint: fp,
+                title: Self.sanitizedContent(title, limit: 120),
+                reportedAt: now),
+            at: 0)
+        if reportedBugFingerprints.count > 64 {
+            reportedBugFingerprints.removeLast(reportedBugFingerprints.count - 64)
+        }
+        saveReportedBugs()
+    }
+
+    func clearDreamHistory() {
+        dreamLog.removeAll()
+        dreamProposals.removeAll()
+        saveDreamLog()
+        saveDreamProposals()
     }
 
     // MARK: - Prompt rendering
@@ -275,18 +560,72 @@ final class CoordinatorMemoryStore {
     }
 
     private func loadFromDisk() {
+        // Ensure any previously queued off-main-actor writes to this directory finish before reading.
+        Self.ioQueue.sync {}
         if let url = fileURL(named: "memories.json"),
             let data = try? Data(contentsOf: url),
-            let decoded = try? JSONDecoder().decode([CoordinatorMemoryItem].self, from: data)
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorMemoryItem].self, from: data)
         {
             memories = Array(decoded.prefix(Self.maxMemories))
         }
         if let url = fileURL(named: "skills.json"),
             let data = try? Data(contentsOf: url),
-            let decoded = try? JSONDecoder().decode([CoordinatorSkillItem].self, from: data)
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorSkillItem].self, from: data)
         {
             skills = Array(decoded.prefix(Self.maxSkills))
         }
+        if let url = fileURL(named: "dream-log.json"),
+            let data = try? Data(contentsOf: url),
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorDreamLogEntry].self, from: data)
+        {
+            dreamLog = Array(decoded.prefix(Self.maxDreamLogEntries))
+        }
+        if let url = fileURL(named: "dream-proposals.json"),
+            let data = try? Data(contentsOf: url),
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorDreamProposal].self, from: data)
+        {
+            dreamProposals = Array(decoded.prefix(Self.maxDreamProposals))
+        }
+        if let url = fileURL(named: "dream-reported.json"),
+            let data = try? Data(contentsOf: url),
+            let decoded = try? Self.jsonDecoder.decode([CoordinatorDreamBugFingerprint].self, from: data)
+        {
+            reportedBugFingerprints = Array(decoded.prefix(64))
+        }
+    }
+
+    private func saveDreamLog() {
+        writeJSON(dreamLog, named: "dream-log.json")
+    }
+
+    private func saveDreamProposals() {
+        writeJSON(dreamProposals, named: "dream-proposals.json")
+    }
+
+    private func saveReportedBugs() {
+        writeJSON(reportedBugFingerprints, named: "dream-reported.json")
+    }
+
+    func seedBuiltInSkillsIfNeeded() {
+        Self.ioQueue.sync {}
+        var seedState = SeedState(seededSkillNames: [])
+        if let url = fileURL(named: "seed-state.json"),
+            let data = try? Data(contentsOf: url),
+            let decoded = try? Self.jsonDecoder.decode(SeedState.self, from: data)
+        {
+            seedState = decoded
+        }
+        let recallName = Self.builtInRecallSkill.name
+        guard !seedState.seededSkillNames.contains(recallName) else { return }
+        seedState.seededSkillNames.append(recallName)
+        if !skills.contains(where: { $0.name == recallName }) {
+            skills.append(Self.builtInRecallSkill)
+            if skills.count > Self.maxSkills {
+                skills = Array(skills.prefix(Self.maxSkills))
+            }
+            saveSkills()
+        }
+        writeJSON(seedState, named: "seed-state.json")
     }
 
     private func saveMemories() {
@@ -303,14 +642,17 @@ final class CoordinatorMemoryStore {
 
     private func writeJSON<T: Encodable>(_ value: T, named filename: String) {
         guard let directoryURL, let url = fileURL(named: filename) else { return }
-        do {
-            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            let data = try encoder.encode(value)
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        } catch {
-            // Persistence is best-effort; in-memory state stays authoritative.
+        guard let data = try? Self.jsonEncoder.encode(value) else { return }
+        // Push atomic flash write (temp file + fsync + rename) off @MainActor onto a serial utility queue.
+        Self.ioQueue.async {
+            do {
+                if !FileManager.default.fileExists(atPath: directoryURL.path) {
+                    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                }
+                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } catch {
+                // Persistence is best-effort; in-memory state stays authoritative.
+            }
         }
     }
 }

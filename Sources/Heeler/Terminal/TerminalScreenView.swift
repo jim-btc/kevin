@@ -326,6 +326,12 @@ enum TerminalLinkPolicy {
             return nil
         }
 
+        // Never glue a new list bullet item (e.g. "• mlx-router #39...") or a
+        // parenthetical prose clause (e.g. "(feat/solver-core → main)") onto the end of a URL line.
+        if startsNewBulletItem(lowerContent) || lowerFirst == "(" || lowerFirst == "[" || lowerFirst == "{" {
+            return nil
+        }
+
         // 2. Padded, indented, quoted, or box-bordered TUI wrap (e.g. OMP, Claude Code).
         if !lowerMargin.isEmpty,
            marginsMatchForWrap(upper: upperTrimmed, upperMargin: upperMargin, lowerMargin: lowerMargin)
@@ -449,6 +455,17 @@ enum TerminalLinkPolicy {
         return text.hasPrefix("/") || text.hasPrefix("~/")
     }
 
+    private static func startsNewBulletItem(_ text: Substring) -> Bool {
+        guard let first = text.first else { return false }
+        let after = text.index(after: text.startIndex)
+        guard after < text.endIndex, text[after].isWhitespace else { return false }
+        return bulletMarkerCharacters.contains(first)
+    }
+
+    private static let bulletMarkerCharacters: Set<Character> = [
+        "•", "◦", "▪", "●", "○", "▸", "▹", "⁃", "–", "—", "-", "*", "+",
+    ]
+
     private static func allWebURLTargets(in text: String) -> [String] {
         var targets: [String] = []
         var searchStart = text.startIndex
@@ -569,10 +586,12 @@ enum TerminalLinkPolicy {
     private static func isCandidateTerminator(_ ch: Character) -> Bool {
         if ch.isWhitespace { return true }
         switch ch {
-        case "\"", "'", "<", ">", "`":
+        case "\"", "'", "<", ">", "`", "•", "◦", "▪", "●", "○":
             return true
         default:
-            return ch.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+            return ch.unicodeScalars.contains {
+                $0.value < 0x20 || $0.value == 0x7F || (0x2500...0x257F).contains($0.value)
+            }
         }
     }
 
@@ -811,7 +830,7 @@ enum TerminalKeyboardHandoffOutcome: Equatable {
 /// `HeelerTerminalView` Metal/scrollback backing while keeping the attach alive.
 @MainActor
 final class TerminalSurfaceRetention {
-    static let defaultMaximumWarmOffscreenSurfaces = 2
+    static let defaultMaximumWarmOffscreenSurfaces = 1
 
     private struct WeakRetention {
         weak var value: TerminalSurfaceRetention?
@@ -1185,6 +1204,10 @@ private struct TerminalScreenRepresentable: UIViewRepresentable {
     let debugSurfaceAttached: (() -> Void)?
 
     func makeUIView(context: Context) -> HeelerTerminalView {
+        let repaired = heelerRepairEnvironForGhostty()
+        if repaired > 0 {
+            AppLog.event(.warn, .app, "Repaired NULL environ slots before Ghostty init", fields: ["repaired": "\(repaired)"])
+        }
         let onPromptOpenLink = onPromptOpenLink
         let onKeyboardHandoffEnded = onKeyboardHandoffEnded
         let make = { TerminalScreenView.makeConfiguredTerminal(
@@ -1239,11 +1262,10 @@ private struct TerminalScreenRepresentable: UIViewRepresentable {
         // The feed holds the surface weakly so a replaced UIKit view cannot be
         // kept alive by an obsolete terminal pipeline.
         feed.attach(view)
-        // A kept surface comes back showing what it showed, and what it
-        // received while away reached no screen. This one hears it now, not
-        // at the next output, which a quiet terminal may never send.
+        // Always reconcile the Host's view of the grid on mount/remount so a
+        // kept or replaced surface never stays stuck at a stale pre-leave size.
+        view.reportCurrentGridIfNeeded()
         if isKept {
-            view.reportCurrentGridIfNeeded()
             view.reportViewportTextSoon()
         }
         debugSurfaceAttached?()
@@ -1305,6 +1327,10 @@ private struct TerminalScreenRepresentable: UIViewRepresentable {
                     view.requestKeyboardHandoff(id: keyboardHandoffID))
             }
         }
+        let repaired = heelerRepairEnvironForGhostty()
+        if repaired > 0 {
+            AppLog.event(.warn, .app, "Repaired NULL environ slots before Ghostty theme update", fields: ["repaired": "\(repaired)"])
+        }
         view.applyTheme(theme)
         view.applyFontSize(fontSize)
         view.applyHostColumnCap(hostColumnCap)
@@ -1336,8 +1362,9 @@ private struct TerminalScreenRepresentable: UIViewRepresentable {
 struct TerminalSurfaceScaleSettle: Equatable, Sendable {
     /// When the follow-up passes run after a size change, in seconds from
     /// that change: once the renderer has had a few frames, after a standard
-    /// rotation/split-view animation, and again for slower iOS 26 spring transitions.
-    static let followUpDelays: [TimeInterval] = [0.1, 0.35, 0.7]
+    /// rotation/split-view animation, again for slower iOS 26 spring transitions,
+    /// and once more after cmux's viewport apply governor settles.
+    static let followUpDelays: [TimeInterval] = [0.1, 0.35, 0.7, 1.1]
     private var lastBoundsSize: CGSize?
 
     /// Records one layout pass at `size`. True when the size changed since
@@ -1711,6 +1738,30 @@ private final class TerminalPointerScrollGestureRecognizer: UIPanGestureRecogniz
 /// host-managed session lifecycle out of the SwiftUI screen.
 final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     private let callbackBridge: TerminalSessionCallbackBridge
+    private static weak var sharedController: TerminalController?
+    private static var sharedControllerTheme: TerminalTheme?
+    private static var sharedControllerFont: (size: Float, family: String?)?
+
+    private static func acquireController(
+        theme: TerminalTheme, fontSize: Float, fontFamily: String?
+    ) -> TerminalController {
+        let config = terminalConfiguration(size: fontSize, family: fontFamily)
+        if let existing = sharedController {
+            if existing.setTheme(theme) {
+                sharedControllerTheme = theme
+            }
+            if existing.setTerminalConfiguration(config) {
+                sharedControllerFont = (fontSize, fontFamily)
+            }
+            return existing
+        }
+        let created = TerminalController(theme: theme, terminalConfiguration: config)
+        sharedController = created
+        sharedControllerTheme = theme
+        sharedControllerFont = (fontSize, fontFamily)
+        return created
+    }
+
     private let terminalController: TerminalController
     private let clipboard: TerminalClipboard
     private var dialogInteraction: TerminalDialogInteraction?
@@ -1757,6 +1808,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
 
     private var atLiveEdge: Bool {
         if historyScrollView.isViewingHistory { return false }
+        if historyScrollView.isDirectMode { return true }
         if dialogUsesAlternateScreen { return true }
         guard let bar = dialogScrollbar, bar.len == UInt64(gridPointMapper.rows), bar.total >= bar.len else { return false }
         return bar.offset == bar.total - bar.len
@@ -1768,8 +1820,13 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
                                                                    height: CGFloat(mapper.rows) * mapper.cellSize.height))
         guard window?.windowScene?.activationState == .foregroundActive, dialogMetricsReady,
               isRemoteScrollEnabled, pane.usesAlternateScreen == dialogUsesAlternateScreen,
-              atLiveEdge, cells.contains(point), let cell = mapper.cell(at: point),
-              let text = terminalSession.readViewportText() else { return nil }
+              atLiveEdge, cells.contains(point), let cell = mapper.cell(at: point) else { return nil }
+        if historyScrollView.isDirectMode {
+            return pane.directMouseTarget(
+                column: cell.column - 1, row: cell.row - 1,
+                size: .init(columns: mapper.columns, rows: mapper.rows))
+        }
+        guard let text = terminalSession.readViewportText() else { return nil }
         return pane.mouseTarget(column: cell.column - 1, row: cell.row - 1,
                                 size: .init(columns: mapper.columns, rows: mapper.rows),
                                 viewport: text.components(separatedBy: "\n"))
@@ -1983,6 +2040,9 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     private var touchScrollMomentum: TerminalTouchMomentum?
     private var touchScrollMomentumTimestamp: CFTimeInterval = 0
     let historyScrollView = TerminalHistoryScrollView()
+    private let cmuxSizeBadge = UIButton(type: .system)
+    private var cmuxSizeBadgeTask: Task<Void, Never>?
+    private var lastCmuxServerSize: (columns: Int, rows: Int)?
     private weak var observedCmuxPane: CmuxPaneAttach?
     /// Where the pointer sat when its scroll began.
     private var pointerScrollLocation: CGPoint?
@@ -2242,10 +2302,10 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         // than the surface's one-shot option, so later changes reach the live
         // surface through the same path the initial value took.
         let clampedFontSize = TerminalZoomSettings.clamped(fontSize)
-        terminalController = TerminalController(
+        terminalController = Self.acquireController(
             theme: theme,
-            terminalConfiguration: Self.terminalConfiguration(
-                size: clampedFontSize, family: fontFamily))
+            fontSize: clampedFontSize,
+            fontFamily: fontFamily)
         appliedTheme = theme
         appliedFontSize = clampedFontSize
         appliedFontFamily = fontFamily
@@ -2308,8 +2368,12 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
 
     @discardableResult
     func applyTheme(_ theme: TerminalTheme) -> Bool {
-        guard theme != appliedTheme, terminalController.setTheme(theme) else {
-            return false
+        guard theme != appliedTheme else { return false }
+        let accepted = terminalController.setTheme(theme)
+        let matchesShared = terminalController === Self.sharedController && Self.sharedControllerTheme == theme
+        guard accepted || matchesShared else { return false }
+        if accepted, terminalController === Self.sharedController {
+            Self.sharedControllerTheme = theme
         }
         appliedTheme = theme
         syncHistoryScrollMetrics()
@@ -2321,8 +2385,12 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         let clamped = TerminalZoomSettings.clamped(fontSize)
         guard !isApplyingFont, clamped != appliedFontSize else { return false }
         let current = fittedFontSize ?? appliedFontSize
-        if abs(clamped - current) >= Self.fontTolerance, !setFont(size: clamped, family: appliedFontFamily) {
-            return false
+        if abs(clamped - current) >= Self.fontTolerance {
+            let accepted = setFont(size: clamped, family: appliedFontFamily)
+            let matchesShared = terminalController === Self.sharedController
+                && Self.sharedControllerFont?.size == clamped
+                && Self.sharedControllerFont?.family == appliedFontFamily
+            guard accepted || matchesShared else { return false }
         }
         appliedFontSize = clamped
         fittedFontSize = nil
@@ -2348,6 +2416,9 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         let accepted = writeTerminalFont(size, family)
         isApplyingFont = false
         guard accepted else { return false }
+        if terminalController === Self.sharedController {
+            Self.sharedControllerFont = (size, family)
+        }
         widthBeforeFontChange = oldWidth
         if cellPixels?.width == oldWidth {
             // A resize action during update_config can still describe the old cell.
@@ -2448,9 +2519,9 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         return true
     }
 
-    /// Caps Ghostty's per-surface scrollback allocation (2 MB vs Ghostty's 10 MB default)
+    /// Caps Ghostty's per-surface scrollback allocation (1 MB vs Ghostty's 10 MB default)
     /// so retained terminals stay well within iOS Jetsam limits.
-    private static let scrollbackLimitBytes = 2 * 1024 * 1024
+    private static let scrollbackLimitBytes = 1 * 1024 * 1024
 
     /// ghostty treats `font-family` as a set that repeated values append to,
     /// so switching fonts has to clear it with an empty value first or the
@@ -2485,7 +2556,9 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     func receiveTracked(_ data: Data) {
-        terminalSession.receive(data)
+        if !historyScrollView.isDirectMode {
+            terminalSession.receive(data)
+        }
         scheduleViewportSnapshot()
     }
 
@@ -2526,9 +2599,16 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     /// Viewport reads are supplemental to raw-stream discovery. Ghostty
     /// parses host output off-main, so coalescing briefly lets redraw bursts
     /// settle without making terminal rendering wait on link collection.
+    private func readCurrentViewportText() -> String? {
+        if historyScrollView.isDirectMode, let direct = historyScrollView.liveViewportText() {
+            return direct
+        }
+        return terminalSession.readViewportText()
+    }
+
     func reportViewportText() {
         guard callbackBridge.onViewportTextChanged != nil else { return }
-        guard let text = terminalSession.readViewportText() else { return }
+        guard let text = readCurrentViewportText() else { return }
         dialogInteraction?.refresh(text)
         callbackBridge.viewportTextDidChange(text)
     }
@@ -2624,7 +2704,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         }
     }
 
-    private func scheduleViewportSnapshot(after delay: Duration = .milliseconds(50)) {
+    private func scheduleViewportSnapshot(after delay: Duration = .milliseconds(250)) {
         guard callbackBridge.onViewportTextChanged != nil else {
             viewportSnapshotTask?.cancel()
             viewportSnapshotTask = nil
@@ -3227,6 +3307,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         super.layoutSubviews()
         historyScrollView.frame = bounds
         bringSubviewToFront(historyScrollView)
+        layoutCmuxSizeBadge()
         reloadInputViewsAfterWindowResize()
         settleSurfaceScaleAfterResize()
     }
@@ -4340,23 +4421,104 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
         let pane = inputController?.liveCmuxPane
         guard pane !== observedCmuxPane else { return }
         observedCmuxPane?.onGridReceived = nil
+        observedCmuxPane?.onFullRepaint = nil
         observedCmuxPane = pane
+        historyScrollView.isDirectMode = (pane != nil)
         historyScrollView.reset()
+        hideCmuxSizeBadge()
         guard let pane else { return }
         syncHistoryScrollMetrics()
         if let existing = pane.currentGrid {
             historyScrollView.ingestLive(existing)
+            historyScrollView.scrollToLiveBottom(animated: false)
+            updateCmuxSizeBadge(server: (existing.columns, existing.rows))
         }
         pane.onGridReceived = { [weak self] grid in
             self?.ingestCmuxGridForNativeScroll(grid)
         }
+        pane.onFullRepaint = { [weak self] in
+            guard let self, !self.historyScrollView.isViewingHistory else { return }
+            self.historyScrollView.scrollToLiveBottom(animated: false)
+            if !self.historyScrollView.isDirectMode {
+                _ = self.performBindingAction("scroll_to_bottom")
+                self.didPerformBindingAction?("scroll_to_bottom")
+            }
+        }
     }
 
     private func ingestCmuxGridForNativeScroll(_ grid: CmuxGrid) {
-        if !historyScrollView.isHidden {
+        if historyScrollView.isDirectMode || !historyScrollView.isHidden {
             syncHistoryScrollMetrics()
         }
         historyScrollView.ingestLive(grid)
+        updateCmuxSizeBadge(server: (grid.columns, grid.rows))
+    }
+
+    private func layoutCmuxSizeBadge() {
+        if cmuxSizeBadge.superview == nil {
+            var config = UIButton.Configuration.filled()
+            config.cornerStyle = .capsule
+            config.baseBackgroundColor = UIColor.black.withAlphaComponent(0.68)
+            config.baseForegroundColor = UIColor.white.withAlphaComponent(0.9)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 9, bottom: 4, trailing: 9)
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var out = incoming
+                out.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+                return out
+            }
+            cmuxSizeBadge.configuration = config
+            cmuxSizeBadge.isHidden = true
+            cmuxSizeBadge.addTarget(self, action: #selector(cmuxSizeBadgeTapped), for: .touchUpInside)
+            addSubview(cmuxSizeBadge)
+        }
+        let size = cmuxSizeBadge.intrinsicContentSize
+        let x = max(8, bounds.width - size.width - 10)
+        let y: CGFloat = 6
+        cmuxSizeBadge.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        bringSubviewToFront(cmuxSizeBadge)
+    }
+
+    private func updateCmuxSizeBadge(server: (columns: Int, rows: Int)) {
+        lastCmuxServerSize = server
+        guard historyScrollView.isDirectMode, hasTerminalGridMetrics else {
+            hideCmuxSizeBadge()
+            return
+        }
+        let local = terminalGridSize
+        if server.columns == local.columns && server.rows == local.rows {
+            hideCmuxSizeBadge()
+            return
+        }
+        let title = "\(server.columns)×\(server.rows) → \(local.columns)×\(local.rows) ↻"
+        if !cmuxSizeBadge.isHidden {
+            cmuxSizeBadge.configuration?.title = title
+            layoutCmuxSizeBadge()
+            return
+        }
+        cmuxSizeBadgeTask?.cancel()
+        cmuxSizeBadgeTask = Task { @MainActor [weak self] in
+            guard (try? await Task.sleep(for: .milliseconds(1500))) != nil, let self else { return }
+            guard self.historyScrollView.isDirectMode,
+                  self.hasTerminalGridMetrics,
+                  let currentServer = self.lastCmuxServerSize
+            else { return }
+            let currentLocal = self.terminalGridSize
+            guard currentServer.columns != currentLocal.columns || currentServer.rows != currentLocal.rows else { return }
+            self.cmuxSizeBadge.configuration?.title = "\(currentServer.columns)×\(currentServer.rows) → \(currentLocal.columns)×\(currentLocal.rows) ↻"
+            self.cmuxSizeBadge.isHidden = false
+            self.layoutCmuxSizeBadge()
+        }
+    }
+
+    private func hideCmuxSizeBadge() {
+        cmuxSizeBadgeTask?.cancel()
+        cmuxSizeBadgeTask = nil
+        cmuxSizeBadge.isHidden = true
+    }
+
+    @objc private func cmuxSizeBadgeTapped() {
+        observedCmuxPane?.forceResyncSize(reason: "tap")
+        hideCmuxSizeBadge()
     }
 
     private func syncHistoryScrollMetrics() {
@@ -4375,8 +4537,12 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     /// a retained surface moves offscreen.
     func pauseOffscreenResources() {
         observedCmuxPane?.onGridReceived = nil
+        observedCmuxPane?.onFullRepaint = nil
         observedCmuxPane = nil
+        historyScrollView.isDirectMode = false
         historyScrollView.reset()
+        hideCmuxSizeBadge()
+        lastCmuxServerSize = nil
         stopTouchScrollMomentum()
         touchScrollAccumulator.reset()
         viewportSnapshotTask?.cancel()
@@ -4410,7 +4576,7 @@ final class HeelerTerminalView: UITerminalView, TerminalByteSink {
     }
 
     func captureBoundedViewportFallbackText(maxUTF8Bytes: Int = 8_192) -> String? {
-        guard let raw = terminalSession.readViewportText(), !raw.isEmpty else { return nil }
+        guard let raw = readCurrentViewportText(), !raw.isEmpty else { return nil }
         let trimmed = raw.replacingOccurrences(of: "\n+$", with: "", options: .regularExpression)
         guard !trimmed.isEmpty else { return nil }
         guard trimmed.utf8.count > maxUTF8Bytes else { return trimmed }
@@ -4540,6 +4706,9 @@ extension HeelerTerminalView: TerminalSurfaceOpenURLDelegate,
             width: CGFloat(size.cellWidthPixels) / scale,
             height: CGFloat(size.cellHeightPixels) / scale)
         syncHistoryScrollMetrics()
+        if let server = lastCmuxServerSize {
+            updateCmuxSizeBadge(server: server)
+        }
         finishFitMetrics()
         if callbackBridge.gridReportPhase != .live {
             callbackBridge.provideAuthoritativeDeferredSize(

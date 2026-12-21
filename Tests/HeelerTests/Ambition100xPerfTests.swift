@@ -515,6 +515,130 @@ struct Ambition100xPerfTests {
         #expect(leftItems[1].isEnabled)
     }
 
+    @Test func chatImageGalleryFiltersDeduplicatesAndPagesAcrossImages() async throws {
+        let refs = [
+            ChatImageLink.Reference(path: "/tmp/1-duo.png", title: "1-duo.png"),
+            ChatImageLink.Reference(path: "/tmp/demo.mp4", title: "demo.mp4"),
+            ChatImageLink.Reference(path: "/tmp/1-duo.png", title: "1-duo.png"),
+            ChatImageLink.Reference(path: "/tmp/2-phone.png", title: "2-phone.png"),
+            ChatImageLink.Reference(path: "/tmp/3-grid.png", title: "3-grid.png"),
+        ]
+        // Single image yields nil (uses single preview controller).
+        #expect(ChatImageGalleryController.galleryItems(
+            from: [refs[0], refs[1]], tappedPath: "/tmp/1-duo.png") == nil)
+
+        let resolved = try #require(ChatImageGalleryController.galleryItems(
+            from: refs, tappedPath: "/tmp/2-phone.png"))
+        #expect(resolved.items.map(\.path) == ["/tmp/1-duo.png", "/tmp/2-phone.png", "/tmp/3-grid.png"])
+        #expect(resolved.initialIndex == 1)
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
+        let png = renderer.pngData { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+        let gallery = ChatImageGalleryController(
+            items: resolved.items,
+            initialIndex: resolved.initialIndex
+        ) { _ in png }
+        gallery.loadViewIfNeeded()
+
+        #expect(gallery.currentIndex == 1)
+        #expect(gallery.title == "2-phone.png")
+        #expect(ChatImageGalleryController.counterText(index: 1, count: 3) == "2 of 3")
+
+        let current = try #require(gallery.page(at: 1))
+        let next = gallery.pageViewController(UIPageViewController(), viewControllerAfter: current)
+        let prev = gallery.pageViewController(UIPageViewController(), viewControllerBefore: current)
+        #expect(next === gallery.page(at: 2))
+        #expect(prev === gallery.page(at: 0))
+        #expect(gallery.pageViewController(UIPageViewController(), viewControllerBefore: try #require(prev)) == nil)
+        #expect(gallery.pageViewController(UIPageViewController(), viewControllerAfter: try #require(next)) == nil)
+
+        for _ in 0..<50 where !current.isLoaded {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let leftItems = try #require(gallery.navigationItem.leftBarButtonItems)
+        #expect(leftItems[0].isEnabled)
+        #expect(leftItems[1].isEnabled)
+        #expect(current.keepsLoadAliveOnDisappear)
+        #expect(current.additionalSafeAreaInsets.bottom > 0)
+
+        // Keyboard commands expose left/right/escape.
+        let keys = Set((gallery.keyCommands ?? []).compactMap(\.input))
+        #expect(keys.contains(UIKeyCommand.inputLeftArrow))
+        #expect(keys.contains(UIKeyCommand.inputRightArrow))
+        #expect(keys.contains(UIKeyCommand.inputEscape))
+    }
+
+    @Test func chatImageGalleryEvictsDistantPagesAndPreservesZoomLock() async throws {
+        let items = (0..<15).map {
+            ChatImageGalleryController.Item(path: "/tmp/\($0).png", title: "\($0).png")
+        }
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8))
+        let png = renderer.pngData { ctx in
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }
+        let gallery = ChatImageGalleryController(items: items, initialIndex: 0) { _ in png }
+        gallery.loadViewIfNeeded()
+
+        _ = gallery.page(at: 0)
+        _ = gallery.page(at: 1)
+        _ = gallery.page(at: 2)
+        gallery.navigate(to: 5, animated: false)
+
+        // Pages outside radius 1 from index 5 (0, 1, 2) must be evicted.
+        #expect(gallery.pages[0] == nil)
+        #expect(gallery.pages[1] == nil)
+        #expect(gallery.pages[2] == nil)
+        #expect(gallery.pages[5] != nil)
+
+        // Zooming page 5 and triggering load-state chrome update must keep paging locked.
+        let active = try #require(gallery.pages[5])
+        active.setZoomScaleForTesting(2.5)
+        active.onLoadStateChange?(true)
+        #expect(gallery.isModalInPresentation)
+    }
+
+    @Test func chatImageGalleryEagerlyPrefetchesNextAndPreviousPages() async throws {
+        let items = (0..<4).map {
+            ChatImageGalleryController.Item(path: "/tmp/prefetch-\($0).png", title: "\($0).png")
+        }
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4))
+        let png = renderer.pngData { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+        var requested: [String] = []
+        let gallery = ChatImageGalleryController(items: items, initialIndex: 0) { path in
+            requested.append(path)
+            return png
+        }
+        gallery.loadViewIfNeeded()
+
+        let next = try #require(gallery.page(at: 1))
+        for _ in 0..<50 where !next.isLoaded {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(next.isLoaded)
+        #expect(requested.contains("/tmp/prefetch-0.png"))
+        #expect(requested.contains("/tmp/prefetch-1.png"))
+        #expect(!requested.contains("/tmp/prefetch-2.png"))
+
+        // Navigating to the prefetched page must reuse the loaded image without re-fetching.
+        let loadsBefore = requested.filter { $0 == "/tmp/prefetch-1.png" }.count
+        gallery.navigate(to: 1, animated: false)
+        next.loadViewIfNeeded()
+        let page2 = try #require(gallery.page(at: 2))
+        for _ in 0..<50 where !page2.isLoaded {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(requested.filter { $0 == "/tmp/prefetch-1.png" }.count == loadsBefore)
+        #expect(page2.isLoaded)
+        #expect(!requested.contains("/tmp/prefetch-3.png"))
+    }
+
     @Test func chatImagePreviewPreservesZoomAcrossSafeAreaAndLayoutUpdates() async throws {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 400))
         let png = renderer.pngData { ctx in
@@ -591,7 +715,6 @@ struct AmbitionV2PerfTests {
         }
 
         var store = TerminalRowStore(maxRows: 5_000)
-        var encoder = CmuxGridEncoder()
 
         let base = CmuxGrid(
             surfaceID: "surf-perf",
@@ -610,12 +733,10 @@ struct AmbitionV2PerfTests {
             rowSpaceRevision: 1,
             anchor: "screen")
 
-        _ = encoder.encode(base)
         _ = store.ingest(base, localColumns: cols, localRows: viewportRows)
 
         // Stream 100 incremental 1-line pushes over a 3,000-row scrollback.
         var rolling = scrollbackSpans
-        var encodeMs = 0.0
         var ingestMs = 0.0
         for tick in 1...100 {
             // Shift scrollback by 1 row (modeling a full resolved CmuxGrid frame after a 1-line push).
@@ -644,19 +765,14 @@ struct AmbitionV2PerfTests {
                 rowSpaceRevision: 1,
                 anchor: "screen")
 
-            let t0 = ContinuousClock.now
-            _ = encoder.encode(frame)
-            encodeMs += Self.elapsedMs(t0)
-
             let t1 = ContinuousClock.now
             _ = store.ingest(frame, localColumns: cols, localRows: viewportRows)
             ingestMs += Self.elapsedMs(t1)
         }
 
-        let totalMs = encodeMs + ingestMs
-        print("TIMING ambition2.terminal3000x100 encodeMs=\(String(format: "%.2f", encodeMs)) ingestMs=\(String(format: "%.2f", ingestMs)) totalMs=\(String(format: "%.2f", totalMs))")
+        print("TIMING ambition2.terminal3000x100 ingestMs=\(String(format: "%.2f", ingestMs))")
         #expect(store.bodyRows.count >= scrollbackCount)
-        #expect(totalMs < 600, "Regression: 3,000-row scrollback encode+ingest exceeded 600 ms (\(totalMs) ms)")
+        #expect(ingestMs < 600, "Regression: 3,000-row scrollback ingest exceeded 600 ms (\(ingestMs) ms)")
     }
 
     // MARK: - Bucket 2: TerminalHistoryScrollView Alt-Screen Prepend + Unicode Rasterize

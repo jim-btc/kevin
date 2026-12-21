@@ -3,6 +3,17 @@ import Foundation
 
 // MARK: - Settings & Configuration Contracts
 
+/// Whether the Coordinator runs inside an in-app direct LLM loop or delegates to
+/// a real live Agent session on a connected Host (e.g. a cmux `omp`/`claude`/`codex`/`agy` pane).
+enum CoordinatorBackendMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// Live Agent session running on a chosen Host (visible on desktop, indexed by search-sessions).
+    case hostSession
+    /// Built-in in-app tool-calling loop over Studio SSH tunnel or Direct HTTPS.
+    case directModel
+
+    var id: String { rawValue }
+}
+
 /// How the Coordinator reaches its inference / audio models.
 enum CoordinatorEndpointMode: String, CaseIterable, Codable, Identifiable, Sendable {
     /// Authenticated ephemeral `127.0.0.1:0` loopback relay over a dedicated
@@ -63,9 +74,14 @@ extension CoordinatorLocalTTSProvider {
     func prewarm(voice _: String) async {}
 }
 
-/// Confirmation policy for medium-risk write actions (`send_prompt`, `create_session`, `stop_session`).
-/// High-risk `answer_blocked_prompt` ALWAYS requires two-turn deterministic confirmation regardless.
+/// Confirmation policy for medium-risk write actions (`send_prompt`, `send_staged_message`,
+/// `clear_staged_message`, `create_session`, `stop_session`).
+/// High-risk `answer_blocked_prompt`, ambiguous targets, blind unverified handles,
+/// and remote-title-only matches ALWAYS require deterministic confirmation.
 enum CoordinatorConfirmationPolicy: String, CaseIterable, Codable, Identifiable, Sendable {
+    /// Read-then-send, verified-handle writes, and draft clears run immediately;
+    /// blocked dialogs and ambiguous/unverified targets still require confirmation.
+    case confirmApprovalsOnly
     /// Untainted, unambiguous medium writes run immediately; tainted writes and
     /// all blocked-prompt approvals require deterministic confirmation.
     case confirmApprovalsAndTaintedWrites
@@ -130,10 +146,12 @@ enum CoordinatorPersonaDefaults {
         + "Always honest about what you actually checked versus what you have not read yet."
 
     static let baseInstructions =
-        "Lead with what is blocked, failing, or needs a decision, then active work, then idle sessions. "
-        + "When asked to investigate or catch up on a session, use read_session_transcript to pull its real history "
-        + "instead of guessing from a title. End status checks with concrete, actionable next moves. "
-        + "Use clean short paragraphs or bullet lists so replies are effortless to skim on mobile or hear aloud."
+        "Be radically concise, especially for voice. Spoken replies are 1 to 2 short sentences of outcome only (under 40 words), even for a deep dive. "
+        + "Never recite tables, diffs, code, command output, or multi-item details aloud: put them on screen with present_session_card (markdown_body or metrics) and say one line about what they show. "
+        + "When summarizing or listing agents: lead ONLY with blocked or failing items (one short phrase each), mention actively working ones briefly, and collapse idle sessions into a count instead of reading every idle session aloud. "
+        + "Never recite raw paths, hashes, opaque handles, or long titles verbatim when a 3-to-5 word summary is clear. "
+        + "When asked to investigate a specific session, use read_session_transcript instead of guessing; for past sessions across Claude Code, OMP, Codex, or agy, use search_sessions. "
+        + "Skip filler intros and sign-offs."
 }
 
 /// Partial update applied by `edit_persona` or Settings.
@@ -209,6 +227,15 @@ struct CoordinatorSettingsSnapshot: Equatable, Sendable {
     var avatarCustomSymbol: String
     var personality: String
     var baseInstructions: String
+    var backendMode: CoordinatorBackendMode
+    var hostSessionHostID: Host.ID?
+    var hostSessionWorkspaceID: String?
+    var hostSessionHarness: SupportedAgentKind
+    var hostSessionAccountAlias: String
+    var hostSessionModel: String
+    var hostSessionDisableAdvisor: Bool
+    var hostSessionExtraArgs: String
+    var hostSessionPinnedPaneID: String?
 
     init(
         isEnabled: Bool,
@@ -234,7 +261,16 @@ struct CoordinatorSettingsSnapshot: Equatable, Sendable {
         avatarColor: CoordinatorAvatarColor = .emerald,
         avatarCustomSymbol: String = CoordinatorPersonaDefaults.customSymbol,
         personality: String = CoordinatorPersonaDefaults.personality,
-        baseInstructions: String = CoordinatorPersonaDefaults.baseInstructions
+        baseInstructions: String = CoordinatorPersonaDefaults.baseInstructions,
+        backendMode: CoordinatorBackendMode = .directModel,
+        hostSessionHostID: Host.ID? = nil,
+        hostSessionWorkspaceID: String? = nil,
+        hostSessionHarness: SupportedAgentKind = .omp,
+        hostSessionAccountAlias: String = "",
+        hostSessionModel: String = "",
+        hostSessionDisableAdvisor: Bool = true,
+        hostSessionExtraArgs: String = "",
+        hostSessionPinnedPaneID: String? = nil
     ) {
         self.isEnabled = isEnabled
         self.endpointMode = endpointMode
@@ -260,6 +296,15 @@ struct CoordinatorSettingsSnapshot: Equatable, Sendable {
         self.avatarCustomSymbol = avatarCustomSymbol
         self.personality = personality
         self.baseInstructions = baseInstructions
+        self.backendMode = backendMode
+        self.hostSessionHostID = hostSessionHostID
+        self.hostSessionWorkspaceID = hostSessionWorkspaceID
+        self.hostSessionHarness = hostSessionHarness
+        self.hostSessionAccountAlias = hostSessionAccountAlias
+        self.hostSessionModel = hostSessionModel
+        self.hostSessionDisableAdvisor = hostSessionDisableAdvisor
+        self.hostSessionExtraArgs = hostSessionExtraArgs
+        self.hostSessionPinnedPaneID = hostSessionPinnedPaneID
     }
 
     static let `default` = CoordinatorSettingsSnapshot(
@@ -276,10 +321,10 @@ struct CoordinatorSettingsSnapshot: Equatable, Sendable {
         ttsSpeed: 1.0,
         sttMode: .onDevicePreferred,
         ttsMode: .onDeviceKokoro,
-        useCarHandsFreeHFP: false,
-        confirmationPolicy: .confirmApprovalsAndTaintedWrites,
+        useCarHandsFreeHFP: true,
+        confirmationPolicy: .confirmApprovalsOnly,
         proactiveAlertsInDriveMode: true,
-        vadSilenceSeconds: 1.0,
+        vadSilenceSeconds: 0.65,
         disableReasoningForVoice: true)
 }
 
@@ -292,11 +337,13 @@ protocol CoordinatorSettingsReading: AnyObject {
     func hasConsent(for destinationID: String) -> Bool
     func applyPersona(_ patch: CoordinatorPersonaPatch) -> [String]
     func applyVoiceSettings(_ patch: CoordinatorVoiceSettingsPatch) -> [String]
+    func setHostSessionPinnedPaneID(_ paneID: String?)
 }
 
 extension CoordinatorSettingsReading {
     func applyPersona(_ _: CoordinatorPersonaPatch) -> [String] { [] }
     func applyVoiceSettings(_ _: CoordinatorVoiceSettingsPatch) -> [String] { [] }
+    func setHostSessionPinnedPaneID(_ _: String?) {}
 }
 
 // MARK: - Studio / OpenAI Inference Transport Contracts
@@ -467,6 +514,318 @@ struct CoordinatorTranscriptPage: Equatable, Sendable {
     let entries: [CoordinatorTranscriptSnippet]
 }
 
+/// Read-only query against a Host's `search-sessions` SQLite + FTS5 archive
+/// covering Claude Code, OMP, Codex, and Antigravity CLI sessions.
+enum CoordinatorSessionSearchMode: String, Equatable, Sendable {
+    case fts
+    case list
+    case read
+    case sql
+    case stats
+}
+
+struct CoordinatorSessionSearchRequest: Equatable, Sendable {
+    let mode: CoordinatorSessionSearchMode
+    let query: String?
+    let sessionID: String?
+    let harness: String?
+    let project: String?
+    let since: String?
+    let role: String?
+    let fromSeq: Int?
+    let toSeq: Int?
+    let limit: Int
+    let includeSubagents: Bool
+    let noSync: Bool
+}
+
+enum CoordinatorSessionSearchOutput: Equatable, Sendable {
+    case ok(String)
+    case notInstalled
+    case unavailable(String)
+}
+
+/// Safe POSIX script builder for read-only `search-sessions` queries over SSH.
+enum CoordinatorSessionSearchScript {
+    struct ValidationError: Error, Equatable, Sendable {
+        let message: String
+    }
+
+    static let allowedHarnesses: Set<String> = ["claude", "omp", "codex", "agy"]
+    static let allowedRoles: Set<String> = ["user", "assistant", "tool_use", "tool_result", "thinking", "system"]
+
+    static func isReadOnlySQL(_ raw: String) -> Bool {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasPrefix("--") || s.hasPrefix("/*") {
+            if s.hasPrefix("--") {
+                if let nl = s.firstIndex(of: "\n") {
+                    s = String(s[s.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    return false
+                }
+            } else if s.hasPrefix("/*") {
+                guard let end = s.range(of: "*/") else { return false }
+                s = String(s[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let upper = s.uppercased()
+        guard upper.hasPrefix("SELECT ") || upper.hasPrefix("SELECT\n") || upper.hasPrefix("SELECT\t")
+            || upper.hasPrefix("WITH ") || upper.hasPrefix("WITH\n") || upper.hasPrefix("WITH\t")
+        else { return false }
+        let forbidden = ["INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "ATTACH ", "DETACH ", "PRAGMA ", "VACUUM", "REINDEX", "REPLACE "]
+        return !forbidden.contains(where: { upper.contains($0) })
+    }
+
+    static func shellQuote(_ value: String) -> String {
+        let clean = value.replacingOccurrences(of: "\0", with: "")
+        return "'" + clean.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func buildArguments(for request: CoordinatorSessionSearchRequest) -> Result<[String], ValidationError> {
+        let clampedLimit = max(1, min(request.limit, 50))
+        var args: [String] = []
+        switch request.mode {
+        case .fts:
+            let query = (request.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { return .failure(ValidationError(message: "fts mode requires a non-empty query")) }
+            args = ["fts", query, "--limit", "\(clampedLimit)"]
+            if let harness = normalizedAllowed(request.harness, allowed: allowedHarnesses) {
+                args.append(contentsOf: ["--harness", harness])
+            } else if let raw = request.harness, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failure(ValidationError(message: "unknown harness; use claude, omp, codex, or agy"))
+            }
+            if let project = trimmedNonEmpty(request.project) {
+                args.append(contentsOf: ["--project", project])
+            }
+            if let since = trimmedNonEmpty(request.since) {
+                args.append(contentsOf: ["--since", since])
+            }
+            if let role = normalizedAllowed(request.role, allowed: allowedRoles) {
+                args.append(contentsOf: ["--role", role])
+            } else if let raw = request.role, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failure(ValidationError(message: "unknown role; use user, assistant, tool_use, tool_result, or thinking"))
+            }
+            if request.includeSubagents {
+                args.append("--include-subagents")
+            }
+            if request.noSync {
+                args.append("--no-sync")
+            }
+        case .list:
+            args = ["list", "--limit", "\(clampedLimit)"]
+            if let harness = normalizedAllowed(request.harness, allowed: allowedHarnesses) {
+                args.append(contentsOf: ["--harness", harness])
+            } else if let raw = request.harness, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failure(ValidationError(message: "unknown harness; use claude, omp, codex, or agy"))
+            }
+            if let project = trimmedNonEmpty(request.project) {
+                args.append(contentsOf: ["--project", project])
+            }
+            if let since = trimmedNonEmpty(request.since) {
+                args.append(contentsOf: ["--since", since])
+            }
+            if request.includeSubagents {
+                args.append("--include-subagents")
+            }
+            if request.noSync {
+                args.append("--no-sync")
+            }
+        case .read:
+            let sessionID = (request.sessionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sessionID.isEmpty else { return .failure(ValidationError(message: "read mode requires session_id")) }
+            args = ["read", sessionID, "--limit", "\(clampedLimit)"]
+            if let fromSeq = request.fromSeq, fromSeq >= 0 {
+                args.append(contentsOf: ["--from-seq", "\(fromSeq)"])
+            }
+            if let toSeq = request.toSeq, toSeq >= 0 {
+                args.append(contentsOf: ["--to-seq", "\(toSeq)"])
+            }
+            if let role = normalizedAllowed(request.role, allowed: allowedRoles) {
+                args.append(contentsOf: ["--role", role])
+            } else if let raw = request.role, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .failure(ValidationError(message: "unknown role; use user, assistant, tool_use, tool_result, or thinking"))
+            }
+            if request.noSync {
+                args.append("--no-sync")
+            }
+        case .sql:
+            let sql = (request.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sql.isEmpty else {
+                return .failure(ValidationError(message: "sql mode requires a read-only SELECT or WITH query"))
+            }
+            guard isReadOnlySQL(sql) else {
+                return .failure(ValidationError(message: "sql mode only allows read-only SELECT or WITH queries"))
+            }
+            args = ["sql", sql]
+            if request.noSync {
+                args.append("--no-sync")
+            }
+        case .stats:
+            args = ["stats"]
+            if request.noSync {
+                args.append("--no-sync")
+            }
+        }
+        return .success(args)
+    }
+
+    static func scriptData(for request: CoordinatorSessionSearchRequest) -> Result<Data, ValidationError> {
+        switch buildArguments(for: request) {
+        case .failure(let error):
+            return .failure(error)
+        case .success(let args):
+            let quotedArgs = args.map(shellQuote).joined(separator: " ")
+            let script = """
+            BIN=""
+            if command -v search-sessions >/dev/null 2>&1; then
+                BIN=$(command -v search-sessions)
+            else
+                for candidate in "$HOME/.cargo/bin/search-sessions" "$HOME/.local/bin/search-sessions" /opt/homebrew/bin/search-sessions /usr/local/bin/search-sessions; do
+                    if [ -x "$candidate" ]; then
+                        BIN="$candidate"
+                        break
+                    fi
+                done
+            fi
+            if [ -z "$BIN" ]; then
+                printf '__KEVIN_SEARCH_SESSIONS_NOT_INSTALLED__\\n'
+                exit 127
+            fi
+            "$BIN" \(quotedArgs)
+            """
+            return .success(Data(script.utf8))
+        }
+    }
+
+    private static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        return value
+    }
+
+    private static func normalizedAllowed(_ raw: String?, allowed: Set<String>) -> String? {
+        guard let value = trimmedNonEmpty(raw)?.lowercased(), allowed.contains(value) else {
+            return nil
+        }
+        return value
+    }
+}
+
+/// Configuration for launching a dedicated live Coordinator session on a Host.
+struct CoordinatorHostSessionLaunchConfig: Equatable, Sendable {
+    var hostID: Host.ID
+    var workspaceID: String?
+    var harness: SupportedAgentKind
+    var accountAlias: String
+    var model: String
+    var disableAdvisor: Bool
+    var extraArgs: String
+    var displayName: String
+
+    /// Unmistakable cmux/tab/workspace chrome so the Coordinator session stands out on desktop.
+    var sessionTitle: String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmed.isEmpty ? CoordinatorPersonaDefaults.name : trimmed
+        return "⚡️ \(name) Coordinator"
+    }
+}
+
+/// One live transcript item observed from a Host Coordinator session.
+struct CoordinatorHostSessionEntry: Equatable, Sendable {
+    enum Kind: String, Equatable, Sendable {
+        case user
+        case assistant
+        case tool
+    }
+
+    let id: String
+    let kind: Kind
+    let text: String
+    let toolLabel: String?
+    let isRunning: Bool
+}
+
+/// Live state snapshot of a Host Coordinator session's transcript & agent status.
+struct CoordinatorHostSessionSnapshot: Equatable, Sendable {
+    let status: AgentStatus
+    let isFollowing: Bool
+    let entries: [CoordinatorHostSessionEntry]
+    let blockedPrompt: String?
+}
+
+/// One compact metric chip or mini-bar displayed on a Car Mode session card.
+struct CoordinatorSessionCardMetric: Identifiable, Equatable, Codable, Sendable {
+    let id: String
+    let label: String
+    let value: String
+    /// Optional 0.0...1.0 progress ratio to render a thin infographic bar.
+    let progress: Double?
+    /// Optional accent hint: "red", "orange", "green", "blue", or nil.
+    let tone: String?
+
+    init(
+        id: String? = nil,
+        label: String,
+        value: String,
+        progress: Double? = nil,
+        tone: String? = nil
+    ) {
+        self.id = id ?? "\(label):\(value)"
+        self.label = label
+        self.value = value
+        self.progress = progress.map { min(max($0, 0.0), 1.0) }
+        self.tone = tone
+    }
+}
+
+/// Visual highlight attached by Kev to one session card in the Car Mode carousel
+/// (key result summary, Markdown table/details, KPI metrics, mini-infographic bars).
+struct CoordinatorSessionCardHighlight: Identifiable, Equatable, Sendable {
+    enum Tone: String, Equatable, Codable, Sendable {
+        case urgent
+        case warning
+        case info
+        case success
+    }
+
+    let id: ConsoleAgent.ID
+    let headline: String
+    let markdownBody: String?
+    let metrics: [CoordinatorSessionCardMetric]
+    let tone: Tone
+    let updatedAt: Date
+
+    init(
+        agentID: ConsoleAgent.ID,
+        headline: String,
+        markdownBody: String? = nil,
+        metrics: [CoordinatorSessionCardMetric] = [],
+        tone: Tone = .info,
+        updatedAt: Date = Date()
+    ) {
+        self.id = agentID
+        self.headline = headline
+        self.markdownBody = markdownBody
+        self.metrics = metrics
+        self.tone = tone
+        self.updatedAt = updatedAt
+    }
+}
+
+/// One-shot navigation request issued by voice or tool calls for the Car Mode carousel.
+struct CoordinatorCarouselCommand: Equatable, Sendable {
+    enum Action: Equatable, Sendable {
+        case next
+        case previous
+        case focusAgent(ConsoleAgent.ID)
+        case showUrgent
+    }
+
+    let nonce: UInt64
+    let action: Action
+}
+
 /// Injectable bridge over `ConsoleStore` & `ActionQueueStore` so Track B is
 /// 100% unit-testable without live SSH transports.
 @MainActor
@@ -515,6 +874,17 @@ protocol CoordinatorConsoleBridge: AnyObject {
     func focusAgent(_ agentID: ConsoleAgent.ID, surface: AgentDetailSurface?)
     func readAppSettings() -> CoordinatorAppSettingsSummary?
     func applyAppSettings(_ patch: CoordinatorAppSettingsPatch) -> [String]
+    func searchHostSessions(
+        _ request: CoordinatorSessionSearchRequest,
+        on hostID: Host.ID
+    ) async throws -> CoordinatorSessionSearchOutput
+    func discoverAgentLaunchOptions(on hostID: Host.ID) async throws -> HerdrCoreLaunch.InstalledAgents
+    func launchCoordinatorHostSession(_ config: CoordinatorHostSessionLaunchConfig) async throws -> ConsoleAgent.ID
+    func beginObservingHostSession(_ agentID: ConsoleAgent.ID) -> UUID?
+    func endObservingHostSession(_ agentID: ConsoleAgent.ID, viewerID: UUID)
+    func snapshotHostSession(_ agentID: ConsoleAgent.ID) -> CoordinatorHostSessionSnapshot?
+    func deliverBugReportPrompt(_ note: String) async -> Bool
+    func lastMessagePreview(for agent: ConsoleAgent) -> (text: String, activityAt: Date?)?
 }
 
 extension CoordinatorConsoleBridge {
@@ -523,6 +893,23 @@ extension CoordinatorConsoleBridge {
     func clearStagedDraft(for _: ConsoleAgent.ID) -> Bool { false }
     func readAppSettings() -> CoordinatorAppSettingsSummary? { nil }
     func applyAppSettings(_ _: CoordinatorAppSettingsPatch) -> [String] { [] }
+    func deliverBugReportPrompt(_ _: String) async -> Bool { false }
+    func lastMessagePreview(for _: ConsoleAgent) -> (text: String, activityAt: Date?)? { nil }
+    func searchHostSessions(
+        _ _: CoordinatorSessionSearchRequest,
+        on _: Host.ID
+    ) async throws -> CoordinatorSessionSearchOutput {
+        .unavailable("session search is not configured")
+    }
+    func discoverAgentLaunchOptions(on _: Host.ID) async throws -> HerdrCoreLaunch.InstalledAgents {
+        HerdrCoreLaunch.InstalledAgents(kinds: [], openCodeVersion: nil, aliases: [])
+    }
+    func launchCoordinatorHostSession(_ _: CoordinatorHostSessionLaunchConfig) async throws -> ConsoleAgent.ID {
+        throw TransportError.hostFeatureUnavailable(feature: String(localized: "Host Coordinator session"))
+    }
+    func beginObservingHostSession(_ _: ConsoleAgent.ID) -> UUID? { nil }
+    func endObservingHostSession(_ _: ConsoleAgent.ID, viewerID _: UUID) {}
+    func snapshotHostSession(_ _: ConsoleAgent.ID) -> CoordinatorHostSessionSnapshot? { nil }
 
     func loadSessionTranscript(
         for agentID: ConsoleAgent.ID,
@@ -556,18 +943,54 @@ extension CoordinatorConsoleBridge {
 
 // MARK: - Audio Pipeline & Hardware Test Seams
 
+/// Per-stage latency measurements for the most recent voice turn, surfaced in
+/// Drive Mode Speech Settings and diagnostics so voice responsiveness is measurable.
+struct CoordinatorTurnTimings: Equatable, Sendable {
+    var sttMs: Int?
+    var llmFirstTokenMs: Int?
+    var ttsFirstChunkMs: Int?
+    var totalEndToEndMs: Int?
+
+    var summaryLine: String {
+        var parts: [String] = []
+        if let totalEndToEndMs {
+            parts.append(String(format: "Total %.2fs", Double(totalEndToEndMs) / 1000.0))
+        }
+        if let sttMs {
+            parts.append("STT \(sttMs)ms")
+        }
+        if let llmFirstTokenMs {
+            parts.append("LLM \(llmFirstTokenMs)ms")
+        }
+        if let ttsFirstChunkMs {
+            parts.append("TTS \(ttsFirstChunkMs)ms")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// Events pushed from `CoordinatorAudioIO` to `CoordinatorStore`.
 enum CoordinatorAudioEvent: Equatable, Sendable {
     case levelChanged(Double)
     case playbackLevelChanged(Double)
+    case speechEndpointDetected
     case transcriptUpdated(settled: String, revising: String)
     case utteranceFinished(settledText: String?, wavData: Data?)
     case speechPlaybackStarted
+    case speechSentenceStarted(index: Int, duration: TimeInterval)
     case speechPlaybackFinished
     case bargeInTriggered
     case voiceBargeInStarted
     case routeOrInterruptionRecovered
     case failed(String)
+}
+
+/// Context hint telling the audio pipeline whether a user utterance is normal
+/// conversation or a response to an active confirmation prompt.
+enum CoordinatorEndpointingContext: Equatable, Sendable {
+    case normal
+    case confirmSimple
+    case confirmWithCode
 }
 
 /// High-level voice I/O contract implemented by Track C's `CoordinatorAudioPipeline`
@@ -585,12 +1008,20 @@ protocol CoordinatorAudioIO: AnyObject {
     func finishSpeechQueue() async
     func playEarcon(_ kind: CoordinatorEarconKind)
     func setVoiceBargeInEnabled(_ enabled: Bool)
+    func setVADSilenceDuration(_ seconds: TimeInterval)
+    func setEndpointingContext(_ context: CoordinatorEndpointingContext)
+    func stopSpeakingOnly() async
     func cancelAllAudio() async
     func teardownForBackground() async
 }
 
 extension CoordinatorAudioIO {
     func setVoiceBargeInEnabled(_: Bool) {}
+    func setVADSilenceDuration(_: TimeInterval) {}
+    func setEndpointingContext(_: CoordinatorEndpointingContext) {}
+    func stopSpeakingOnly() async {
+        await cancelAllAudio()
+    }
 }
 
 enum CoordinatorEarconKind: Equatable, Sendable {
@@ -608,8 +1039,13 @@ protocol CoordinatorAudioEngineProtocol: AnyObject {
     func startInputTap(onPCM: @escaping @Sendable (Data, Double) -> Void) throws
     func stopInputTap()
     func scheduleBuffer(_ buffer: AVAudioPCMBuffer, completion: @escaping @Sendable () -> Void) throws
+    func setPlaybackVolume(_ volume: Float)
     func stopPlayback()
     func shutdown()
+}
+
+extension CoordinatorAudioEngineProtocol {
+    func setPlaybackVolume(_: Float) {}
 }
 
 /// Hardware-free speech synthesis seam for deterministic `CoordinatorAudioTests`.
@@ -652,9 +1088,11 @@ protocol CoordinatorBackend: AnyObject {
         onToolActivity: @escaping @MainActor (String) -> Void
     ) async -> CoordinatorTurnResult
     func cancelCurrentTurn() async
+    func recordExternalOutcome(_ summary: String)
 }
 
 extension CoordinatorBackend {
+    func recordExternalOutcome(_ _: String) {}
     func runTurn(
         userText: String,
         onTextDelta _: (@MainActor (String) -> Void)?,

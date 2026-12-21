@@ -18,7 +18,7 @@ protocol CoordinatorEngineNotificationSource: AnyObject {
 final class CoordinatorSystemAudioEngine: CoordinatorAudioEngineProtocol, CoordinatorEngineNotificationSource {
     private let engine: AVAudioEngine
     private let player: AVAudioPlayerNode
-    private let format: AVAudioFormat?
+    private var format: AVAudioFormat?
     private var tapInstalled = false
 
     init() {
@@ -44,7 +44,20 @@ final class CoordinatorSystemAudioEngine: CoordinatorAudioEngineProtocol, Coordi
         guard let pcmFormat = VoicePCM.format else { throw VoiceRecorderError.microphoneUnavailable }
         let input = engine.inputNode
         if !input.isVoiceProcessingEnabled {
+            let wasRunning = engine.isRunning
+            if wasRunning {
+                player.stop()
+                engine.stop()
+            }
             try? input.setVoiceProcessingEnabled(true)
+            let mixerFormat = engine.mainMixerNode.outputFormat(forBus: 0)
+            let sampleRate = mixerFormat.sampleRate > 0 ? mixerFormat.sampleRate : 48_000
+            let channels: AVAudioChannelCount = mixerFormat.channelCount > 0 ? min(mixerFormat.channelCount, 2) : 2
+            if let refreshed = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: channels) {
+                engine.disconnectNodeOutput(player)
+                engine.connect(player, to: engine.mainMixerNode, format: refreshed)
+                self.format = refreshed
+            }
         }
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -85,6 +98,10 @@ final class CoordinatorSystemAudioEngine: CoordinatorAudioEngineProtocol, Coordi
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
             completion()
         }
+    }
+
+    func setPlaybackVolume(_ volume: Float) {
+        player.volume = max(0, min(1, volume))
     }
 
     func stopPlayback() {
@@ -137,16 +154,23 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
     private let makeTranscriber: @MainActor () -> (any VoiceStreamRecognizer)?
     private let requestPermissionProvider: @MainActor () async -> Bool
     private let speechQueue: CoordinatorSpeechQueue
+    private let neuralVAD: CoordinatorNeuralVAD
 
     private var engine: (any CoordinatorAudioEngineProtocol)?
     private var settings: CoordinatorSettingsSnapshot = .default
     private var vad = CoordinatorVAD()
+    private var neuralVADLoadTask: Task<Void, Never>?
     private var sttMode: STTMode = .studioWAV
     private var isTapInstalled = false
     private var holdsLease = false
     private var isInterrupted = false
     private var voiceBargeInEnabled = false
+    private var endpointingContext: CoordinatorEndpointingContext = .normal
     private var isCancellingForVoiceBargeIn = false
+    private var pendingBargeInVerification = false
+    private var fastCloseTriggered = false
+    private var duckTask: Task<Void, Never>?
+    private var isPlaybackDucked = false
     private var listenGeneration = 0
     private var sentenceIndex = 0
     private var activeEarcons = 0
@@ -158,10 +182,16 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
     private var activeRecognizer: (any VoiceStreamRecognizer)?
     private var activeSink: VoiceAudioSink?
     private var recognizerPendingPCM: [Data] = []
+    private var latestRecognizerText = ""
     private var utteranceEnded = false
     private var recognizerFinishStarted = false
     private var recognizerStartTask: Task<Void, Never>?
     private var recognizerFinishTask: Task<Void, Never>?
+    private var prewarmGeneration = 0
+    private var prewarmTask: Task<Void, Never>?
+    private var prewarmedRecognizer: (any VoiceStreamRecognizer)?
+    private var prewarmedSink: VoiceAudioSink?
+    private var prewarmedTextHandler: ((VoiceHeard) -> Void)?
     private var utterancePCM = Data()
 
     init(
@@ -172,7 +202,8 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         clock: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         modelStatus: @escaping @MainActor (String) async -> VoiceInputModelStatus = CoordinatorAudioPipeline.defaultModelStatus,
         makeTranscriber: @escaping @MainActor () -> (any VoiceStreamRecognizer)? = CoordinatorAudioPipeline.defaultTranscriber,
-        requestPermission: @escaping @MainActor () async -> Bool = CoordinatorAudioPipeline.defaultRecordPermission
+        requestPermission: @escaping @MainActor () async -> Bool = CoordinatorAudioPipeline.defaultRecordPermission,
+        neuralVAD: CoordinatorNeuralVAD = CoordinatorNeuralVAD()
     ) {
         self.audioSession = audioSession
         self.engineFactory = engineFactory
@@ -181,11 +212,15 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         self.modelStatus = modelStatus
         self.makeTranscriber = makeTranscriber
         self.requestPermissionProvider = requestPermission
+        self.neuralVAD = neuralVAD
         let resolvedSynthesizer: any CoordinatorSpeechSynthesizerProtocol = synthesizer ?? CoordinatorSystemSpeechSynthesizer()
         let queue = CoordinatorSpeechQueue(synthesizer: resolvedSynthesizer)
         self.speechQueue = queue
         queue.onSpeechStarted = { [weak self] in
             self?.speechDidStart()
+        }
+        queue.onSentenceStarted = { [weak self] index, duration in
+            self?.onEvent?(.speechSentenceStarted(index: index, duration: duration))
         }
         queue.onSpeechFinished = { [weak self] in
             self?.speechDidFinish()
@@ -241,12 +276,26 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
             throw error
         }
 
-        vad.configuration.silenceDuration = settings.vadSilenceSeconds > 0 ? settings.vadSilenceSeconds : 1.0
+        vad.configuration.silenceDuration = settings.vadSilenceSeconds > 0 ? settings.vadSilenceSeconds : 0.65
         vad.configuration.allowsVoiceBargeIn = voiceBargeInEnabled
         vad.beginListening()
+        neuralVAD.reset()
+        if neuralVADLoadTask == nil, !neuralVAD.isReady {
+            let detector = neuralVAD
+            neuralVADLoadTask = Task.detached(priority: .utility) { [weak self] in
+                _ = await detector.loadIfInstalled()
+                await MainActor.run { [weak self] in
+                    self?.neuralVADLoadTask = nil
+                }
+            }
+        }
         utterancePCM.removeAll()
+        pendingBargeInVerification = false
         isInterrupted = false
         isListening = true
+        if sttMode == .onDevice && voiceBargeInEnabled {
+            prewarmNextRecognizerIfNeeded()
+        }
     }
 
     func setVoiceBargeInEnabled(_ enabled: Bool) {
@@ -254,9 +303,20 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         vad.configuration.allowsVoiceBargeIn = enabled
     }
 
+    func setVADSilenceDuration(_ seconds: TimeInterval) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        vad.configuration.silenceDuration = min(max(seconds, 0.1), 10.0)
+    }
+
+    func setEndpointingContext(_ context: CoordinatorEndpointingContext) {
+        endpointingContext = context
+    }
+
     func stopListening() async {
         listenGeneration += 1
         isInterrupted = false
+        pendingBargeInVerification = false
+        cancelPrewarmedRecognizer()
         guard isListening || activeRecognizer != nil else { return }
         stopTapAndVAD()
         if sttMode == .onDevice, activeRecognizer != nil {
@@ -308,14 +368,32 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         }
     }
 
+    func stopSpeakingOnly() async {
+        invalidateEarcons()
+        if isSpeaking {
+            isCancellingForVoiceBargeIn = true
+            speechQueue.cancelAll()
+            isCancellingForVoiceBargeIn = false
+            vad.endSpeaking(at: clock())
+        } else {
+            speechQueue.cancelAll()
+        }
+        restorePlaybackVolume()
+        releaseLeaseIfIdle()
+    }
+
     func cancelAllAudio() async {
         listenGeneration += 1
         isInterrupted = false
+        pendingBargeInVerification = false
+        fastCloseTriggered = false
+        cancelPrewarmedRecognizer()
         let hadAudio = isListening || isSpeaking || activeRecognizer != nil
         cancelActiveUtterance()
         stopTapAndVAD()
         invalidateEarcons()
         speechQueue.cancelAll()
+        restorePlaybackVolume()
         if hadAudio {
             onEvent?(.bargeInTriggered)
         }
@@ -324,10 +402,16 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
 
     func teardownForBackground() async {
         listenGeneration += 1
+        neuralVADLoadTask?.cancel()
+        neuralVADLoadTask = nil
+        pendingBargeInVerification = false
+        fastCloseTriggered = false
+        cancelPrewarmedRecognizer()
         cancelActiveUtterance()
         stopTapAndVAD()
         invalidateEarcons()
         speechQueue.cancelAll()
+        restorePlaybackVolume()
         remoteCommands.endHoldingNowPlaying()
         configurationObserver = nil
         engine?.shutdown()
@@ -337,6 +421,7 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         isInterrupted = false
         sentenceIndex = 0
         vad.reset()
+        await neuralVAD.unloadFromMemory()
         releaseLease()
     }
 
@@ -437,6 +522,7 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         }
         isListening = false
         vad.stopListening()
+        neuralVAD.reset()
     }
 
     private func installInterruptionObserver() {
@@ -504,12 +590,14 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
             }
         }
         invalidateEarcons()
+        restorePlaybackVolume()
         engine?.shutdown()
         isTapInstalled = false
         let replacement = engineFactory()
         engine = replacement
         speechQueue.replaceEngine(replacement)
         observeConfigurationChanges(for: replacement)
+        replacement.setPlaybackVolume(1.0)
         if shouldListen {
             do {
                 try installInputTap(on: replacement)
@@ -546,7 +634,11 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
 
     private func speechDidStart() {
         isSpeaking = true
+        restorePlaybackVolume()
         cancelActiveUtterance()
+        if isListening, vad.phase == .idle {
+            vad.beginListening()
+        }
         vad.beginSpeaking(at: clock())
         remoteCommands.beginHoldingNowPlaying { [weak self] command in
             self?.handleRemoteCommand(command)
@@ -557,6 +649,7 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
     private func speechDidFinish() {
         guard isSpeaking else { return }
         isSpeaking = false
+        restorePlaybackVolume()
         if !isCancellingForVoiceBargeIn {
             vad.endSpeaking(at: clock())
         }
@@ -565,6 +658,28 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
             onEvent?(.speechPlaybackFinished)
         }
         releaseLeaseIfIdle()
+    }
+
+    private func duckPlaybackVolume() {
+        duckTask?.cancel()
+        isPlaybackDucked = true
+        let steps: [Float] = [0.84, 0.68, 0.52, 0.36, 0.20]
+        engine?.setPlaybackVolume(steps[0])
+        duckTask = Task { @MainActor [weak self] in
+            for level in steps.dropFirst() {
+                try? await Task.sleep(for: .milliseconds(15))
+                guard !Task.isCancelled, let self, self.isPlaybackDucked else { return }
+                self.engine?.setPlaybackVolume(level)
+            }
+            self?.duckTask = nil
+        }
+    }
+
+    private func restorePlaybackVolume() {
+        duckTask?.cancel()
+        duckTask = nil
+        isPlaybackDucked = false
+        engine?.setPlaybackVolume(1.0)
     }
 
     private func handleRemoteCommand(_ command: CoordinatorRemoteCommand) {
@@ -608,26 +723,54 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
 
     private func receivePCM(_ data: Data) {
         guard isListening, !isInterrupted else { return }
-        let output = vad.process(pcm: data, at: clock())
+        let silenceAdjustment = sttMode == .onDevice
+            ? CoordinatorVAD.silenceAdjustment(
+                for: latestRecognizerText,
+                baseSilence: vad.configuration.silenceDuration,
+                context: endpointingContext)
+            : 0
+        let speechProbability = neuralVAD.ingestAndLatestProbability(data)
+        let output = vad.process(
+            pcm: data,
+            at: clock(),
+            trailingSilenceExtension: silenceAdjustment,
+            speechProbability: speechProbability)
         guard !output.isGated else { return }
         onEvent?(.levelChanged(output.level))
         if output.bargeInTriggered {
-            if isSpeaking {
-                isCancellingForVoiceBargeIn = true
-                speechQueue.cancelAll()
-                isCancellingForVoiceBargeIn = false
-            }
-            onEvent?(.voiceBargeInStarted)
-            guard beginUtterance(prefix: output.utterancePCM ?? Data()) else { return }
-        } else if output.speechStarted {
-            if voiceBargeInEnabled {
+            if sttMode == .onDevice && isSpeaking {
+                // Speech-confirmed barge-in: duck Kev while our pre-warmed
+                // recognizer checks for real words; road bumps & backchannels never cut off speech.
+                pendingBargeInVerification = true
+                duckPlaybackVolume()
+                guard beginUtterance(prefix: output.utterancePCM ?? Data()) else {
+                    pendingBargeInVerification = false
+                    restorePlaybackVolume()
+                    return
+                }
+            } else {
+                pendingBargeInVerification = false
+                if isSpeaking {
+                    isCancellingForVoiceBargeIn = true
+                    speechQueue.cancelAll()
+                    isCancellingForVoiceBargeIn = false
+                }
+                restorePlaybackVolume()
                 onEvent?(.voiceBargeInStarted)
+                guard beginUtterance(prefix: output.utterancePCM ?? Data()) else { return }
             }
+        } else if output.speechStarted {
+            // Never kill an in-flight thinking/tool turn on raw unverified mic energy:
+            // let STT transcribe first so car noise cannot cancel tool calls.
             guard beginUtterance(prefix: output.utterancePCM ?? Data()) else { return }
         } else if let chunk = output.utterancePCM {
             appendUtterance(chunk)
         }
         if output.speechEnded {
+            fastCloseTriggered = silenceAdjustment < 0
+            if !pendingBargeInVerification {
+                onEvent?(.speechEndpointDetected)
+            }
             endUtterance(completePCM: output.utterance)
             if voiceBargeInEnabled {
                 // Keep the mic tap warm in full-duplex hands-free mode so
@@ -638,7 +781,18 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
                 releaseLeaseIfIdle()
             }
         } else if output.timedOut {
+            let wasUnconfirmedBargeIn = pendingBargeInVerification
+            pendingBargeInVerification = false
+            fastCloseTriggered = false
             cancelActiveUtterance()
+            if wasUnconfirmedBargeIn {
+                restorePlaybackVolume()
+                if isSpeaking {
+                    vad.resumeSpeakingMute(at: clock())
+                    utterancePCM.removeAll()
+                    return
+                }
+            }
             if voiceBargeInEnabled {
                 vad.beginListening()
                 utterancePCM.removeAll()
@@ -650,24 +804,70 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
         }
     }
 
+    private func confirmPendingVoiceBargeIn() {
+        guard pendingBargeInVerification else { return }
+        pendingBargeInVerification = false
+        if isSpeaking {
+            isCancellingForVoiceBargeIn = true
+            speechQueue.cancelAll()
+            isCancellingForVoiceBargeIn = false
+        }
+        restorePlaybackVolume()
+        onEvent?(.voiceBargeInStarted)
+    }
+
     @discardableResult
     private func beginUtterance(prefix: Data) -> Bool {
         switch sttMode {
         case .onDevice:
+            recognizerGeneration += 1
+            let generation = recognizerGeneration
+            recognizerStartTask?.cancel()
+            recognizerStartTask = nil
+            latestRecognizerText = ""
+            utteranceEnded = false
+            recognizerFinishStarted = false
+
+            // Fast path 1: adopt an already-ready pre-warmed SpeechAnalyzer (0ms startup lag).
+            if let warmRecognizer = prewarmedRecognizer, let warmSink = prewarmedSink {
+                prewarmedRecognizer = nil
+                prewarmedSink = nil
+                prewarmTask = nil
+                activeRecognizer = warmRecognizer
+                activeSink = warmSink
+                recognizerPendingPCM = []
+                prewarmedTextHandler = { [weak self] heard in
+                    self?.handleRecognizerText(heard, generation: generation)
+                }
+                if !prefix.isEmpty, let buffer = Self.pcmBuffer(from: prefix) {
+                    warmSink(buffer)
+                }
+                return true
+            }
+
+            // Fast path 2: adopt an in-flight pre-warm without cancelling or duplicating SpeechAnalyzer.
+            if let inFlightRecognizer = prewarmedRecognizer, prewarmTask != nil {
+                prewarmedRecognizer = nil
+                prewarmTask = nil
+                prewarmGeneration += 1
+                activeRecognizer = inFlightRecognizer
+                activeSink = nil
+                recognizerPendingPCM = prefix.isEmpty ? [] : [prefix]
+                prewarmedTextHandler = { [weak self] heard in
+                    self?.handleRecognizerText(heard, generation: generation)
+                }
+                return true
+            }
+
             guard let recognizer = makeTranscriber() else {
                 stopTapAndVAD()
                 releaseLeaseIfIdle()
                 onEvent?(.failed(Self.failClosedMessage))
                 return false
             }
-            recognizerGeneration += 1
-            let generation = recognizerGeneration
-            recognizerStartTask?.cancel()
             activeRecognizer = recognizer
             activeSink = nil
             recognizerPendingPCM = prefix.isEmpty ? [] : [prefix]
-            utteranceEnded = false
-            recognizerFinishStarted = false
             recognizerStartTask = Task { @MainActor [weak self] in
                 await self?.startRecognizer(recognizer, generation: generation)
             }
@@ -676,6 +876,92 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
             utterancePCM = prefix
             return true
         }
+    }
+
+    private func handleRecognizerText(_ heard: VoiceHeard, generation: Int) {
+        guard recognizerGeneration == generation else { return }
+        let combined = heard.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !combined.isEmpty {
+            latestRecognizerText = combined
+        }
+        if pendingBargeInVerification {
+            if !combined.isEmpty,
+                CoordinatorVAD.classifyBargeInTranscript(combined, context: endpointingContext) == .overrideOrSpeech
+            {
+                confirmPendingVoiceBargeIn()
+            }
+            return
+        }
+        onEvent?(.transcriptUpdated(settled: heard.settled, revising: heard.revising))
+    }
+
+    private func prewarmNextRecognizerIfNeeded() {
+        guard sttMode == .onDevice,
+            voiceBargeInEnabled,
+            isListening,
+            prewarmedRecognizer == nil,
+            prewarmTask == nil,
+            let recognizer = makeTranscriber()
+        else { return }
+        prewarmGeneration += 1
+        let gen = prewarmGeneration
+        prewarmedRecognizer = recognizer
+        prewarmedTextHandler = nil
+        prewarmTask = Task { @MainActor [weak self] in
+            do {
+                let sink = try await recognizer.start { [weak self] heard in
+                    self?.prewarmedTextHandler?(heard)
+                }
+                guard let self else {
+                    recognizer.cancel()
+                    return
+                }
+                // Case A: utterance adopted this recognizer while start() was in flight.
+                if self.activeRecognizer === recognizer {
+                    self.activeSink = sink
+                    let pending = self.recognizerPendingPCM
+                    self.recognizerPendingPCM.removeAll()
+                    for chunk in pending {
+                        if let buffer = Self.pcmBuffer(from: chunk) {
+                            sink(buffer)
+                        }
+                    }
+                    if self.utteranceEnded, !self.recognizerFinishStarted {
+                        self.recognizerFinishStarted = true
+                        await self.finishRecognizer(recognizer, generation: self.recognizerGeneration)
+                    }
+                    return
+                }
+                guard self.prewarmGeneration == gen, self.isListening else {
+                    recognizer.cancel()
+                    return
+                }
+                self.prewarmedSink = sink
+                self.prewarmTask = nil
+            } catch {
+                guard let self else { return }
+                if self.activeRecognizer === recognizer {
+                    self.clearRecognizer()
+                    self.stopTapAndVAD()
+                    self.releaseLeaseIfIdle()
+                    self.onEvent?(.failed(Self.failClosedMessage))
+                    return
+                }
+                guard self.prewarmGeneration == gen else { return }
+                self.prewarmedRecognizer = nil
+                self.prewarmTask = nil
+            }
+        }
+    }
+
+    private func cancelPrewarmedRecognizer() {
+        prewarmGeneration += 1
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        prewarmedTextHandler = nil
+        prewarmedSink = nil
+        prewarmedRecognizer?.cancel()
+        prewarmedRecognizer = nil
     }
 
     private func appendUtterance(_ chunk: Data) {
@@ -716,8 +1002,7 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
     private func startRecognizer(_ recognizer: any VoiceStreamRecognizer, generation: Int) async {
         do {
             let sink = try await recognizer.start { [weak self] heard in
-                guard let self, self.recognizerGeneration == generation else { return }
-                self.onEvent?(.transcriptUpdated(settled: heard.settled, revising: heard.revising))
+                self?.handleRecognizerText(heard, generation: generation)
             }
             guard recognizerGeneration == generation else {
                 recognizer.cancel()
@@ -746,16 +1031,108 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
 
     private func finishRecognizer(_ recognizer: any VoiceStreamRecognizer, generation: Int) async {
         guard !Task.isCancelled, recognizerGeneration == generation else { return }
+        let liveFallback = latestRecognizerText
+        let useFastClose = fastCloseTriggered
+        fastCloseTriggered = false
         do {
-            let text = try await recognizer.finish()
+            let text: String
+            if liveFallback.isEmpty {
+                text = try await recognizer.finish()
+            } else {
+                // Bound finalization wait when live text is already available so a slow
+                // Apple SpeechAnalyzer flush cannot add 1-2s of dead air.
+                text = try await Self.finishWithGrace(
+                    recognizer: recognizer,
+                    fallback: liveFallback,
+                    grace: useFastClose ? .milliseconds(200) : .milliseconds(650))
+            }
             guard !Task.isCancelled, recognizerGeneration == generation else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wasUnconfirmedBargeIn = pendingBargeInVerification
+            pendingBargeInVerification = false
             clearRecognizer()
+            if voiceBargeInEnabled && isListening {
+                prewarmNextRecognizerIfNeeded()
+            }
+            if wasUnconfirmedBargeIn {
+                if trimmed.isEmpty
+                    || CoordinatorVAD.classifyBargeInTranscript(trimmed, context: endpointingContext) == .pureBackchannel
+                {
+                    // Confirmed false alarm or passive continuer: restore volume and keep playback untouched.
+                    restorePlaybackVolume()
+                    if isSpeaking {
+                        vad.resumeSpeakingMute(at: clock())
+                    }
+                    return
+                }
+                if isSpeaking {
+                    isCancellingForVoiceBargeIn = true
+                    speechQueue.cancelAll()
+                    isCancellingForVoiceBargeIn = false
+                }
+                restorePlaybackVolume()
+                onEvent?(.voiceBargeInStarted)
+                onEvent?(.speechEndpointDetected)
+            } else {
+                restorePlaybackVolume()
+            }
             onEvent?(.utteranceFinished(settledText: text, wavData: nil))
         } catch {
             guard !Task.isCancelled, recognizerGeneration == generation else { return }
+            let wasUnconfirmedBargeIn = pendingBargeInVerification
+            pendingBargeInVerification = false
+            restorePlaybackVolume()
             clearRecognizer()
+            if voiceBargeInEnabled && isListening {
+                prewarmNextRecognizerIfNeeded()
+            }
+            if wasUnconfirmedBargeIn {
+                if isSpeaking {
+                    vad.resumeSpeakingMute(at: clock())
+                }
+                return
+            }
             onEvent?(.failed(String(localized: "On-device speech recognition failed.")))
         }
+    }
+
+    private static func finishWithGrace(
+        recognizer: any VoiceStreamRecognizer,
+        fallback: String,
+        grace: Duration
+    ) async throws -> String {
+        let finishTask = Task<String, Error> { @MainActor in
+            try await recognizer.finish()
+        }
+        let timeoutTask = Task<String?, Never> {
+            try? await Task.sleep(for: grace)
+            return fallback
+        }
+        let result: Result<String, Error> = await withTaskGroup(of: (isTimeout: Bool, value: Result<String, Error>).self) { group in
+            group.addTask {
+                do {
+                    return (false, .success(try await finishTask.value))
+                } catch {
+                    return (false, .failure(error))
+                }
+            }
+            group.addTask {
+                if let fb = await timeoutTask.value {
+                    return (true, .success(fb))
+                }
+                return (true, .success(fallback))
+            }
+            let first = await group.next() ?? (true, .success(fallback))
+            group.cancelAll()
+            if first.isTimeout {
+                finishTask.cancel()
+                recognizer.cancel()
+            } else {
+                timeoutTask.cancel()
+            }
+            return first.value
+        }
+        return try result.get()
     }
 
     private func cancelActiveUtterance() {
@@ -772,6 +1149,8 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
     private func clearRecognizer() {
         activeRecognizer = nil
         activeSink = nil
+        prewarmedTextHandler = nil
+        latestRecognizerText = ""
         recognizerPendingPCM.removeAll()
         utteranceEnded = false
         recognizerFinishStarted = false
@@ -803,7 +1182,12 @@ final class CoordinatorAudioPipeline: CoordinatorAudioIO {
 
     private static func defaultTranscriber() -> (any VoiceStreamRecognizer)? {
         if #available(iOS 26.0, *) {
-            return DeviceVoiceTranscriber(language: Locale.current.identifier, keywords: [])
+            return DeviceVoiceTranscriber(
+                language: Locale.current.identifier,
+                keywords: [
+                    "Kev", "Kevin", "OMP", "cmux", "tmux", "herdr", "agy",
+                    "Codex", "Claude", "Aeron", "BitMEX", "TestFlight", "GitHub", "bug report",
+                ])
         }
         return nil
     }

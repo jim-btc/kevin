@@ -23,6 +23,10 @@ enum CoordinatorWriteSpec: Equatable, Sendable {
         kind: SupportedAgentKind
     )
     case stopSession
+    case saveMemory(key: String, content: String)
+    case deleteMemory(key: String)
+    case saveSkill(name: String, description: String, instructions: String)
+    case deleteSkill(name: String)
 }
 
 struct CoordinatorDisambiguationCandidate: Equatable, Sendable {
@@ -111,6 +115,10 @@ enum CoordinatorWriteOutcome: Equatable, Sendable {
     case created(ConsoleAgent.ID)
     case stop(AgentStopOutcome)
     case answered(choiceID: String)
+    case savedMemory(key: String)
+    case deletedMemory(key: String)
+    case savedSkill(name: String)
+    case deletedSkill(name: String)
     case failed(String)
 }
 
@@ -141,6 +149,7 @@ final class CoordinatorSafetyGate {
     static let maximumBlockedApprovalAttempts = 2
 
     private let bridge: CoordinatorConsoleBridge
+    var memoryStore: CoordinatorMemoryStore?
     private let nonceProvider: () -> String
     private let codeProvider: () -> String
     private let nowProvider: () -> Date
@@ -158,11 +167,13 @@ final class CoordinatorSafetyGate {
 
     init(
         bridge: CoordinatorConsoleBridge,
+        memoryStore: CoordinatorMemoryStore? = nil,
         nonceProvider: @escaping () -> String = CoordinatorSafetyGate.randomNonce,
         codeProvider: @escaping () -> String = { String(Int.random(in: 10...99)) },
         now: @escaping () -> Date = Date.init
     ) {
         self.bridge = bridge
+        self.memoryStore = memoryStore
         self.nonceProvider = nonceProvider
         self.codeProvider = codeProvider
         self.nowProvider = now
@@ -194,10 +205,13 @@ final class CoordinatorSafetyGate {
         return "\(opening)\n\(scrubbed)\n\(closing)"
     }
 
+    static let untrustedTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "</?untrusted_[^>]*>",
+        options: [.caseInsensitive])
+
     static func strippingUntrustedTags(from text: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: "</?untrusted_[^>]*>",
-            options: [.caseInsensitive])
+        guard text.range(of: "untrusted_", options: .caseInsensitive) != nil,
+            let regex = untrustedTagRegex
         else { return text }
         var result = text
         while true {
@@ -257,11 +271,13 @@ final class CoordinatorSafetyGate {
         confirmationPromptIsImmediatelyPreceding = true
     }
 
-    func noteConfirmationPromptFinished() {
+    func noteConfirmationPromptFinished(bypassEchoGate: Bool = false) {
         guard pendingAction != nil else { return }
         confirmationPromptFinished = true
         confirmationPromptIsImmediatelyPreceding = true
-        lastConfirmationPromptFinishedAt = nowProvider()
+        lastConfirmationPromptFinishedAt = bypassEchoGate
+            ? nowProvider().addingTimeInterval(-(Self.echoGateDelay + 0.05))
+            : nowProvider()
     }
 
     static func allowedBlockedPromptChoices(_ choices: [ActionQueueChoice]) -> [ActionQueueChoice] {
@@ -691,6 +707,70 @@ final class CoordinatorSafetyGate {
             let outcome = await bridge.stopAgent(live.id)
             finishClaim(claimToken, nonce: action.nonce)
             return .executed(.stop(outcome))
+        case .saveMemory(let key, let content):
+            guard let memoryStore else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Memory storage is unavailable.")
+            }
+            guard isClaimValid(claimToken, nonce: action.nonce) else { return .cancelled }
+            guard nowProvider() < action.expiresAt else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .expired
+            }
+            guard let saved = memoryStore.upsertMemory(key: key, content: content) else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Invalid memory key or content.")
+            }
+            finishClaim(claimToken, nonce: action.nonce)
+            return .executed(.savedMemory(key: saved.key))
+        case .deleteMemory(let key):
+            guard let memoryStore else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Memory storage is unavailable.")
+            }
+            guard isClaimValid(claimToken, nonce: action.nonce) else { return .cancelled }
+            guard nowProvider() < action.expiresAt else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .expired
+            }
+            let removed = memoryStore.deleteMemory(key: key)
+            finishClaim(claimToken, nonce: action.nonce)
+            return removed
+                ? .executed(.deletedMemory(key: key))
+                : .rejected("No saved memory matched that key.")
+        case .saveSkill(let name, let description, let instructions):
+            guard let memoryStore else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Skill storage is unavailable.")
+            }
+            guard isClaimValid(claimToken, nonce: action.nonce) else { return .cancelled }
+            guard nowProvider() < action.expiresAt else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .expired
+            }
+            guard let saved = memoryStore.upsertSkill(
+                name: name, description: description, instructions: instructions)
+            else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Invalid skill name or instructions.")
+            }
+            finishClaim(claimToken, nonce: action.nonce)
+            return .executed(.savedSkill(name: saved.name))
+        case .deleteSkill(let name):
+            guard let memoryStore else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .rejected("Skill storage is unavailable.")
+            }
+            guard isClaimValid(claimToken, nonce: action.nonce) else { return .cancelled }
+            guard nowProvider() < action.expiresAt else {
+                finishClaim(claimToken, nonce: action.nonce)
+                return .expired
+            }
+            let removed = memoryStore.deleteSkill(name: name)
+            finishClaim(claimToken, nonce: action.nonce)
+            return removed
+                ? .executed(.deletedSkill(name: name))
+                : .rejected("No saved skill matched that name.")
         }
     }
 
@@ -899,6 +979,18 @@ final class CoordinatorSafetyGate {
         case .stopSession:
             let target = agentLabel(for: agentID)
             return "Confirm stopping \(target)? Say confirm or yes send it."
+        case .saveMemory(let key, _):
+            let cleanKey = Self.sanitizedSpokenLabel(key, limit: 48)
+            return "Confirm saving memory \"\(cleanKey)\"? Say confirm or yes."
+        case .deleteMemory(let key):
+            let cleanKey = Self.sanitizedSpokenLabel(key, limit: 48)
+            return "Confirm deleting memory \"\(cleanKey)\"? Say confirm or yes."
+        case .saveSkill(let name, _, _):
+            let cleanName = Self.sanitizedSpokenLabel(name, limit: 48)
+            return "Confirm saving skill \"\(cleanName)\"? Say confirm or yes."
+        case .deleteSkill(let name):
+            let cleanName = Self.sanitizedSpokenLabel(name, limit: 48)
+            return "Confirm deleting skill \"\(cleanName)\"? Say confirm or yes."
         }
     }
 
@@ -1099,9 +1191,33 @@ enum CoordinatorSpeechMatcher {
             || !verbTokenIndices(tokens, verb: .confirm).isEmpty
     }
 
+    private static let taintedConfirmationHeads: Set<String> = [
+        "confirm", "confirmed", "yes", "yeah", "yep", "yup",
+        "ok", "okay", "sure", "approve", "approved",
+    ]
+
+    private static let taintedConfirmationAllowedTokens: Set<String> = [
+        "confirm", "confirmed", "yes", "yeah", "yep", "yup",
+        "ok", "okay", "sure", "please", "now", "approve", "approved",
+        "go", "ahead", "and", "send", "do", "clear", "discard", "delete", "it",
+    ]
+
+    private static let taintedConfirmationActionPhrases: Set<String> = [
+        "go ahead", "send it", "do it", "clear it", "discard it", "delete it",
+    ]
+
     static func matchesTaintedConfirmation(_ text: String) -> Bool {
-        let phrase = normalizedPhrase(text)
-        return phrase == "confirm" || phrase == "yes send it"
+        let tokens = normalizedTokens(text)
+        guard !tokens.isEmpty, tokens.count <= 4 else { return false }
+        guard !tokens.contains(where: { negationWords.contains($0) }) else { return false }
+        guard tokens.allSatisfy({ taintedConfirmationAllowedTokens.contains($0) }) else {
+            return false
+        }
+        if tokens.contains(where: { taintedConfirmationHeads.contains($0) }) {
+            return true
+        }
+        let phrase = tokens.joined(separator: " ")
+        return taintedConfirmationActionPhrases.contains(where: { phrase.contains($0) })
     }
 
     private static func parsedNumbers(in tokens: [String]) -> [ParsedNumber] {

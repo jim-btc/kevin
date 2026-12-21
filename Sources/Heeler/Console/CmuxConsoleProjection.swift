@@ -612,8 +612,10 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
             let next = terminals[pane]?.summary?.listPreview(for: agentsByPane[pane]?.agent.kind)
             let outputAt = terminals[pane]?.outputAt ?? workspaceActivityByPane[pane]
             let previous = summaryCells[pane]?.value
+            let previousOutputAt = summaryCells[pane]?.outputAt
+            let outputBucketChanged = (previousOutputAt.map { $0 / 15_000 } != outputAt.map { $0 / 15_000 })
             if previous?.at != next?.at || (previous?.kind == .ask) != (next?.kind == .ask)
-                || summaryCells[pane]?.outputAt != outputAt {
+                || outputBucketChanged {
                 activityChanged = true
             }
             if let cell = summaryCells[pane] {
@@ -1161,7 +1163,14 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
             }
         }, predictionLocator: surface.features.contains(CmuxReply.Feature.typedFence.rawValue)
             ? CmuxEditorLocator.claude : nil,
-        isPredictable: { [weak self] in self?.agentsByPane[pane]?.agent.kind == ChatProgram.claude.rawValue },
+        predictionProgram: { [weak self] in
+            self?.agentsByPane[pane].flatMap { ChatProgram(rawValue: $0.agent.kind) }
+        },
+        isPredictable: { [weak self] in
+            guard let program = self?.agentsByPane[pane].flatMap({ ChatProgram(rawValue: $0.agent.kind) })
+            else { return false }
+            return CmuxEditorLocator.locator(for: program) != nil
+        },
         lastHeard: { [weak self] in self?.lastHeard ?? ContinuousClock.now.advanced(by: .seconds(-3600)) },
         release: { [weak self] in await self?.release(surface, user: user) })
         surface.viewers[user] = viewer

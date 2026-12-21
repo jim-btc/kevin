@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import pwd
 import queue
@@ -1928,6 +1929,71 @@ class ScrollTests(unittest.TestCase):
         self.assertEqual(list(Path(loop.fake.state.name).glob("claim-*")), [])
 
 
+class TypedBoostTests(unittest.TestCase):
+    """Typed input and keys ask for the screen at once and then poll fast for a while, on that
+    attachment only, never cutting short a longer boost already running. Drives `Loop.input` and
+    `Loop.key` in process on a clock of its own, so `boost_until` and `poll_at` are read exactly."""
+
+    BOOST_FOR = 0.6
+
+    def setUp(self):
+        self.namespace = {"__name__": "cmux_host_loop"}
+        exec(compile(program(), "cmux_host_loop", "exec"), self.namespace)
+        self.clock = 100.0
+        self.namespace["time"] = type("Clock", (), {
+            "monotonic": staticmethod(lambda: self.clock), "time": staticmethod(lambda: 0.0)})
+        host_class = self.namespace["Loop"]
+        self.host = host_class.__new__(host_class)
+        self.one = self.attachment(ONE)
+        self.two = self.attachment(TWO)
+        self.two.boost_until = self.clock + 5.0
+        self.calls = []
+        self.host.__dict__.update(
+            timing={"boost_for": self.BOOST_FOR}, attached={ONE: self.one, TWO: self.two}, key_sent_at={},
+            fast_list_deadlines=[], list_at=math.inf, summaries_checked_at=0.0, statuses_checked_at=0.0,
+            authorize=lambda attachment: None, still_wanted=lambda: None,
+            attachment=lambda command: self.one,
+            call=lambda method, params: self.calls.append((method, params)) or {})
+
+    @staticmethod
+    def attachment(surface):
+        return type("Attachment", (), dict(
+            surface=surface, participant="phone", screens=3, paused=False, forced=False,
+            boost_until=0.0, poll_at=50.0))()
+
+    def commands(self):
+        return {
+            "text": (self.host.input, {"text": "a"}, "mobile.terminal.input"),
+            "paste": (self.host.input, {"text": "one\ntwo", "paste": True}, "mobile.terminal.paste"),
+            "typed key": (self.host.key, {"key": "ctrl-m"}, "mobile.terminal.input"),
+            "pressed key": (self.host.key, {"key": "up"}, "surface.send_key"),
+        }
+
+    def test_each_typed_command_polls_at_once_then_boosts_that_attachment_only(self):
+        for name in self.commands():
+            with self.subTest(name):
+                self.setUp()
+                send, command, method = self.commands()[name]
+                send(command)
+                self.assertEqual([called for called, _ in self.calls], [method])
+                self.assertEqual(self.one.poll_at, 0.0)
+                self.assertEqual(self.one.boost_until, self.clock + self.BOOST_FOR)
+                self.assertEqual(self.two.boost_until, 0.0)
+
+    def test_a_key_during_a_boost_extends_it_without_another_immediate_poll(self):
+        self.one.boost_until = self.clock + 0.1
+        self.one.poll_at = self.clock + 0.02
+        self.host.key({"key": "left"})
+        self.assertEqual(self.one.poll_at, self.clock + 0.02)
+        self.assertEqual(self.one.boost_until, self.clock + self.BOOST_FOR)
+
+    def test_a_key_never_shortens_a_longer_resize_boost(self):
+        resize_boost = self.clock + 1.2
+        self.one.boost_until = resize_boost
+        self.host.input({"text": "a"})
+        self.assertEqual(self.one.boost_until, resize_boost)
+
+
 class WheelTests(unittest.TestCase):
     """One SGR wheel event a command, behind a gate that asks the pane itself, a reservation that
     paces every surface, and a deadline that holds through the gate's own replay."""
@@ -2421,7 +2487,46 @@ class ReplacedExecTests(unittest.TestCase):
         self.due(first)
         self.assertEqual((self.renewals() - before, first.stopping), (0, True))
 
-    def test_vertical_only_alternate_growth_nudges_columns_then_restores(self):
+    def test_omp_surface_never_receives_synthetic_width_nudge(self):
+        loop = self.start()
+        hex_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        loop.omp_surfaces.add(hex_id.upper())
+        self.assertTrue(loop.is_omp_surface(hex_id))
+        self.assertTrue(loop.is_omp_surface(hex_id.upper()))
+        loop.omp_surfaces.add(ONE)
+        self.fake.active_screen = "primary"
+        identifier = loop.attach({"surface_id": ONE})["attachment"]
+        attachment = loop.attached[ONE]
+        loop.viewport({"surface_id": ONE, "attachment": identifier, "columns": 80, "rows": 33, "take": True})
+        target_id = "mobile:" + attachment.participant
+        priority_state = {
+            "size_state": {
+                "participants": [{"id": target_id, "priority_key": target_id, "counts": True, "effective_counts": True}],
+                "policy": {"mode": "priority", "priority": [target_id]},
+            }
+        }
+        # Branch A (no size_state) and Branch B (priority already held) on primary and alternate.
+        for screen in ("primary", "alternate"):
+            for result in ({}, priority_state):
+                attachment.policy_set = (result is priority_state)
+                attachment.size_changed_at = time.monotonic() - 5.0
+                loop.promote_mobile_size_policy(
+                    ONE, attachment, result, {"active_screen": screen, "columns": 80, "rows": 11}, time.monotonic()
+                )
+                self.assertEqual(attachment.size, (80, 33))
+                self.assertIsNone(attachment.nudge_target)
+                self.assertEqual(attachment.mismatch_nudges, 0)
+        # Genuine width mismatch after >=2.0s triggers ONE row-only nudge (never cols-1).
+        attachment.policy_set = True
+        attachment.size_changed_at = time.monotonic() - 5.0
+        loop.promote_mobile_size_policy(
+            ONE, attachment, priority_state, {"active_screen": "primary", "columns": 60, "rows": 33}, time.monotonic()
+        )
+        self.assertEqual(attachment.size, (80, 32))
+        self.assertEqual(attachment.nudge_target, (80, 33))
+        self.assertEqual(attachment.mismatch_nudges, 1)
+
+    def test_vertical_only_alternate_growth_applies_target_directly_and_recovers_on_stall(self):
         loop = self.start()
         self.fake.active_screen = "alternate"
         identifier = loop.attach({"surface_id": ONE})["attachment"]
@@ -2432,11 +2537,26 @@ class ReplacedExecTests(unittest.TestCase):
         self.assertIsNone(attachment.nudge_target)
 
         # Keyboard dismissal: rows grow 11 -> 33 with unchanged columns (80).
+        # Must apply exact target directly (no eager cols-1 double resize).
         loop.viewport({"surface_id": ONE, "attachment": identifier, "columns": 80, "rows": 33, "take": False})
+        self.assertEqual(attachment.size, (80, 33))
+        self.assertIsNone(attachment.nudge_target)
+
+        # If cmux immediately returns the old row count before the 1.2s stall window, do NOT nudge yet.
+        loop.promote_mobile_size_policy(
+            ONE, attachment, {}, {"active_screen": "alternate", "columns": 80, "rows": 11}, time.monotonic()
+        )
+        self.assertEqual(attachment.size, (80, 33))
+        self.assertIsNone(attachment.nudge_target)
+
+        # Only after stalling >= 1.2s does promote_mobile_size_policy arm the recovery nudge.
+        attachment.size_changed_at = time.monotonic() - 1.5
+        loop.promote_mobile_size_policy(
+            ONE, attachment, {}, {"active_screen": "alternate", "columns": 80, "rows": 11}, time.monotonic()
+        )
         self.assertEqual(attachment.size, (79, 33))
         self.assertEqual(attachment.nudge_target, (80, 33))
         loop.poll(ONE)
-        self.assertEqual(attachment.last_alt_size, (79, 33))
         self.assertIsNotNone(attachment.nudge_restore_at)
 
         # A convergence retry asking for (80, 33) during the settle window preserves the nudge.
@@ -2537,7 +2657,7 @@ class ReplacedExecTests(unittest.TestCase):
         self.assertIsNone(attachment.last_alt_size)
         self.assertEqual(attachment.alt_borrow_until, 0.0)
 
-    def test_shell_surface_entering_persistent_alt_screen_regains_vertical_nudge(self):
+    def test_shell_surface_entering_persistent_alt_screen_applies_vertical_growth_directly(self):
         self.fake.active_screen = "primary"
         loop = self.start()
         identifier = loop.attach({"surface_id": ONE})["attachment"]
@@ -2554,10 +2674,10 @@ class ReplacedExecTests(unittest.TestCase):
         self.assertFalse(attachment.seen_primary)
         self.assertEqual(attachment.last_alt_size, (66, 37))
 
-        # Dismissing keyboard (vertical-only growth 37 -> 64) must arm the cols-1 nudge.
+        # Dismissing keyboard (vertical-only growth 37 -> 64) applies exact target directly.
         loop.viewport({"surface_id": ONE, "attachment": identifier, "columns": 66, "rows": 64, "take": False})
-        self.assertEqual(attachment.size, (65, 64))
-        self.assertEqual(attachment.nudge_target, (66, 64))
+        self.assertEqual(attachment.size, (66, 64))
+        self.assertIsNone(attachment.nudge_target)
 
     def test_it_revokes_nothing_the_user_has_reopened(self):
         first, attachment = self.sized()

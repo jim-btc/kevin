@@ -57,7 +57,7 @@ final class ConsoleStore {
     @ObservationIgnored private var agentViewers: [UUID: AgentViewer] = [:]
     @ObservationIgnored private var backgroundAgentsRefreshTask: Task<Void, Never>?
     @ObservationIgnored var backgroundAgentsRefreshIntervalForTesting: Duration?
-    nonisolated static let backgroundAgentsRefreshInterval: Duration = .seconds(25)
+    nonisolated static let backgroundAgentsRefreshInterval: Duration = .seconds(90)
     /// Agents whose Composer input box should be revealed when their detail
     /// screen opens (e.g. GitHub Send to Agent staging a draft).
     @ObservationIgnored private var pendingComposerRevealAgentIDs: Set<ConsoleAgent.ID> = []
@@ -368,7 +368,7 @@ final class ConsoleStore {
     @ObservationIgnored private var agyDialogObservationTokens: [ConsoleAgent.ID: UUID] = [:]
     @ObservationIgnored private var chatStoreRecency: [ConsoleAgent.ID: UInt64] = [:]
     @ObservationIgnored private var chatStoreAccessSequence: UInt64 = 0
-    static let defaultMaximumHiddenChatStores = 12
+    static let defaultMaximumHiddenChatStores = 2
     @ObservationIgnored private let maximumHiddenChatStores: Int
     @ObservationIgnored private var prioritizedColdOpenAgentID: ConsoleAgent.ID?
     @ObservationIgnored private var projectedTranscriptClients: [Host.ID: ProjectedTranscriptClient] = [:]
@@ -376,7 +376,7 @@ final class ConsoleStore {
     @ObservationIgnored private let makeProjectedTranscriptClient: (@Sendable (Host) -> ProjectedTranscriptClient?)?
     @ObservationIgnored private var fastOpenTailCache: [ConsoleAgent.ID: ProjectedTailResponse] = [:]
     @ObservationIgnored private var fastOpenTailOrder: [ConsoleAgent.ID] = []
-    private static let maximumFastOpenTailEntries = 16
+    private static let maximumFastOpenTailEntries = 6
     #if DEBUG
     var liveChatStoreCountForTesting: Int { chatStores.count }
     var liveChatStoreIDsForTesting: Set<ConsoleAgent.ID> { Set(chatStores.keys) }
@@ -745,6 +745,19 @@ final class ConsoleStore {
                 }
                 if let text = member.message?.displayText, !text.isEmpty {
                     summaries[row.id] = text
+                }
+            }
+            if summaries[row.id] == nil, row.agent.status == .done || row.agent.status == .error {
+                if let tail = recentChatTail(for: row.id, maxEntries: 6, maxBytes: 2048),
+                    let lastAssistant = tail.last(where: { $0.role == "assistant" })?.text
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                    !lastAssistant.isEmpty
+                {
+                    let firstLine = lastAssistant
+                        .split(whereSeparator: \.isNewline)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .first(where: { !$0.isEmpty }) ?? lastAssistant
+                    summaries[row.id] = String(firstLine.prefix(180))
                 }
             }
         }
@@ -1492,6 +1505,49 @@ final class ConsoleStore {
 
     func availableAgentKinds(on hostID: Host.ID) async throws -> [SupportedAgentKind] {
         try await projection(for: hostID).availableAgentKinds()
+    }
+
+    /// Discovers installed harnesses AND Host account aliases (wrapper executables
+    /// like `claude-rush`/`claude-sigint`/`agy-sigint`, profile dirs, and configured
+    /// Host Accounts) in one pass.
+    func availableAgentDiscovery(on hostID: Host.ID) async throws -> HerdrCoreLaunch.InstalledAgents {
+        let installed = try await projection(for: hostID).availableAgentDiscovery()
+        guard let accountsStore = hostAccountsStores[hostID] else {
+            return installed
+        }
+        var merged: [AgentAccountAlias] = []
+        for kind in installed.kinds {
+            let rows = accountsStore.rows(for: kind)
+            let variable = accountsStore.variable(for: kind) ?? kind.configDirectoryVariable
+            merged.append(
+                contentsOf: AgentAccountAlias.merged(
+                    discovered: installed.aliases,
+                    hostAccounts: rows,
+                    for: kind,
+                    hostVariable: variable))
+        }
+        return HerdrCoreLaunch.InstalledAgents(
+            kinds: installed.kinds,
+            openCodeVersion: installed.openCodeVersion,
+            aliases: merged)
+    }
+
+    /// Ensures `~/.cache/kevin/omp-coordinator-no-advisor.yml` exists on `hostID`
+    /// with `advisor:\n  enabled: false\n` and returns its resolved path.
+    func prepareOMPNoAdvisorOverlay(on hostID: Host.ID) async throws -> String {
+        let result = try await projection(for: hostID).runGitHubScript(
+            AgentLaunchBuilder.ompNoAdvisorOverlaySetupScript(),
+            isMutation: true)
+        let path = String(decoding: result.stdout, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .last
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard result.exitStatus == 0, !path.isEmpty else {
+            throw TransportError.malformedResponse(
+                String(localized: "Could not write the OMP advisor-off config overlay on this Host."))
+        }
+        return path
     }
 
     func availableTemplates(on hostID: Host.ID) async throws -> [AgentTemplate] {
@@ -5954,8 +6010,8 @@ final class ConsoleStore {
             let actionQueueOrder = Dictionary(
                 uniqueKeysWithValues: actionQueue.items.enumerated().map { ($0.element.id, $0.offset) })
             let pinnedIDs = Set(rawCandidates.filter { pins.isPinned(hostID: $0.hostID, paneID: $0.agent.paneID) }.map(\.id))
-            let candidates = Self.prioritizedChatPrefetchCandidates(
-                rawCandidates, actionQueueOrder: actionQueueOrder, pinnedIDs: pinnedIDs)
+            let candidates = Array(Self.prioritizedChatPrefetchCandidates(
+                rawCandidates, actionQueueOrder: actionQueueOrder, pinnedIDs: pinnedIDs).prefix(3))
             chatPrefetchTasks[host.id] = Task { [weak self, weak projection] in
                 guard let self, let projection else { return }
                 var needsRetry = false
@@ -5983,7 +6039,7 @@ final class ConsoleStore {
                     let key = chatPrefetchKey(agent, generation: generation, scope: scope)
                     chatPrefetched[agent.id] = key
                     chatPrefetchActiveAgent[host.id] = agent.id
-                    let shouldWarmTimeline = actionQueueOrder[agent.id] != nil || index < 6
+                    let shouldWarmTimeline = false
                     let read = PerfTrace.beginInterval("chat.prefetch", "pane=\(agent.agent.paneID)")
                     let outcome: AgentChatStore.BindingPrefetch =
                         if chat.isFollowingLiveTranscript {
@@ -7064,7 +7120,7 @@ extension ConsoleStore {
         _ prompt: String,
         to agentID: ConsoleAgent.ID
     ) async -> BugReportAgentDeliveryOutcome {
-        switch await deliverAgentPrompt(prompt, to: agentID) {
+        switch await deliverAgentPrompt(prompt, to: agentID, allowTerminalRoute: true) {
         case .sent(let id):
             return .sent(id)
         case .sentUncertain(let id):
@@ -7072,6 +7128,199 @@ extension ConsoleStore {
         case .stagedInComposer(let id, let reason):
             return .stagedInComposer(id, reason: reason)
         }
+    }
+
+    /// Launches a dedicated live Coordinator session on `config.hostID` using the
+    /// exact same unified `AgentLaunchBuilder` pipeline as `StartAgentStore`,
+    /// supporting harness selection, account aliases (e.g. `claude-rush`,
+    /// `claude-sigint`, `agy-sigint`), model flags, and OMP advisor-off overlay.
+    func launchCoordinatorHostSession(
+        _ config: CoordinatorHostSessionLaunchConfig
+    ) async throws -> ConsoleAgent.ID {
+        let hostID = config.hostID
+        let extraArgs: [String]
+        switch StartAgentStore.parseArguments(StartAgentStore.normalizeSmartPunctuation(config.extraArgs)) {
+        case .success(let parsed):
+            extraArgs = parsed
+        case .failure(let error):
+            throw TransportError.malformedResponse(error.message)
+        }
+
+        // Resolve account alias (discovered wrapper or configured Host Account, or custom executable).
+        let trimmedAlias = config.accountAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        var matchedAlias: AgentAccountAlias?
+        var customExecutable: String?
+        if !trimmedAlias.isEmpty {
+            let discovered = (try? await availableAgentDiscovery(on: hostID))?.aliases ?? []
+            matchedAlias = discovered.first {
+                $0.kind == config.harness
+                    && $0.name.caseInsensitiveCompare(trimmedAlias) == .orderedSame
+            }
+            if matchedAlias == nil {
+                customExecutable = trimmedAlias
+            }
+        }
+
+        // For OMP with advisor disabled, write ~/.cache/kevin/omp-coordinator-no-advisor.yml on the Host.
+        var ompOverlayPath: String?
+        if config.harness == .omp && config.disableAdvisor && !AgentLaunchBuilder.hasConfigFlag(in: extraArgs) {
+            ompOverlayPath = try await prepareOMPNoAdvisorOverlay(on: hostID)
+        }
+
+        let existingWorkspaces = workspaces(for: hostID)
+        let targetWorkspace = config.workspaceID.flatMap { id in
+            existingWorkspaces.first(where: { $0.id == id })
+        }
+        let home = try? await remoteHomeDirectory(on: hostID)
+        let configuredDefault = RecentLaunchStore().defaultDirectory
+        let rawCWD = targetWorkspace?.launchDirectory
+            ?? targetWorkspace?.checkoutPath
+            ?? configuredDefault
+            ?? home
+        let resolvedCWD: String?
+        if let rawCWD, !rawCWD.isEmpty {
+            resolvedCWD = (try? LaunchPreset.expandingHome(rawCWD, home: home)) ?? rawCWD
+        } else {
+            resolvedCWD = nil
+        }
+
+        let spec = AgentHarnessLaunchSpec(
+            kind: config.harness,
+            name: "kev-coordinator",
+            accountAlias: matchedAlias,
+            customExecutableOverride: customExecutable,
+            model: config.model.isEmpty ? nil : config.model,
+            ompConfigOverlayPath: ompOverlayPath,
+            extraArguments: extraArgs,
+            workspaceID: targetWorkspace?.id,
+            cwd: resolvedCWD,
+            tabLabel: config.sessionTitle)
+
+        let variable: String?
+        if spec.needsAccountVariable {
+            variable = try await accountVariable(for: config.harness, on: hostID)
+        } else {
+            variable = nil
+        }
+
+        let request: AgentLaunchRequest
+        do {
+            request = try AgentLaunchBuilder.buildRequest(spec, home: home, accountVariable: variable)
+        } catch {
+            throw TransportError.malformedResponse(error.message)
+        }
+
+        let started: Agent
+        if targetWorkspace != nil {
+            started = try await startAgent(request, on: hostID, recordAutoTrust: false)
+        } else if let dir = resolvedCWD, !dir.isEmpty {
+            let wsSpec = NewWorkspaceSpec(directory: dir, label: config.sessionTitle)
+            started = try await startAgentInNewWorkspace(request, workspace: wsSpec, on: hostID)
+        } else if let fallbackWorkspace = existingWorkspaces.first {
+            let fallbackRequest = AgentLaunchRequest(
+                kind: request.kind,
+                name: request.name,
+                arguments: request.arguments,
+                workspaceID: fallbackWorkspace.id,
+                cwd: fallbackWorkspace.launchDirectory ?? request.cwd,
+                tabLabel: request.tabLabel,
+                environment: request.environment,
+                executableOverride: request.executableOverride)
+            started = try await startAgent(fallbackRequest, on: hostID, recordAutoTrust: false)
+        } else {
+            throw TransportError.hostFeatureUnavailable(
+                feature: String(localized: "No workspace or directory available on this Host."))
+        }
+
+        let agentID = ConsoleAgent.ID(hostID: hostID, paneID: started.paneID)
+        await waitForAgent(agentID)
+        return agentID
+    }
+
+    /// Attaches a foreground transcript viewer to a live Host Coordinator session
+    /// so `snapshotHostSession` receives real-time streaming entries.
+    func beginObservingHostSession(_ agentID: ConsoleAgent.ID) -> UUID? {
+        guard let agent = agents.first(where: { $0.id == agentID })
+            ?? chatDisplayAgents.first(where: { $0.id == agentID }),
+            let program = ChatProgram(rawValue: agent.agent.kind),
+            let chat = chatStore(for: agent, program: program)
+        else { return nil }
+        let viewerID = UUID()
+        chat.show(viewerID)
+        return viewerID
+    }
+
+    func endObservingHostSession(_ agentID: ConsoleAgent.ID, viewerID: UUID) {
+        chatStores[agentID]?.hide(viewerID)
+    }
+
+    func snapshotHostSession(_ agentID: ConsoleAgent.ID) -> CoordinatorHostSessionSnapshot? {
+        guard let agent = agents.first(where: { $0.id == agentID })
+            ?? chatDisplayAgents.first(where: { $0.id == agentID })
+        else { return nil }
+        let chat = chatStores[agentID]
+        let isFollowing: Bool
+        if let chat, case .following = chat.conversation.phase {
+            isFollowing = true
+        } else {
+            isFollowing = false
+        }
+        var mapped: [CoordinatorHostSessionEntry] = []
+        if let rawEntries = chat?.conversation.transcript.entries {
+            for entry in rawEntries {
+                switch entry.content {
+                case .user(let msg):
+                    mapped.append(
+                        CoordinatorHostSessionEntry(
+                            id: entry.id.rawValue,
+                            kind: .user,
+                            text: msg.text,
+                            toolLabel: nil,
+                            isRunning: false))
+                case .assistant(let msg):
+                    mapped.append(
+                        CoordinatorHostSessionEntry(
+                            id: entry.id.rawValue,
+                            kind: .assistant,
+                            text: msg.text,
+                            toolLabel: nil,
+                            isRunning: false))
+                case .tool(let tool):
+                    let label = tool.title.isEmpty ? tool.name : "\(tool.name): \(tool.title)"
+                    mapped.append(
+                        CoordinatorHostSessionEntry(
+                            id: entry.id.rawValue,
+                            kind: .tool,
+                            text: label,
+                            toolLabel: label,
+                            isRunning: tool.status == .running))
+                default:
+                    continue
+                }
+            }
+        }
+        let blockedPrompt: String? = {
+            guard let item = actionQueue.items.first(where: { $0.agent.id == agentID }) else {
+                return nil
+            }
+            switch item.prompt.state {
+            case .dialog(let title, let summary, _, _, _, _, _, _):
+                return summary.map { "\(title): \($0)" } ?? title
+            case .generic(let title, let excerptText, _, _, _):
+                return excerptText.isEmpty ? title : "\(title): \(excerptText)"
+            case .needsTerminal(let reason):
+                return reason
+            case .failed(let message):
+                return message
+            case .idle, .loading:
+                return nil
+            }
+        }()
+        return CoordinatorHostSessionSnapshot(
+            status: agent.agent.status,
+            isFollowing: isFollowing,
+            entries: mapped,
+            blockedPrompt: blockedPrompt)
     }
 
     /// Launches a new Agent session inside an existing known `workspace` and
@@ -7166,7 +7415,7 @@ extension ConsoleStore {
         maxEntries: Int = 6,
         maxBytes: Int = 2048
     ) -> [CoordinatorTranscriptSnippet]? {
-        guard let chat = chatStores[agentID] else { return nil }
+        guard let chat = chatStores[agentID], !chat.conversation.isFromCache else { return nil }
         let entries = chat.conversation.transcript.entries
         guard !entries.isEmpty else { return [] }
         return Self.extractTranscriptSnippets(
@@ -7195,31 +7444,47 @@ extension ConsoleStore {
             let chat = chatStore(for: agent, program: program)
         else { return nil }
 
+        let baselineSteps = chat.completedVisibleSteps
         let viewerID = UUID()
         chat.show(viewerID)
         defer { chat.hide(viewerID) }
 
-        let initialDeadline = ContinuousClock.now + .seconds(6)
+        let initialDeadline = ContinuousClock.now + .seconds(8)
+        let freshGraceDeadline = ContinuousClock.now + .seconds(2)
         while ContinuousClock.now < initialDeadline {
             if Task.isCancelled { return nil }
             let phase = chat.conversation.phase
             let hasEntries = !chat.conversation.transcript.entries.isEmpty
-            switch phase {
-            case .following:
-                if hasEntries || !chat.isReadingSavedCopy {
-                    break
+            let completedFreshStep = chat.completedVisibleSteps > baselineSteps
+            let isStillLoadingInitial = chat.isReadingSavedCopy
+                || chat.isPerformingForegroundInitialLoad
+                || chat.isPerformingVisibleStep
+
+            if !chat.isHostConnected {
+                if !chat.isReadingSavedCopy { break }
+                try? await Task.sleep(for: .milliseconds(80))
+                continue
+            }
+
+            if completedFreshStep && !isStillLoadingInitial {
+                if case .locating = phase {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    continue
                 }
-            case .unavailable:
                 break
-            case .locating:
-                try? await Task.sleep(for: .milliseconds(80))
-                continue
             }
-            if case .following = phase, !hasEntries, chat.isReadingSavedCopy {
-                try? await Task.sleep(for: .milliseconds(80))
-                continue
+
+            // If this Chat already has live (non-cached) entries loaded and
+            // the refresh step is slow, don't stall beyond the grace window.
+            if case .following = phase,
+                hasEntries,
+                !chat.conversation.isFromCache,
+                ContinuousClock.now >= freshGraceDeadline
+            {
+                break
             }
-            break
+
+            try? await Task.sleep(for: .milliseconds(80))
         }
 
         let needsFullHistory = offset != nil
@@ -7247,13 +7512,17 @@ extension ConsoleStore {
         }
 
         let sourceNote: String?
-        switch chat.conversation.phase {
-        case .following:
-            sourceNote = nil
-        case .locating:
-            sourceNote = "still locating transcript on Host"
-        case .unavailable(let reason):
-            sourceNote = "transcript unavailable (\(reason.title))"
+        if chat.conversation.isFromCache {
+            sourceNote = "cached copy — live transcript not yet verified on Host"
+        } else {
+            switch chat.conversation.phase {
+            case .following:
+                sourceNote = nil
+            case .locating:
+                sourceNote = "still locating transcript on Host"
+            case .unavailable(let reason):
+                sourceNote = "transcript unavailable (\(reason.title))"
+            }
         }
 
         let filteredEntries = Self.filteredTranscriptEntries(
@@ -7281,6 +7550,39 @@ extension ConsoleStore {
             hasEarlierOnDisk: chat.conversation.older == .available,
             sourceNote: sourceNote,
             entries: snippets)
+    }
+
+    /// Runs a bounded, read-only `search-sessions` query on a connected Host
+    /// so the Coordinator can search historical Claude Code, OMP, Codex, and
+    /// Antigravity CLI sessions via SQLite + FTS5.
+    func searchHostSessions(
+        _ request: CoordinatorSessionSearchRequest,
+        on hostID: Host.ID
+    ) async throws -> CoordinatorSessionSearchOutput {
+        guard hostStatuses[hostID] == .connected else {
+            return .unavailable("Host is not connected")
+        }
+        let script: Data
+        switch CoordinatorSessionSearchScript.scriptData(for: request) {
+        case .failure(let error):
+            return .unavailable(error.message)
+        case .success(let data):
+            script = data
+        }
+        let hostProjection = try projection(for: hostID)
+        let execResult = try await hostProjection.runGitHubScript(script, isMutation: false)
+        let stdout = String(decoding: execResult.stdout, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stderr = String(decoding: execResult.stderr, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if execResult.exitStatus == 127 || stdout.contains("__KEVIN_SEARCH_SESSIONS_NOT_INSTALLED__") {
+            return .notInstalled
+        }
+        guard execResult.exitStatus == 0 else {
+            let detail = stderr.isEmpty ? stdout : stderr
+            return .unavailable(detail.isEmpty ? "exit status \(execResult.exitStatus)" : detail)
+        }
+        return .ok(stdout)
     }
 
     private static func filteredTranscriptEntries(

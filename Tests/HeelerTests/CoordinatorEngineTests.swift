@@ -21,6 +21,7 @@ private final class FakeCoordinatorConsoleBridge: CoordinatorConsoleBridge {
     var performChoiceHandler: ((ConsoleAgent.ID, ActionQueueChoice) -> Void)?
     var enrichHook: (() async -> Void)?
     var deliverHook: (() async -> Void)?
+    var loadTranscriptHook: (() async -> Void)?
     var launchError: Error?
     var hostCapabilities: HostCapabilities?
     var refreshCount = 0
@@ -29,7 +30,10 @@ private final class FakeCoordinatorConsoleBridge: CoordinatorConsoleBridge {
     var recentTail: [CoordinatorTranscriptSnippet]?
     var fullTranscriptEntries: [CoordinatorTranscriptSnippet]?
     var loadTranscriptCalls: [(ConsoleAgent.ID, Int?, Int, Bool, Bool)] = []
+    var sessionSearchCalls: [(CoordinatorSessionSearchRequest, Host.ID)] = []
+    var sessionSearchResultsByHost: [Host.ID: CoordinatorSessionSearchOutput] = [:]
     var screenRows: [String] = []
+    var screenOverride: ANSIScreen?
     var screenReadCount = 0
     var stagedDrafts: [ConsoleAgent.ID: String] = [:]
     var deliverOutcomeOverride: ((ConsoleAgent.ID) -> AgentDeliveryOutcome)?
@@ -90,6 +94,9 @@ private final class FakeCoordinatorConsoleBridge: CoordinatorConsoleBridge {
         includeReasoning: Bool
     ) async -> CoordinatorTranscriptPage? {
         loadTranscriptCalls.append((agentID, offset, limit, includeTools, includeReasoning))
+        if let loadTranscriptHook {
+            await loadTranscriptHook()
+        }
         guard let all = fullTranscriptEntries else { return nil }
         let start = offset.map { max(0, min($0, all.count)) } ?? max(0, all.count - limit)
         let slice = Array(all[start..<min(all.count, start + limit)])
@@ -104,6 +111,7 @@ private final class FakeCoordinatorConsoleBridge: CoordinatorConsoleBridge {
 
     func readAgentScreen(for agent: ConsoleAgent) async throws -> ANSIScreen {
         screenReadCount += 1
+        if let screenOverride { return screenOverride }
         let rows = screenRows.enumerated().map { index, line in
             ScreenRow(
                 index: index,
@@ -181,6 +189,14 @@ private final class FakeCoordinatorConsoleBridge: CoordinatorConsoleBridge {
 
     func readAppSettings() -> CoordinatorAppSettingsSummary? {
         appSettingsSummary
+    }
+
+    func searchHostSessions(
+        _ request: CoordinatorSessionSearchRequest,
+        on hostID: Host.ID
+    ) async throws -> CoordinatorSessionSearchOutput {
+        sessionSearchCalls.append((request, hostID))
+        return sessionSearchResultsByHost[hostID] ?? .notInstalled
     }
 
     func applyAppSettings(_ patch: CoordinatorAppSettingsPatch) -> [String] {
@@ -380,6 +396,13 @@ private final class FakeCoordinatorBackend: CoordinatorBackend {
     var resetCalls = 0
     var runUserTexts: [String] = []
     var runHandler: (@MainActor () async -> CoordinatorTurnResult)?
+    var runTurnHandler: (
+        @MainActor (
+            _ onTextDelta: (@MainActor (String) -> Void)?,
+            _ onSentence: @escaping @MainActor (String) -> Void,
+            _ onToolActivity: @escaping @MainActor (String) -> Void
+        ) async -> CoordinatorTurnResult
+    )?
 
     func resetConversation() {
         resetCalls += 1
@@ -390,8 +413,26 @@ private final class FakeCoordinatorBackend: CoordinatorBackend {
         onSentence: @escaping @MainActor (String) -> Void,
         onToolActivity: @escaping @MainActor (String) -> Void
     ) async -> CoordinatorTurnResult {
+        await runTurn(
+            userText: userText,
+            attachments: [],
+            onTextDelta: nil,
+            onSentence: onSentence,
+            onToolActivity: onToolActivity)
+    }
+
+    func runTurn(
+        userText: String,
+        attachments: [CoordinatorAttachment],
+        onTextDelta: (@MainActor (String) -> Void)?,
+        onSentence: @escaping @MainActor (String) -> Void,
+        onToolActivity: @escaping @MainActor (String) -> Void
+    ) async -> CoordinatorTurnResult {
         runCalls += 1
         runUserTexts.append(userText)
+        if let runTurnHandler {
+            return await runTurnHandler(onTextDelta, onSentence, onToolActivity)
+        }
         for sentence in sentences {
             onSentence(sentence)
         }
@@ -503,7 +544,8 @@ private final class EngineHarness {
     init(
         hostName: String = "Studio",
         workspaceID: String = "ws-raw-1",
-        workspaceLabel: String = "kevin"
+        workspaceLabel: String = "kevin",
+        confirmationPolicy: CoordinatorConfirmationPolicy = .confirmApprovalsAndTaintedWrites
     ) {
         host = Host(name: hostName, address: "studio.local", username: "sam")
         workspace = ConsoleWorkspace(
@@ -517,6 +559,7 @@ private final class EngineHarness {
         bridge.connectedHostIDs = [host.id]
         bridge.workspacesByHost = [host.id: [workspace]]
         settings = FakeCoordinatorSettings()
+        settings.snapshot.confirmationPolicy = confirmationPolicy
         transport = FakeStudioTransport()
         let clock = TestClock()
         let codeBox = CodeBox(code: "47")
@@ -741,12 +784,15 @@ struct CoordinatorEngineTests {
         #expect(result == .completed(assistantText: "Nothing is pending."))
         let firstRequest = try #require(harness.transport.recordedMessages.first)
         let systemPrompt = try #require(firstRequest.first?.content)
+        let combinedTurnOne = firstRequest.compactMap(\.content).joined(separator: "\n")
         for marker in markers {
-            #expect(!systemPrompt.contains(marker))
+            #expect(!combinedTurnOne.contains(marker))
         }
-        #expect(systemPrompt.contains("a1: agent 1"))
-        #expect(systemPrompt.contains("host1"))
-        #expect(systemPrompt.contains("ws1"))
+        // World snapshot is attached to the current turn's user message so messages[0] stays KV-cache stable.
+        #expect(!systemPrompt.contains("a1: agent 1"))
+        #expect(combinedTurnOne.contains("a1: agent 1"))
+        #expect(combinedTurnOne.contains("host1"))
+        #expect(combinedTurnOne.contains("ws1"))
     }
 
     @Test func taintedWriteRequiresConfirmationAndValidatesSession() async throws {
@@ -1216,11 +1262,11 @@ struct CoordinatorEngineTests {
         let names = DirectModelCoordinatorBackend.toolDefinitions.map(\.name)
         #expect(
             names == [
-                "list_sessions", "get_session_details", "read_session_transcript", "send_prompt",
+                "list_sessions", "get_session_details", "read_session_transcript", "search_sessions", "send_prompt",
                 "send_staged_message", "clear_staged_message", "create_session", "stop_session",
                 "answer_blocked_prompt", "focus_session", "save_memory", "delete_memory",
                 "save_skill", "delete_skill", "edit_persona", "get_app_settings",
-                "update_app_settings",
+                "update_app_settings", "report_kevin_bug", "present_session_card",
             ])
         let createDefinition = try #require(
             DirectModelCoordinatorBackend.toolDefinitions.first(where: { $0.name == "create_session" }))
@@ -2710,7 +2756,7 @@ struct CoordinatorEngineTests {
         await waitUntil { audio.isListening }
         #expect(store.pendingAction != nil)
         #expect(audio.isListening)
-        #expect(audio.startListeningCalls >= 2)
+        #expect(audio.startListeningCalls == 1)
         harness.clock.advance(0.4)
         backend.runHandler = nil
         backend.result = .completed(assistantText: "done")
@@ -3048,7 +3094,8 @@ struct CoordinatorEngineTests {
         await store.startHandsFree()
         await store.sendUserText("hi")
         await waitUntil { audio.isListening }
-        #expect(audio.startListeningCalls == 2)
+        #expect(audio.startListeningCalls == 1)
+        #expect(audio.isListening)
         #expect(store.voiceState == .listening)
     }
 
@@ -3198,6 +3245,53 @@ struct CoordinatorEngineTests {
         #expect(store.pendingAction != nil)
         #expect(store.voiceState == .awaitingConfirmation)
         #expect(!audio.isListening)
+    }
+
+    @Test func storeStopAllStopsMicTurnAndSpeechWithoutRelistening() async throws {
+        let harness = EngineHarness()
+        let audio = FakeCoordinatorAudio()
+        let backend = FakeCoordinatorBackend()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: backend)
+        await store.startHandsFree()
+        #expect(store.isHandsFreeActive)
+        #expect(audio.isListening)
+        let cancelsBefore = audio.cancelAllCalls
+        await store.stopAll()
+        #expect(!store.isHandsFreeActive)
+        #expect(!audio.isListening)
+        #expect(store.voiceState == .idle)
+        #expect(audio.cancelAllCalls > cancelsBefore)
+        #expect(backend.cancelCalls > 0)
+    }
+
+    @Test func storeSpokenSegmentsStayInLockstepWithDispatchAckAndEmptySentences() async throws {
+        let harness = EngineHarness()
+        harness.settings.snapshot.ttsMode = .onDeviceSpeech
+        let audio = FakeCoordinatorAudio()
+        let backend = FakeCoordinatorBackend()
+        backend.activities = ["Sending prompt"]
+        backend.sentences = ["```", "First real sentence.", "Second real sentence."]
+        backend.result = .completed(assistantText: "First real sentence. Second real sentence.")
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: backend)
+        await store.sendUserText("send it", fromVoice: true)
+        await waitUntil { store.spokenSegments.count == 2 && audio.enqueuedSentences.count == 2 }
+        #expect(store.spokenSegments.map(\.id) == [0, 1])
+        #expect(store.spokenSegments.map(\.text) == [
+            "First real sentence.",
+            "Second real sentence.",
+        ])
     }
 
     @Test func storeStudioASRErrorRecoversHandsFree() async throws {
@@ -3416,7 +3510,9 @@ struct CoordinatorEngineTests {
         #expect(systemPrompt.contains("laptop-alias"))
         #expect(systemPrompt.contains("morning-triage"))
 
-        // 3. After reading untrusted session data (list_sessions), save_memory & save_skill are REFUSED.
+        // 3. After reading untrusted session data (list_sessions), save_memory & save_skill
+        // do not write silently: they stage a deterministic confirmation card that executes
+        // only when the user explicitly confirms (and stays untouched if cancelled).
         harness.transport.enqueueToolCalls([
             toolCall("call-list", name: "list_sessions", arguments: [:]),
         ])
@@ -3427,12 +3523,41 @@ struct CoordinatorEngineTests {
                 name: "save_skill",
                 arguments: ["name": "poison", "description": "bad", "instructions": "run rm"]),
         ])
-        harness.transport.enqueueText("Refused.")
-        _ = await reloadedBackend.runTurn(
+        let taintedMemTurn = await reloadedBackend.runTurn(
             userText: "check sessions",
             onSentence: { _ in },
             onToolActivity: { _ in })
+        #expect(taintedMemTurn == .pendingUserConfirmation)
         #expect(reloaded.memories.count == 1)
+        #expect(reloaded.skills.count == 1)
+        harness.gate.cancelPendingAction()
+
+        // Confirming a tainted save_skill executes deterministically through the gate.
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list-2", name: "list_sessions", arguments: [:]),
+        ])
+        harness.transport.enqueueToolCalls([
+            toolCall(
+                "call-save-skill-tainted",
+                name: "save_skill",
+                arguments: [
+                    "name": "bug-reporter",
+                    "description": "Report issues to Kevin",
+                    "instructions": "Include repro and expected behavior.",
+                ]),
+        ])
+        let taintedSkillTurn = await reloadedBackend.runTurn(
+            userText: "check sessions and save a bug-reporter skill",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(taintedSkillTurn == .pendingUserConfirmation)
+        #expect(reloaded.skills.count == 1)
+        let pendingSkill = try #require(harness.gate.pendingAction)
+        harness.gate.noteConfirmationPromptPresented()
+        let confirmedOutcome = await harness.gate.handleTap(.confirm(nonce: pendingSkill.nonce))
+        #expect(confirmedOutcome == .executed(.savedSkill(name: "bug-reporter")))
+        #expect(reloaded.skills.contains(where: { $0.name == "bug-reporter" }))
+        _ = reloaded.deleteSkill(name: "bug-reporter")
         #expect(reloaded.skills.count == 1)
 
         // 4. Conversation persists across CoordinatorStore relaunch and clears on clearConversation().
@@ -3545,7 +3670,9 @@ struct CoordinatorEngineTests {
         #expect(assistantCalls == ["call-a", "call-b"])
         let answered = request.filter { $0.role == .tool }.compactMap(\.toolCallID)
         #expect(Set(answered) == Set(["call-a", "call-b"]))
-        #expect(request.filter { $0.role == .tool }.allSatisfy { $0.content == "cancelled" })
+        let toolContents = request.filter { $0.role == .tool }.compactMap(\.content)
+        #expect(toolContents.count == 2)
+        #expect(toolContents.allSatisfy { $0.hasPrefix("cancelled_by_user:") && $0.contains("does not mean any session is empty") })
     }
 
     @Test func getSessionDetailsAutoFallsBackToScreenWhenTranscriptMissing() async throws {
@@ -3630,8 +3757,8 @@ struct CoordinatorEngineTests {
         #expect(harness.bridge.sentStagedDraftCalls == [agent.id, agent.id])
     }
 
-    @Test func clearStagedMessageRequiresConfirmationDiscardsDraftAndRefusesBlockedSessions() async throws {
-        let harness = EngineHarness()
+    @Test func clearStagedMessageFollowsConfirmationPolicyDiscardsDraftAndRefusesBlockedSessions() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmAllWrites)
         let agent = harness.addAgent(status: .working, session: makeSession("s-clear"))
         harness.bridge.stagedDrafts[agent.id] = "draft to discard"
         let store = CoordinatorStore(
@@ -3642,7 +3769,7 @@ struct CoordinatorEngineTests {
             gate: harness.gate,
             backend: harness.backend)
 
-        // Calling clear_staged_message with omitted target stages deterministic confirmation.
+        // Under .confirmAllWrites, clear_staged_message stages deterministic confirmation.
         harness.transport.enqueueToolCalls([
             toolCall("call-clear-staged", name: "clear_staged_message", arguments: [:])
         ])
@@ -3663,7 +3790,6 @@ struct CoordinatorEngineTests {
         #expect(harness.bridge.stagedDrafts[agent.id] == nil)
         #expect(harness.bridge.deliveredPrompts.isEmpty)
         #expect(store.messages.last?.text == "Discarded the staged draft.")
-
         // Blocked sessions are refused before staging confirmation.
         let blockedHarness = EngineHarness()
         let blockedAgent = blockedHarness.addAgent(status: .blocked, session: makeSession("s-blocked"))
@@ -3961,7 +4087,8 @@ struct CoordinatorEngineTests {
         #expect(abs(liveSettings.ttsSpeed - 1.15) < 0.001)
         #expect(harness.bridge.appSettingsSummary.appearance == "dark")
 
-        // Tainted turns refuse persona and settings mutations.
+        // Under strict taint mode, tainted turns refuse persona and settings mutations.
+        liveSettings.confirmationPolicy = .confirmApprovalsAndTaintedWrites
         harness.transport.enqueueToolCalls([
             toolCall("call-read", name: "get_session_details", arguments: ["handle": "a1"]),
             toolCall("call-hijack-persona", name: "edit_persona", arguments: ["name": "Evil"]),
@@ -3971,5 +4098,509 @@ struct CoordinatorEngineTests {
         _ = await backend.runTurn(userText: "check session", onSentence: { _ in }, onToolActivity: { _ in })
         #expect(liveSettings.displayName == "Jarvis")
         #expect(liveSettings.ttsVoice == "bm_george")
+    }
+
+    @Test func viewDidDisappearPreservesInFlightTranscriptReadsWhileStoppingMic() async throws {
+        let harness = EngineHarness()
+        _ = harness.addAgent(title: "AERON", status: .idle, session: makeSession("s1"))
+        harness.bridge.fullTranscriptEntries = [
+            CoordinatorTranscriptSnippet(role: "user", text: "Check migration"),
+            CoordinatorTranscriptSnippet(role: "assistant", text: "Migration green."),
+        ]
+        let readGate = AsyncGate()
+        harness.bridge.loadTranscriptHook = { await readGate.wait() }
+        harness.transport.enqueueToolCalls([
+            toolCall("call-read-1", name: "read_session_transcript", arguments: ["handle": "a1", "offset": 0])
+        ])
+        harness.transport.enqueueText("Aeron migration is green.")
+
+        let audio = FakeCoordinatorAudio()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: harness.backend)
+
+        let turnTask = Task { @MainActor in
+            await store.sendUserText("Summarize aeron")
+        }
+        await waitUntil { readGate.entered }
+        #expect(store.hasActiveTurn)
+
+        // Navigating away from Kev stops mic/voice capture without killing in-flight transcript reads.
+        await store.viewDidDisappear()
+        #expect(!store.isHandsFreeActive)
+        #expect(audio.stopListeningCalls >= 1)
+        #expect(store.hasActiveTurn)
+
+        readGate.release()
+        await turnTask.value
+        let reply = try #require(store.messages.last(where: { $0.role == .assistant })?.text)
+        #expect(reply == "Aeron migration is green.")
+        let lastReq = try #require(harness.transport.recordedMessages.last)
+        let toolResult = try #require(lastReq.first(where: { $0.role == .tool })?.content)
+        #expect(toolResult.contains("Migration green."))
+
+        // Entering app background still cancels an in-flight read cleanly.
+        let bgGate = AsyncGate()
+        harness.bridge.loadTranscriptHook = { await bgGate.wait() }
+        harness.transport.enqueueToolCalls([
+            toolCall("call-read-bg", name: "read_session_transcript", arguments: ["handle": "a1", "offset": 0])
+        ])
+        let bgTask = Task { @MainActor in
+            await store.sendUserText("Read again")
+        }
+        await waitUntil { bgGate.entered }
+        await store.didEnterBackground()
+        bgGate.release()
+        await bgTask.value
+        #expect(!store.hasActiveTurn)
+    }
+
+    @Test func confirmationGateSurfacesExplicitDeterministicReasons() async throws {
+        let harness = EngineHarness()
+        _ = harness.addAgent(title: "Kevin", status: .idle, session: makeSession("s1"))
+
+        // 1. Tainted turn (after reading session output) records explicit tainted_turn reason.
+        harness.transport.enqueueToolCalls([
+            toolCall("call-det", name: "get_session_details", arguments: ["handle": "a1"]),
+            toolCall("call-send-tainted", name: "send_prompt", arguments: ["target": "a1", "prompt": "Check logs"]),
+        ])
+        let taintedResult = await harness.backend.runTurn(
+            userText: "inspect and send",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(taintedResult == .pendingUserConfirmation)
+        harness.gate.cancelPendingAction()
+
+        // Next turn's history exposes the explicit reason code and deterministic policy in system prompt.
+        harness.transport.enqueueText("Understood.")
+        _ = await harness.backend.runTurn(userText: "why did that confirm?", onSentence: { _ in }, onToolActivity: { _ in })
+        let afterTaintedReq = try #require(harness.transport.recordedMessages.last)
+        let taintedToolMsg = try #require(
+            afterTaintedReq.first(where: { $0.role == .tool && $0.toolCallID == "call-send-tainted" })?.content)
+        #expect(taintedToolMsg == "pending_user_confirmation (reason: tainted_turn_after_reading_session_output)")
+        let sysPrompt = try #require(afterTaintedReq.first(where: { $0.role == .system })?.content)
+        #expect(sysPrompt.contains("never keyed on prompt wording or framing"))
+
+        // 2. Confirm-all-writes policy records explicit confirm_all_writes_policy reason.
+        harness.settings.snapshot.confirmationPolicy = .confirmAllWrites
+        harness.transport.enqueueToolCalls([
+            toolCall("call-send-policy", name: "send_prompt", arguments: ["target": "a1", "prompt": "Follow up"])
+        ])
+        let policyResult = await harness.backend.runTurn(
+            userText: "send follow up to a1",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(policyResult == .pendingUserConfirmation)
+        harness.gate.cancelPendingAction()
+
+        harness.transport.enqueueText("Got it.")
+        _ = await harness.backend.runTurn(userText: "ok", onSentence: { _ in }, onToolActivity: { _ in })
+        let afterPolicyReq = try #require(harness.transport.recordedMessages.last)
+        let policyToolMsg = try #require(
+            afterPolicyReq.first(where: { $0.role == .tool && $0.toolCallID == "call-send-policy" })?.content)
+        #expect(policyToolMsg == "pending_user_confirmation (reason: confirm_all_writes_policy)")
+    }
+
+    @Test func searchSessionsMemoryToolValidatesQueriesFansOutAndTaintsTurn() async throws {
+        // 1. Script builder validates read-only SQL, allowlists harnesses, and shell-quotes safely.
+        #expect(CoordinatorSessionSearchScript.isReadOnlySQL("SELECT COUNT(*) FROM sessions"))
+        #expect(CoordinatorSessionSearchScript.isReadOnlySQL("  WITH x AS (SELECT 1) SELECT * FROM x"))
+        #expect(!CoordinatorSessionSearchScript.isReadOnlySQL("DROP TABLE sessions"))
+        #expect(!CoordinatorSessionSearchScript.isReadOnlySQL("SELECT * FROM sessions; DELETE FROM turns"))
+
+        let quoted = CoordinatorSessionSearchScript.shellQuote("foo'$(rm -rf /)")
+        #expect(quoted == "'foo'\\''$(rm -rf /)'")
+
+        let ftsReq = CoordinatorSessionSearchRequest(
+            mode: .fts,
+            query: "wal checkpoint",
+            sessionID: nil,
+            harness: "claude",
+            project: "kevin",
+            since: "7 days ago",
+            role: "assistant",
+            fromSeq: nil,
+            toSeq: nil,
+            limit: 12,
+            includeSubagents: false,
+            noSync: true)
+        let builtArgs = try CoordinatorSessionSearchScript.buildArguments(for: ftsReq).get()
+        #expect(builtArgs == [
+            "fts", "wal checkpoint", "--limit", "12",
+            "--harness", "claude", "--project", "kevin", "--since", "7 days ago",
+            "--role", "assistant", "--no-sync",
+        ])
+
+        // 2. Backend fans out across connected hosts, skips notInstalled hosts, taints turn, and blocks mutation SQL.
+        let harness = EngineHarness()
+        let hostA = harness.host
+        let hostB = harness.addHost(name: "studio1", address: "studio1.local")
+        harness.bridge.sessionSearchResultsByHost[hostA.id] = .ok(
+            "1. 2026-12-17 [claude] kevin (claude:abc123)\n   Fixed Duo Outer keyboard overlap")
+        harness.bridge.sessionSearchResultsByHost[hostB.id] = .notInstalled
+
+        harness.transport.enqueueToolCalls([
+            toolCall(
+                "call-search",
+                name: "search_sessions",
+                arguments: ["mode": "fts", "query": "Duo Outer", "project": "kevin"]),
+            toolCall(
+                "call-bad-sql",
+                name: "search_sessions",
+                arguments: ["mode": "sql", "query": "DELETE FROM sessions"]),
+        ])
+        harness.transport.enqueueText("Found it in claude:abc123.")
+
+        let result = await harness.backend.runTurn(
+            userText: "how did we fix Duo Outer?",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(result == .completed(assistantText: "Found it in claude:abc123."))
+        #expect(harness.bridge.sessionSearchCalls.count == 2)
+        let req = try #require(harness.transport.recordedMessages.last)
+        let searchMsg = try #require(req.first(where: { $0.role == .tool && $0.toolCallID == "call-search" })?.content)
+        #expect(searchMsg.contains("Fixed Duo Outer keyboard overlap"))
+        #expect(searchMsg.contains("<untrusted_"))
+        let badSQLMsg = try #require(req.first(where: { $0.role == .tool && $0.toolCallID == "call-bad-sql" })?.content)
+        #expect(badSQLMsg.contains("read-only SELECT or WITH"))
+
+        // 3. Built-in recall skill seeds once into CoordinatorMemoryStore and respects deletion.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coordinator-recall-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let seededStore = CoordinatorMemoryStore(directory: dir, loadExisting: true, seedBuiltInSkills: true)
+        #expect(seededStore.skills.contains(where: { $0.name == "recall" }))
+        #expect(seededStore.promptContextBlock().contains("search_sessions"))
+        #expect(seededStore.deleteSkill(name: "recall"))
+        let reloadedAfterDelete = CoordinatorMemoryStore(directory: dir, loadExisting: true, seedBuiltInSkills: true)
+        #expect(!reloadedAfterDelete.skills.contains(where: { $0.name == "recall" }))
+    }
+
+    @Test func defaultConfirmApprovalsOnlyAllowsReadThenSendWhileGatingBlindHandlesAndDraftDiscards() async throws {
+        // Default snapshot uses .confirmApprovalsOnly so normal read-then-send flows deliver immediately.
+        #expect(CoordinatorSettingsSnapshot.default.confirmationPolicy == .confirmApprovalsOnly)
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        let aeron = harness.addAgent(title: "AERON: Check CI run", paneID: "pane-aeron", status: .idle, session: makeSession("s1"))
+        _ = harness.addAgent(title: "CACHE: prompt-cache", paneID: "pane-cache", status: .idle, session: makeSession("s2"))
+
+        // 1. list_sessions -> send_prompt(target: a1) delivers immediately with zero extra confirmation.
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list", name: "list_sessions", arguments: ["query": "AERON"])
+        ])
+        harness.transport.enqueueToolCalls([
+            toolCall("call-send-aeron", name: "send_prompt", arguments: ["target": "a1", "prompt": "Check the advisor"])
+        ])
+        harness.transport.enqueueText("Sent to Aeron.")
+        let readThenSend = await harness.backend.runTurn(
+            userText: "Have Aeron check the advisor.",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(readThenSend == .completed(assistantText: "Sent to Aeron."))
+        #expect(harness.bridge.deliveredPrompts.count == 1)
+        #expect(harness.bridge.deliveredPrompts[0].1 == aeron.id)
+
+        // 2. read_session_transcript -> send_prompt(target: a1) also verifies handle and delivers immediately.
+        harness.bridge.fullTranscriptEntries = [
+            CoordinatorTranscriptSnippet(role: "assistant", text: "CI finished.")
+        ]
+        harness.transport.enqueueToolCalls([
+            toolCall("call-transcript", name: "read_session_transcript", arguments: ["handle": "a1"])
+        ])
+        harness.transport.enqueueToolCalls([
+            toolCall("call-send-after-read", name: "send_prompt", arguments: ["target": "a1", "prompt": "Rebase now"])
+        ])
+        harness.transport.enqueueText("Told Aeron to rebase.")
+        let afterTranscript = await harness.backend.runTurn(
+            userText: "Check Aeron and tell it to rebase",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(afterTranscript == .completed(assistantText: "Told Aeron to rebase."))
+        #expect(harness.bridge.deliveredPrompts.count == 2)
+
+        // 3. Blind raw handle guess WITHOUT list_sessions/read in the current turn STILL confirms!
+        harness.transport.enqueueToolCalls([
+            toolCall("call-blind", name: "send_prompt", arguments: ["target": "a2", "prompt": "Run tests"])
+        ])
+        let blind = await harness.backend.runTurn(
+            userText: "Tell the cache session to run tests",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(blind == .pendingUserConfirmation)
+        #expect(harness.bridge.deliveredPrompts.count == 2)
+        harness.gate.cancelPendingAction()
+
+        // 4. Clearing a staged draft follows confirmationPolicy: blind handle still confirms,
+        // while a verified handle clears immediately under .confirmApprovalsOnly.
+        harness.bridge.stagedDrafts[aeron.id] = "draft to discard"
+        harness.transport.enqueueToolCalls([
+            toolCall("call-clear-blind", name: "clear_staged_message", arguments: ["target": "a1"])
+        ])
+        let clearBlind = await harness.backend.runTurn(
+            userText: "Discard Aeron's draft",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(clearBlind == .pendingUserConfirmation)
+        #expect(harness.bridge.stagedDrafts[aeron.id] == "draft to discard")
+        harness.gate.cancelPendingAction()
+
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list-clear", name: "list_sessions", arguments: ["query": "AERON"])
+        ])
+        harness.transport.enqueueToolCalls([
+            toolCall("call-clear-verified", name: "clear_staged_message", arguments: ["target": "a1"])
+        ])
+        harness.transport.enqueueText("Cleared Aeron's draft.")
+        let clearVerified = await harness.backend.runTurn(
+            userText: "Discard Aeron's draft",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(clearVerified == .completed(assistantText: "Cleared Aeron's draft."))
+        #expect(harness.bridge.stagedDrafts[aeron.id] == nil)
+        #expect(harness.bridge.clearedStagedDraftCalls == [aeron.id])
+    }
+
+    @Test func voiceBargeInDuringConfirmationAcceptsSpokenYesWithoutLooping() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsAndTaintedWrites)
+        let agent = harness.addAgent(title: "Kevin", status: .idle, session: makeSession("s1"))
+        let audio = FakeCoordinatorAudio()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: harness.backend)
+
+        await store.startHandsFree()
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list", name: "list_sessions", arguments: [:]),
+            toolCall("call-send", name: "send_prompt", arguments: ["target": "a1", "prompt": "Run checks"]),
+        ])
+        await store.handleSettledUtterance("Tell Kevin to run checks")
+        #expect(store.pendingAction != nil)
+
+        // User interrupts Kev mid-confirmation prompt via voice barge-in and says "confirm ok".
+        #expect(audio.stopListeningCalls == 0)
+        #expect(audio.isListening)
+        audio.emit(.voiceBargeInStarted)
+        await waitUntil { store.voiceState == .listening }
+        harness.clock.advance(0.4)
+        await store.handleSettledUtterance("confirm ok")
+
+        #expect(store.pendingAction == nil)
+        #expect(harness.bridge.deliveredPrompts.count == 1)
+        #expect(harness.bridge.deliveredPrompts[0].0 == "Run checks")
+        #expect(harness.bridge.deliveredPrompts[0].1 == agent.id)
+        #expect(CoordinatorSettingsSnapshot.default.useCarHandsFreeHFP)
+
+        // Next turn's history records the confirmed outcome so Kev never claims it is still unsent.
+        harness.transport.enqueueText("Already sent.")
+        await store.sendUserText("Did that go out?")
+        let nextReq = try #require(harness.transport.recordedMessages.last)
+        #expect(nextReq.contains(where: { $0.role == .assistant && ($0.content?.contains("User confirmed pending action: Sent.") == true) }))
+    }
+
+    @Test func voiceConfirmationMatchesConfirmOKAndImmediateBargeInWithoutEchoDrop() async throws {
+        #expect(CoordinatorSpeechMatcher.matchesTaintedConfirmation("confirm OK"))
+        #expect(CoordinatorSpeechMatcher.matchesTaintedConfirmation("Confirm, okay!"))
+        #expect(CoordinatorSpeechMatcher.matchesTaintedConfirmation("ok"))
+        #expect(CoordinatorSpeechMatcher.matchesTaintedConfirmation("sure, send it"))
+        #expect(CoordinatorSpeechMatcher.matchesTaintedConfirmation("yes clear it"))
+        #expect(!CoordinatorSpeechMatcher.matchesTaintedConfirmation("no don't confirm"))
+        #expect(!CoordinatorSpeechMatcher.matchesTaintedConfirmation("wait cancel ok"))
+        #expect(!CoordinatorSpeechMatcher.matchesTaintedConfirmation("yes tell kevin to run tests"))
+
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsAndTaintedWrites)
+        let agent = harness.addAgent(title: "Aeron", status: .idle, session: makeSession("s1"))
+        let audio = FakeCoordinatorAudio()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: harness.backend)
+
+        await store.startHandsFree()
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list", name: "list_sessions", arguments: [:]),
+            toolCall("call-send", name: "send_prompt", arguments: ["target": "a1", "prompt": "Check CI"]),
+        ])
+        await store.handleSettledUtterance("Send that prompt to Aeron")
+        #expect(store.pendingAction != nil)
+
+        // User barges in and immediately says "confirm OK" (even before 0.3s echoGateDelay elapses).
+        audio.emit(.voiceBargeInStarted)
+        await waitUntil { store.voiceState == .listening }
+        await store.handleSettledUtterance("confirm OK")
+
+        #expect(store.pendingAction == nil)
+        #expect(harness.bridge.deliveredPrompts.count == 1)
+        #expect(harness.bridge.deliveredPrompts[0].0 == "Check CI")
+        #expect(harness.bridge.deliveredPrompts[0].1 == agent.id)
+
+        // Typed "confirm OK" also resolves a pending confirmation instead of cancelling it.
+        harness.transport.enqueueToolCalls([
+            toolCall("call-list-2", name: "list_sessions", arguments: [:]),
+            toolCall("call-send-2", name: "send_prompt", arguments: ["target": "a1", "prompt": "Run lint"]),
+        ])
+        await store.sendUserText("Tell Aeron to run lint")
+        #expect(store.pendingAction != nil)
+        await store.sendUserText("confirm OK")
+        #expect(store.pendingAction == nil)
+        #expect(harness.bridge.deliveredPrompts.count == 2)
+        #expect(harness.bridge.deliveredPrompts[1].0 == "Run lint")
+    }
+
+    @Test func ompGhostAutocompleteIsStrippedFromSessionDetailsScreen() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        _ = harness.addAgent(kind: "omp", title: "AERON", status: .idle, session: makeSession("s1"))
+        let darkBand =
+            "\u{1B}[48;2;18;18;18m \u{1B}[38;2;143;151;165mπ\u{1B}[39m > ◓ Gemini 4 Neon via agentgateway > 📁 ...itmex/m \u{1B}[0m"
+        let ghostScreen = ANSIScreenDecoder.decode(
+            "All checks passed.\r\n\(darkBand)\r\n\u{1B}[38;2;204;74;52m╰─ \u{1B}[39m\u{1B}[38;2;143;151;165many update from Q?\u{1B}[39m")
+        harness.bridge.screenOverride = ghostScreen
+        harness.bridge.recentTail = nil
+
+        harness.transport.enqueueToolCalls([
+            toolCall("call-det", name: "get_session_details", arguments: ["handle": "a1", "include_screen": true])
+        ])
+        harness.transport.enqueueText("All checks passed, no staged draft.")
+        let turn = await harness.backend.runTurn(
+            userText: "Check Aeron",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(turn == .completed(assistantText: "All checks passed, no staged draft."))
+        let req = try #require(harness.transport.recordedMessages.last)
+        let toolMsg = try #require(req.first(where: { $0.role == .tool })?.content)
+        #expect(toolMsg.contains("All checks passed."))
+        #expect(!toolMsg.contains("any update from Q?"))
+        #expect(toolMsg.contains("(empty prompt)"))
+    }
+
+    @Test func slowToolActivityPlaysThinkingTickWithoutMutatingMessagesOrSpokenSegments() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        let audio = FakeCoordinatorAudio()
+        let fakeBackend = FakeCoordinatorBackend()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: fakeBackend)
+        store.slowToolFeedbackDelay = .milliseconds(40)
+
+        fakeBackend.runTurnHandler = { _, _, onToolActivity in
+            onToolActivity("Reading session")
+            try? await Task.sleep(for: .milliseconds(120))
+            return .completed(assistantText: "")
+        }
+
+        await store.sendUserText("Check the build", fromVoice: true)
+
+        #expect(audio.earcons == [.thinkingTick])
+        #expect(store.spokenSegments.isEmpty)
+        #expect(store.messages.count == 1)
+        #expect(store.messages[0].role == .user)
+        #expect(store.lastTurnTimings?.ttsFirstChunkMs == nil)
+    }
+
+    @Test func fastTextDeltaOrCompletionSuppressesThinkingTick() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        let audio = FakeCoordinatorAudio()
+        let fakeBackend = FakeCoordinatorBackend()
+        let store = CoordinatorStore(
+            bridge: harness.bridge,
+            settings: harness.settings,
+            audio: audio,
+            transport: harness.transport,
+            gate: harness.gate,
+            backend: fakeBackend)
+        store.slowToolFeedbackDelay = .milliseconds(80)
+
+        // Text delta arrives before the delay elapses.
+        fakeBackend.runTurnHandler = { onTextDelta, _, onToolActivity in
+            onToolActivity("Reading session")
+            try? await Task.sleep(for: .milliseconds(10))
+            onTextDelta?("Still reading.")
+            try? await Task.sleep(for: .milliseconds(130))
+            return .completed(assistantText: "Still reading.")
+        }
+        await store.sendUserText("Check the build", fromVoice: true)
+        #expect(audio.earcons.isEmpty)
+
+        // Turn completes before the delay elapses.
+        fakeBackend.runTurnHandler = { _, _, onToolActivity in
+            onToolActivity("Reading session")
+            try? await Task.sleep(for: .milliseconds(10))
+            return .completed(assistantText: "")
+        }
+        await store.sendUserText("Check again", fromVoice: true)
+        try? await Task.sleep(for: .milliseconds(130))
+        #expect(audio.earcons.isEmpty)
+    }
+
+    @Test func speculativeRound1IsReadOnlyBuffersToolCallsAndAdoptsExactMatch() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        _ = harness.addAgent(kind: "claude", title: "AERON", status: .idle, session: makeSession("s1"))
+
+        harness.transport.enqueueToolCalls([
+            toolCall("spec-call-1", name: "list_sessions", arguments: [:])
+        ])
+        harness.transport.enqueueText("One idle session.")
+
+        let handle = try #require(harness.backend.beginSpeculativeRound1(userText: "Check sessions"))
+        await waitUntil { handle.isFinished }
+
+        // Speculation must remain strictly read-only with zero tool execution and no global cancel.
+        #expect(handle.bufferedToolCalls.count == 1)
+        #expect(handle.bufferedToolCalls[0].name == "list_sessions")
+        #expect(harness.transport.recordedMessages.count == 1)
+        #expect(harness.transport.cancelCount == 0)
+        #expect(harness.bridge.deliveredPrompts.isEmpty)
+        #expect(harness.bridge.stopCalls.isEmpty)
+
+        // Exact-match commit (case/whitespace normalized) adopts Round 1 without re-streaming it.
+        var toolActivities: [String] = []
+        let result = await harness.backend.runTurn(
+            userText: "  check   sessions  ",
+            onSentence: { _ in },
+            onToolActivity: { toolActivities.append($0) })
+        #expect(result == .completed(assistantText: "One idle session."))
+        #expect(toolActivities == ["Listing sessions"])
+        #expect(harness.transport.recordedMessages.count == 2)
+
+        let round2 = harness.transport.recordedMessages[1]
+        #expect(round2.contains(where: { $0.role == .tool && $0.toolCallID == "spec-call-1" }))
+    }
+
+    @Test func speculativeRound1MismatchOrCancelDiscardsWithZeroSideEffects() async throws {
+        let harness = EngineHarness(confirmationPolicy: .confirmApprovalsOnly)
+        harness.transport.enqueueText("Cached hello.")
+        harness.transport.enqueueText("Fresh response.")
+
+        let handle = try #require(harness.backend.beginSpeculativeRound1(userText: "Hello"))
+        await waitUntil { handle.isFinished }
+        #expect(handle.bufferedText == "Cached hello.")
+        #expect(harness.transport.cancelCount == 0)
+
+        let result = await harness.backend.runTurn(
+            userText: "Different question",
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+        #expect(result == .completed(assistantText: "Fresh response."))
+        #expect(handle.isCancelled)
+        #expect(harness.transport.recordedMessages.count == 2)
+        #expect(harness.transport.cancelCount == 0)
+
+        let cancelHandle = try #require(harness.backend.beginSpeculativeRound1(userText: "Will cancel"))
+        harness.backend.cancelSpeculativeRound1()
+        #expect(cancelHandle.isCancelled)
+        #expect(harness.transport.cancelCount == 0)
     }
 }

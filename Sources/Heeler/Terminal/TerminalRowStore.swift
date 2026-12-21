@@ -109,6 +109,9 @@ struct TerminalRowStoreUpdate: Equatable, Sendable {
     var pinnedBandsChanged = false
     /// Whether the entire canvas was reset (screen switch, resize, or revision discontinuity).
     var reset = false
+    /// Whether an alternate-screen frame could not be matched to the previous frame
+    /// (for example when a remote scroll burst overshot the viewport with no row overlap).
+    var unmatched = false
 }
 
 /// Local styled-row canvas backing ``TerminalHistoryScrollView`` for both primary-screen
@@ -145,8 +148,8 @@ struct TerminalRowStore: Sendable {
     private(set) var remoteScrollBackLines: Int?
 
     // Primary-screen incremental merge state.
-    private var rowSpaceRevision: UInt64?
-    private var historyTotal: UInt64?
+    private(set) var rowSpaceRevision: UInt64?
+    private(set) var historyTotal: UInt64?
 
     // Alternate-screen frame stitching state.
     private var lastLiveRows: [TerminalStyledRow] = []
@@ -160,6 +163,19 @@ struct TerminalRowStore: Sendable {
 
     var visibleBodyRowCount: Int {
         max(1, viewportRows - pinnedTopRows.count - pinnedBottomRows.count)
+    }
+
+    /// Estimated scrollable body height even before the first scroll discovers `activeBands`,
+    /// subtracting any visible sticky top header or bottom input dock on alternate-screen TUIs.
+    var estimatedScrollableBodyRowCount: Int {
+        guard mode == .alternate, activeBands.isEmpty, !lastLiveRows.isEmpty else {
+            return visibleBodyRowCount
+        }
+        let keys = lastLiveRows.map { Self.rowMatchKey($0, columns: columns) }
+        let top = Self.stickyTopHeaderRowCount(in: keys)
+        let bottom = Self.bottomInputDock(in: keys)?.rowCount ?? 0
+        let remaining = viewportRows - top - bottom
+        return remaining >= 2 ? remaining : visibleBodyRowCount
     }
 
     /// 0-based local viewport row aimed at the middle of the scrollable transcript body
@@ -259,13 +275,20 @@ struct TerminalRowStore: Sendable {
         let targetCols = max(1, localColumns ?? grid.columns)
         let targetRows = max(1, localRows ?? grid.rows)
         let targetMode: Mode = grid.activeScreen == .alternate ? .alternate : .primary
-        let top = CmuxGridEncoder.firstRow(
+        let top = CmuxGrid.firstRow(
             gridRows: grid.rows, localRows: targetRows, cursorRow: grid.cursor?.row)
 
         let rawLive = Self.buildRows(from: grid.rowSpans, count: grid.rows, columns: grid.columns)
-        let clippedLive: [TerminalStyledRow] = (top..<min(grid.rows, top + targetRows)).map {
+        let padCount = max(0, targetRows - grid.rows)
+        let renderedRows: [TerminalStyledRow] = (top..<min(grid.rows, top + targetRows)).map {
             Self.clip(rawLive[$0], to: targetCols)
-        } + Array(repeating: .empty, count: max(0, targetRows - grid.rows))
+        }
+        let clippedLive: [TerminalStyledRow]
+        if targetMode == .alternate, padCount > 0 {
+            clippedLive = Array(repeating: .empty, count: padCount) + renderedRows
+        } else {
+            clippedLive = renderedRows + Array(repeating: .empty, count: padCount)
+        }
 
         let geometryChanged = surfaceID != grid.surfaceID
             || renderEpoch != grid.renderEpoch
@@ -302,19 +325,23 @@ struct TerminalRowStore: Sendable {
         live: [TerminalStyledRow],
         geometryChanged: Bool
     ) -> TerminalRowStoreUpdate {
-        let canIncrement = !geometryChanged
-            && !bodyRows.isEmpty
-            && rowSpaceRevision != nil
-            && rowSpaceRevision == grid.rowSpaceRevision
-            && historyTotal != nil
-            && grid.historyRows != nil
-            && grid.historyRows! >= historyTotal!
+        // Hydrate any carried opening backfill (e.g. 2,000 initial scrollback rows) when
+        // later polls dropped to the live window while the history overlay was hidden.
+        let hydratedGrid = grid.openingHistory.map { grid.includingOpeningHistory($0) } ?? grid
 
-        if canIncrement, let prevTotal = historyTotal, let nextTotal = grid.historyRows {
+        if !geometryChanged,
+           !bodyRows.isEmpty,
+           let storedRev = rowSpaceRevision,
+           storedRev == grid.rowSpaceRevision,
+           let prevTotal = historyTotal,
+           let nextTotal = grid.historyRows,
+           nextTotal >= prevTotal
+        {
             let delta = Int(clamping: nextTotal - prevTotal)
-            if delta <= grid.scrollbackRows {
+            let storedHistoryCount = max(0, bodyRows.count - viewportRows)
+            let targetHistoryCount = min(max(0, maxRows - live.count), hydratedGrid.scrollbackRows)
+            if delta <= grid.scrollbackRows, storedHistoryCount + delta >= targetHistoryCount {
                 var update = TerminalRowStoreUpdate()
-                let storedHistoryCount = max(0, bodyRows.count - viewportRows)
 
                 if delta == 0 {
                     let liveChanged = bodyRows.count != storedHistoryCount + live.count
@@ -358,11 +385,11 @@ struct TerminalRowStore: Sendable {
 
         // Full rebuild from incoming scrollback + live rows.
         let scrollbackKeep = max(0, maxRows - live.count)
-        let scrollbackStart = max(0, grid.scrollbackRows - scrollbackKeep)
+        let scrollbackStart = max(0, hydratedGrid.scrollbackRows - scrollbackKeep)
         var combined = Self.buildRows(
-            from: grid.scrollbackSpans,
-            rowRange: scrollbackStart..<grid.scrollbackRows,
-            columns: grid.columns
+            from: hydratedGrid.scrollbackSpans,
+            rowRange: scrollbackStart..<hydratedGrid.scrollbackRows,
+            columns: hydratedGrid.columns
         ).map { Self.clip($0, to: cols) }
         combined.append(contentsOf: live)
         if combined.count > maxRows {
@@ -527,7 +554,7 @@ struct TerminalRowStore: Sendable {
                 // Keep the user's scrolled history canvas AND `lastLiveRows` anchor intact
                 // (never move `lastLiveRows` without moving `liveWindowStart`, or the next
                 // frame would stitch onto the wrong offset and overwrite/drop rows).
-                var update = TerminalRowStoreUpdate()
+                var update = TerminalRowStoreUpdate(unmatched: true)
                 let nextTop = Array(live.prefix(activeBands.top))
                 let nextBottom = activeBands.bottom > 0 ? Array(live.suffix(activeBands.bottom)) : []
                 let keepTopUpdate = activeBands.top == 0
@@ -541,7 +568,9 @@ struct TerminalRowStore: Sendable {
                 }
                 return update
             }
-            return resetAlternate(grid: grid, cols: cols, rows: rows, live: live)
+            var resetUpdate = resetAlternate(grid: grid, cols: cols, rows: rows, live: live)
+            resetUpdate.unmatched = true
+            return resetUpdate
         }
     }
 

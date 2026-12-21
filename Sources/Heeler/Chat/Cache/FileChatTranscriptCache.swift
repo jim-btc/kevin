@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 import OSLog
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Chat's on-device cache: one JSON document per conversation (plus an optional
 /// append-only `.delta.ndjson` sidecar for incremental saves) under
@@ -22,7 +25,7 @@ actor FileChatTranscriptCache: ChatTranscriptCache {
     private static let maxDeltaLines = 200
     private static let maxDeltaReplacedEntries = 32
     private static let maxDeltaAppendedEntries = 128
-    private static let maxCachedBaselines = 8
+    private static let maxCachedBaselines = 1
 
     private struct FileIdentity: Equatable, Sendable {
         let inode: UInt64
@@ -94,6 +97,9 @@ actor FileChatTranscriptCache: ChatTranscriptCache {
     private var pruneScheduled = false
     private var savedBaselines: [ChatCacheKey: SavedBaseline] = [:]
     private var baselineGeneration: UInt64 = 0
+    #if canImport(UIKit)
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
+    #endif
 
     init(
         root: URL = FileChatTranscriptCache.defaultRoot,
@@ -105,6 +111,28 @@ actor FileChatTranscriptCache: ChatTranscriptCache {
         self.policy = policy
         self.now = now
         self.knownHosts = knownHosts
+        #if canImport(UIKit)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            Task { await self.clearSavedBaselines() }
+        }
+        #endif
+    }
+
+    #if canImport(UIKit)
+    deinit {
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
+        }
+    }
+    #endif
+
+    func clearSavedBaselines() {
+        savedBaselines.removeAll()
     }
 
     private var fileManager: FileManager { .default }
@@ -305,7 +333,7 @@ actor FileChatTranscriptCache: ChatTranscriptCache {
 
         do {
             if baseline.deltaLineCount == 0 {
-                try lineData.write(to: sidecarURL, options: [.atomic, .completeFileProtection])
+                try lineData.write(to: sidecarURL, options: [.atomic, .completeFileProtectionUnlessOpen])
                 var values = URLResourceValues()
                 values.isExcludedFromBackup = true
                 var mutableURL = sidecarURL
@@ -477,7 +505,7 @@ actor FileChatTranscriptCache: ChatTranscriptCache {
         let previousSidecarSize = sidecarURL.map(fileSize) ?? 0
         do {
             try ensureDirectory(hostDirectory(hostID))
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             var mutableURL = url

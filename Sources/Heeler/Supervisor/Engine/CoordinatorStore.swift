@@ -45,8 +45,25 @@ final class CoordinatorStore {
         let reason: String
     }
 
+    struct SpokenSegment: Identifiable, Equatable, Sendable {
+        let id: Int
+        let text: String
+        let paragraphIndex: Int
+
+        init(id: Int, text: String, paragraphIndex: Int = 0) {
+            self.id = id
+            self.text = text
+            self.paragraphIndex = paragraphIndex
+        }
+    }
+
     private(set) var messages: [ConversationMessage] = []
-    private(set) var voiceState: VoiceState = .idle
+    private(set) var voiceState: VoiceState = .idle {
+        didSet {
+            guard voiceState != oldValue, voiceState == .idle || voiceState == .listening else { return }
+            onVoiceSettled?()
+        }
+    }
     private(set) var pendingAction: CoordinatorPendingAction?
     private(set) var lastStagedDelivery: StagedDelivery?
     private(set) var liveCaption: String = ""
@@ -56,6 +73,17 @@ final class CoordinatorStore {
     private(set) var errorMessage: String?
     private(set) var isHandsFreeActive = false
     private(set) var turnStartedAt: Date = Date()
+    private(set) var spokenSegments: [SpokenSegment] = []
+    private(set) var activeSpokenSegmentIndex: Int?
+    private(set) var activeSpokenSegmentStartedAt: Date?
+    private(set) var activeSpokenSegmentDuration: TimeInterval = 0
+    private(set) var lastTurnTimings: CoordinatorTurnTimings?
+    private(set) var isPreparingVoice = false
+    private(set) var sessionCardHighlights: [ConsoleAgent.ID: CoordinatorSessionCardHighlight] = [:]
+    private(set) var carouselCommand: CoordinatorCarouselCommand?
+    private(set) var voiceTurnsInSession = 0
+    private(set) var cancelledTurnsInSession = 0
+    private(set) var bargeInCountInSession = 0
     /// Spoken replies for typed text chat are opt-in (off by default); voice
     /// turns, Hands-Free, and Drive Mode always speak automatically.
     var isVoiceRepliesEnabled = false
@@ -68,13 +96,31 @@ final class CoordinatorStore {
     @ObservationIgnored private let memoryStore: CoordinatorMemoryStore?
     @ObservationIgnored private let gate: CoordinatorSafetyGate
     @ObservationIgnored private let backend: CoordinatorBackend
+    @ObservationIgnored private let directBackend: DirectModelCoordinatorBackend?
+    @ObservationIgnored private let harnessBackend: HarnessCoordinatorBackend?
     @ObservationIgnored private var activeTurnTask: Task<Void, Never>?
     @ObservationIgnored private var activeTurnGeneration: UInt64?
     @ObservationIgnored private var activeAssistantMessageID: UUID?
+    @ObservationIgnored private var spokenSegmentCounter = 0
+    @ObservationIgnored private var speechSegmentOffset = 0
+    @ObservationIgnored private var lastSpokenParagraphIndex = 0
+    @ObservationIgnored private var carouselCommandNonce: UInt64 = 0
     @ObservationIgnored private var receivedTextDeltaInTurn = false
+    @ObservationIgnored private var lastSpeechEndpointAt: Date?
+    @ObservationIgnored private var turnDispatchedAt: Date?
+    @ObservationIgnored private var turnFirstTokenAt: Date?
+    @ObservationIgnored private var turnFirstSentenceAt: Date?
+    @ObservationIgnored private var turnFirstAudioAt: Date?
     @ObservationIgnored private var needsParagraphBreakBeforeNextDelta = false
     @ObservationIgnored private var currentTurnSpeaks = false
+    @ObservationIgnored private var dispatchAckSpokenInTurn = false
+    @ObservationIgnored private var slowToolFeedbackTask: Task<Void, Never>?
+    @ObservationIgnored var slowToolFeedbackDelay: Duration = .milliseconds(1200)
+    /// Called when voice returns to idle or listening, so held report-backs can play.
+    @ObservationIgnored var onVoiceSettled: (@MainActor () -> Void)?
     @ObservationIgnored private var speechChain: Task<Void, Never>?
+    @ObservationIgnored private var prewarmTTSTask: Task<Void, Never>?
+    @ObservationIgnored private var prewarmTTSGeneration: UInt64 = 0
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
     @ObservationIgnored private var transcriptionTask: Task<Void, Never>?
     @ObservationIgnored private var confirmationToken: UInt64?
@@ -101,7 +147,10 @@ final class CoordinatorStore {
         gate: CoordinatorSafetyGate? = nil,
         backend: CoordinatorBackend? = nil
     ) {
-        let resolvedGate = gate ?? CoordinatorSafetyGate(bridge: bridge)
+        let resolvedGate = gate ?? CoordinatorSafetyGate(bridge: bridge, memoryStore: memoryStore)
+        if resolvedGate.memoryStore == nil {
+            resolvedGate.memoryStore = memoryStore
+        }
         self.bridge = bridge
         self.settings = settings
         self.audio = audio
@@ -109,14 +158,25 @@ final class CoordinatorStore {
         self.localTTS = localTTS
         self.memoryStore = memoryStore
         self.gate = resolvedGate
-        self.backend =
-            backend
-            ?? DirectModelCoordinatorBackend(
+        if let backend {
+            self.backend = backend
+            self.directBackend = backend as? DirectModelCoordinatorBackend
+            self.harnessBackend = backend as? HarnessCoordinatorBackend
+        } else {
+            let direct = DirectModelCoordinatorBackend(
                 transport: transport,
                 bridge: bridge,
                 settings: settings,
                 gate: resolvedGate,
                 memoryStore: memoryStore)
+            let harness = HarnessCoordinatorBackend(bridge: bridge, settings: settings)
+            self.directBackend = direct
+            self.harnessBackend = harness
+            self.backend = CoordinatorBackendRouter(direct: direct, harness: harness, settings: settings)
+            direct.onSessionCardHighlight = { [weak self] highlight in
+                self?.updateSessionCardHighlight(highlight)
+            }
+        }
         if let persisted = memoryStore?.loadConversation(), !persisted.isEmpty {
             self.messages = persisted.compactMap { item in
                 guard let role = ConversationMessage.Role(rawValue: item.role) else { return nil }
@@ -137,6 +197,18 @@ final class CoordinatorStore {
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        if !fromVoice, attachments.isEmpty, gate.pendingAction != nil {
+            refreshPendingAction()
+            await stopConfirmationSpeechForForegroundTap()
+            gate.noteConfirmationPromptFinished(bypassEchoGate: true)
+            let outcome = await gate.handleSettledHeard(trimmed)
+            if !(outcome == .ignored && gate.pendingAction == nil) {
+                appendMessage(role: .user, text: trimmed)
+                await applyGateOutcome(outcome)
+                return
+            }
+            refreshPendingAction()
+        }
         stopAcceptingUtterances()
         turnCounter &+= 1
         let generation = turnCounter
@@ -145,7 +217,7 @@ final class CoordinatorStore {
         // never stalls while cancelling any previous turn or audio playback.
         activeAssistantMessageID = nil
         let displayText = Self.formatDisplayedUserMessage(text: trimmed, attachments: attachments)
-        let userMessageID = appendMessage(role: .user, text: displayText)
+        appendMessage(role: .user, text: displayText)
         liveCaption = ""
         errorMessage = nil
         toolActivity = nil
@@ -176,36 +248,24 @@ final class CoordinatorStore {
             gate.cancelPendingAction()
             refreshPendingAction()
         }
-        await audio.stopListening()
-        guard turnCounter == generation else { return }
-        await interruptSpeech()
-        guard turnCounter == generation else { return }
-        if let existing = activeTurnTask {
-            let existingGeneration = activeTurnGeneration
-            existing.cancel()
-            speechChain?.cancel()
-            speechChain = nil
-            await backend.cancelCurrentTurn()
-            await transport.cancelInFlightRequests()
-            await existing.value
-            if activeTurnGeneration == existingGeneration {
-                activeTurnTask = nil
-                activeTurnGeneration = nil
+        if isHandsFreeActive {
+            await interruptSpeech(keepListeningForHandsFree: true)
+            guard turnCounter == generation else { return }
+            if !audio.isListening {
+                try? await audio.startListening(settings: settings.snapshot)
             }
+            acceptsSettledUtterance = true
+        } else {
+            await audio.stopListening()
+            guard turnCounter == generation else { return }
+            await interruptSpeech(keepListeningForHandsFree: false)
             guard turnCounter == generation else { return }
         }
-        _ = userMessageID
-        liveCaption = ""
-        errorMessage = nil
-        toolActivity = nil
-        lastStagedDelivery = nil
-        turnStartedAt = Date()
-        voiceState = .thinking
         currentTurnSpeaks = fromVoice || isHandsFreeActive || isVoiceRepliesEnabled
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.executeTurn(userText: trimmed, attachments: attachments)
+            await self.executeTurn(userText: trimmed, attachments: attachments, fromVoice: fromVoice)
         }
         activeTurnTask = task
         activeTurnGeneration = generation
@@ -235,11 +295,29 @@ final class CoordinatorStore {
         }
     }
 
-    private func executeTurn(userText: String, attachments: [CoordinatorAttachment] = []) async {
+    private func executeTurn(
+        userText: String,
+        attachments: [CoordinatorAttachment] = [],
+        fromVoice: Bool = false
+    ) async {
+        if fromVoice {
+            voiceTurnsInSession += 1
+        }
         activeAssistantMessageID = nil
+        spokenSegments = []
+        spokenSegmentCounter = 0
+        speechSegmentOffset = 0
+        lastSpokenParagraphIndex = 0
+        clearActiveSpokenSegment()
         receivedTextDeltaInTurn = false
+        turnDispatchedAt = Date()
+        turnFirstTokenAt = nil
+        turnFirstSentenceAt = nil
+        turnFirstAudioAt = nil
         needsParagraphBreakBeforeNextDelta = false
         modelSpeechEnqueuedForTurn = false
+        dispatchAckSpokenInTurn = false
+        cancelSlowToolFeedback()
         turnPlaybackBaseline = playbackFinishedCount
         let result = await backend.runTurn(
             userText: userText,
@@ -253,6 +331,7 @@ final class CoordinatorStore {
             onToolActivity: { [weak self] activity in
                 self?.handleToolActivity(activity)
             })
+        cancelSlowToolFeedback()
         if Task.isCancelled {
             if voiceState != .listening {
                 voiceState = .idle
@@ -273,6 +352,7 @@ final class CoordinatorStore {
             await handlePendingConfirmation()
         case .cancelled:
             toolActivity = nil
+            cancelledTurnsInSession += 1
             if voiceState != .listening {
                 await settleAfterTurn()
             }
@@ -285,6 +365,11 @@ final class CoordinatorStore {
 
     private func handleTextDelta(_ delta: String) {
         guard !delta.isEmpty else { return }
+        cancelSlowToolFeedback()
+        if turnFirstTokenAt == nil {
+            turnFirstTokenAt = Date()
+            updateTurnTimings()
+        }
         receivedTextDeltaInTurn = true
         if let id = activeAssistantMessageID,
             let index = messages.lastIndex(where: { $0.id == id && $0.role == .assistant })
@@ -309,6 +394,7 @@ final class CoordinatorStore {
     private func handleModelSentence(_ sentence: String) {
         let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        cancelSlowToolFeedback()
         if !receivedTextDeltaInTurn {
             if let id = activeAssistantMessageID,
                 let index = messages.lastIndex(where: { $0.id == id && $0.role == .assistant })
@@ -320,12 +406,30 @@ final class CoordinatorStore {
         }
         gate.clearConfirmationPromptRecency()
         guard currentTurnSpeaks else { return }
+        guard !CoordinatorSpeechPronunciation.normalizeForSpeech(trimmed).isEmpty else { return }
+        let segmentID = spokenSegmentCounter
+        spokenSegmentCounter += 1
+        let paragraphIndex = Self.inferParagraphIndex(
+            sentence: trimmed,
+            assistantText: activeAssistantMessageID.flatMap { id in
+                messages.last(where: { $0.id == id && $0.role == .assistant })?.text
+            },
+            fallback: lastSpokenParagraphIndex)
+        lastSpokenParagraphIndex = max(lastSpokenParagraphIndex, paragraphIndex)
+        spokenSegments.append(SpokenSegment(id: segmentID, text: trimmed, paragraphIndex: paragraphIndex))
+        if turnFirstSentenceAt == nil {
+            turnFirstSentenceAt = Date()
+        }
         modelSpeechEnqueuedForTurn = true
         if pendingAction == nil {
             voiceState = .speaking
         }
+        focusCarouselCardIfMentioned(in: trimmed)
         enqueueSpeech(trimmed)
     }
+
+    static let dispatchAckText = "On it."
+    private static let dispatchActivities: Set<String> = ["Sending prompt", "Sending staged draft"]
 
     private func handleToolActivity(_ activity: String) {
         toolActivity = activity
@@ -333,10 +437,57 @@ final class CoordinatorStore {
         if activeAssistantMessageID != nil {
             needsParagraphBreakBeforeNextDelta = true
         }
+        speakDispatchAckIfNeeded(for: activity)
+        scheduleSlowToolFeedbackIfNeeded()
+    }
+
+    private func scheduleSlowToolFeedbackIfNeeded() {
+        guard slowToolFeedbackTask == nil,
+            currentTurnSpeaks,
+            !modelSpeechEnqueuedForTurn,
+            !receivedTextDeltaInTurn,
+            !audio.isSpeaking,
+            pendingAction == nil
+        else { return }
+        let delay = slowToolFeedbackDelay
+        slowToolFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.slowToolFeedbackTask = nil
+            guard self.voiceState == .executingTools,
+                self.currentTurnSpeaks,
+                !self.modelSpeechEnqueuedForTurn,
+                !self.receivedTextDeltaInTurn,
+                !self.audio.isSpeaking,
+                self.pendingAction == nil
+            else { return }
+            self.audio.playEarcon(.thinkingTick)
+        }
+    }
+
+    private func cancelSlowToolFeedback() {
+        slowToolFeedbackTask?.cancel()
+        slowToolFeedbackTask = nil
+    }
+
+    private func speakDispatchAckIfNeeded(for activity: String) {
+        guard currentTurnSpeaks,
+            Self.dispatchActivities.contains(activity),
+            !dispatchAckSpokenInTurn,
+            !modelSpeechEnqueuedForTurn
+        else { return }
+        dispatchAckSpokenInTurn = true
+        modelSpeechEnqueuedForTurn = true
+        let segmentID = spokenSegmentCounter
+        spokenSegmentCounter += 1
+        spokenSegments.append(
+            SpokenSegment(id: segmentID, text: Self.dispatchAckText, paragraphIndex: lastSpokenParagraphIndex))
+        enqueueSpeech(Self.dispatchAckText)
     }
 
     private func handlePendingConfirmation() async {
         pendingAction = gate.pendingAction
+        syncEndpointingContext()
         guard let action = pendingAction else {
             voiceState = .idle
             return
@@ -419,6 +570,8 @@ final class CoordinatorStore {
             refreshPendingAction()
             return
         }
+        voiceState = .awaitingConfirmation
+        scheduleExpiry(for: action)
         await audio.finishSpeechQueue()
         guard !Task.isCancelled,
             gate.pendingAction?.nonce == action.nonce,
@@ -432,20 +585,35 @@ final class CoordinatorStore {
             return
         }
         audio.playEarcon(.confirmPrompt)
-        voiceState = .awaitingConfirmation
-        scheduleExpiry(for: action)
     }
 
     // MARK: Voice input
 
-    func prewarmTTS() {
+    func prewarmTTS(voice overrideVoice: String? = nil) {
         guard let localTTS else { return }
         let snapshot = settings.snapshot
-        guard snapshot.ttsMode == .onDeviceKokoro || snapshot.ttsMode == .studioTTSPreferred else { return }
-        let voice = snapshot.ttsVoice
-        Task {
-            await localTTS.prewarm(voice: voice)
+        guard snapshot.ttsMode == .onDeviceKokoro || snapshot.ttsMode == .studioTTSPreferred else {
+            isPreparingVoice = false
+            return
         }
+        let voice = overrideVoice ?? snapshot.ttsVoice
+        prewarmTTSTask?.cancel()
+        prewarmTTSGeneration &+= 1
+        let gen = prewarmTTSGeneration
+        prewarmTTSTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let installed = await localTTS.isInstalled()
+            guard installed, !Task.isCancelled, self.prewarmTTSGeneration == gen else { return }
+            self.isPreparingVoice = true
+            await localTTS.prewarm(voice: voice)
+            if self.prewarmTTSGeneration == gen {
+                self.isPreparingVoice = false
+            }
+        }
+    }
+
+    func updateVADSilenceDuration(_ seconds: TimeInterval) {
+        audio.setVADSilenceDuration(seconds)
     }
 
     func startHandsFree() async {
@@ -473,6 +641,52 @@ final class CoordinatorStore {
         if voiceState == .listening {
             voiceState = pendingAction != nil ? .awaitingConfirmation : .idle
         }
+    }
+
+    /// Exits Hands-Free / Drive Mode and immediately silences any active or queued speech.
+    func stopHandsFreeAndSilence() async {
+        cancelSpeculativeTurn()
+        isHandsFreeActive = false
+        currentTurnSpeaks = false
+        cancelSlowToolFeedback()
+        audio.setVoiceBargeInEnabled(false)
+        inputAudioLevel = 0
+        outputAudioLevel = 0
+        stopAcceptingUtterances()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        speechChain?.cancel()
+        speechChain = nil
+        clearActiveSpokenSegment()
+        await cancelAllAudioFromStore()
+        if voiceState == .listening || voiceState == .speaking || voiceState == .transcribing {
+            voiceState = activeTurnTask != nil
+                ? .thinking
+                : (pendingAction != nil ? .awaitingConfirmation : .idle)
+        }
+    }
+
+    /// Stops everything: mutes the microphone, disables hands-free listening,
+    /// cancels any active turn or in-flight request, and silences all speech
+    /// without restarting the microphone.
+    func stopAll() async {
+        cancelSpeculativeTurn()
+        isHandsFreeActive = false
+        currentTurnSpeaks = false
+        cancelSlowToolFeedback()
+        audio.setVoiceBargeInEnabled(false)
+        inputAudioLevel = 0
+        outputAudioLevel = 0
+        stopAcceptingUtterances()
+        _ = cancelActiveTasksAndResetFlags(cancelPending: false)
+        clearActiveSpokenSegment()
+        toolActivity = nil
+        liveCaption = ""
+        await backend.cancelCurrentTurn()
+        await transport.cancelInFlightRequests()
+        await cancelAllAudioFromStore()
+        voiceState = pendingAction != nil ? .awaitingConfirmation : .idle
     }
 
     func startListening() async {
@@ -523,6 +737,25 @@ final class CoordinatorStore {
     func handleSettledUtterance(_ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if gate.pendingAction == nil, let quickCommand = Self.matchLocalVoiceCommand(trimmed) {
+            switch quickCommand {
+            case .skipParagraph:
+                await skipCurrentParagraph()
+                return
+            case .nextCard:
+                issueCarouselCommand(.next)
+                await settleAfterTurn()
+                return
+            case .previousCard:
+                issueCarouselCommand(.previous)
+                await settleAfterTurn()
+                return
+            case .showUrgentCards:
+                issueCarouselCommand(.showUrgent)
+                await settleAfterTurn()
+                return
+            }
+        }
         if gate.pendingAction != nil {
             refreshPendingAction()
             let outcome = await gate.handleSettledHeard(trimmed)
@@ -570,6 +803,7 @@ final class CoordinatorStore {
         }
         let summary = Self.spokenSummary(for: writeOutcome)
         appendMessage(role: .assistant, text: summary)
+        backend.recordExternalOutcome("Staged draft sent: \(summary)")
         if isHandsFreeActive || isVoiceRepliesEnabled {
             voiceState = .speaking
             enqueueSpeech(summary)
@@ -606,6 +840,7 @@ final class CoordinatorStore {
             }
             let summary = Self.spokenSummary(for: writeOutcome)
             appendMessage(role: .assistant, text: summary)
+            backend.recordExternalOutcome("User confirmed pending action: \(summary)")
             gate.clearConfirmationPromptRecency()
             if currentTurnSpeaks || isHandsFreeActive || isVoiceRepliesEnabled {
                 voiceState = .speaking
@@ -617,8 +852,8 @@ final class CoordinatorStore {
         case .transitionedToTaintedWrite(let action):
             refreshPendingAction()
             await presentConfirmationPrompt(for: action)
-        case .wrongAttempt:
-            refreshPendingAction()
+        case .wrongAttempt, .ignored:
+            if case .wrongAttempt = outcome { refreshPendingAction() }
             if pendingAction != nil {
                 if isHandsFreeActive {
                     await startListeningIfNeeded()
@@ -633,29 +868,24 @@ final class CoordinatorStore {
             expiryTask = nil
             refreshPendingAction()
             appendMessage(role: .assistant, text: "Confirmation attempts exhausted.")
+            backend.recordExternalOutcome("Pending confirmation failed: attempts exhausted.")
             await settleAfterTurn()
         case .expired:
             refreshPendingAction()
+            backend.recordExternalOutcome("Pending confirmation expired without user confirmation.")
             await settleAfterTurn()
         case .cancelled:
             refreshPendingAction()
+            backend.recordExternalOutcome("User cancelled the pending action.")
             await settleAfterTurn()
         case .rejected(let reason):
             refreshPendingAction()
             gate.clearConfirmationPromptRecency()
-            appendMessage(role: .assistant, text: CoordinatorSecretRedactor.redact(reason))
+            let cleanReason = CoordinatorSecretRedactor.redact(reason)
+            appendMessage(role: .assistant, text: cleanReason)
+            backend.recordExternalOutcome("Pending action rejected: \(cleanReason)")
             if pendingAction != nil {
                 voiceState = .awaitingConfirmation
-            } else {
-                await settleAfterTurn()
-            }
-        case .ignored:
-            if pendingAction != nil {
-                if isHandsFreeActive {
-                    await startListeningIfNeeded()
-                } else {
-                    voiceState = .awaitingConfirmation
-                }
             } else {
                 await settleAfterTurn()
             }
@@ -670,6 +900,8 @@ final class CoordinatorStore {
             inputAudioLevel = level
         case .playbackLevelChanged(let level):
             outputAudioLevel = level
+        case .speechEndpointDetected:
+            lastSpeechEndpointAt = Date()
         case .transcriptUpdated(let settled, let revising):
             liveCaption = revising.isEmpty ? settled : revising
             if awaitingSettledTranscript, revising.isEmpty, !settled.isEmpty {
@@ -723,11 +955,21 @@ final class CoordinatorStore {
                 }
             }
         case .speechPlaybackStarted:
+            if turnFirstAudioAt == nil, turnDispatchedAt != nil {
+                turnFirstAudioAt = Date()
+                updateTurnTimings()
+            }
             if pendingAction == nil {
                 voiceState = .speaking
             }
+        case .speechSentenceStarted(let index, let duration):
+            let resolvedIndex = speechSegmentOffset + index
+            activeSpokenSegmentIndex = resolvedIndex
+            activeSpokenSegmentStartedAt = Date()
+            activeSpokenSegmentDuration = max(0.25, duration)
         case .speechPlaybackFinished:
             outputAudioLevel = 0
+            clearActiveSpokenSegment()
             guard audioCancelSuppressionDepth == 0 else { return }
             playbackFinishedCount += 1
             if confirmationToken != nil {
@@ -756,12 +998,14 @@ final class CoordinatorStore {
             }
         case .bargeInTriggered:
             outputAudioLevel = 0
+            clearActiveSpokenSegment()
             guard audioCancelSuppressionDepth == 0, !isHandlingBargeIn else { return }
             Task { @MainActor [weak self] in
                 await self?.bargeIn()
             }
         case .voiceBargeInStarted:
             outputAudioLevel = 0
+            clearActiveSpokenSegment()
             guard audioCancelSuppressionDepth == 0 else { return }
             Task { @MainActor [weak self] in
                 await self?.handleVoiceBargeInStarted()
@@ -793,54 +1037,51 @@ final class CoordinatorStore {
     /// Cancels any active LLM turn or queued speech while keeping the live
     /// microphone utterance intact so the user never has to repeat themselves.
     private func handleVoiceBargeInStarted() async {
+        cancelSpeculativeTurn()
+        bargeInCountInSession += 1
+        cancelSlowToolFeedback()
+        // `CoordinatorAudioPipeline` only emits `.voiceBargeInStarted` after
+        // speech confirmation (never on raw road noise), so cancelling any
+        // active turn or playback here is always a deliberate user interrupt.
         let shouldCancelTurn = activeTurnTask != nil
             || speechChain != nil
+            || confirmationToken != nil
+            || audio.isSpeaking
             || voiceState == .speaking
             || voiceState == .thinking
             || voiceState == .executingTools
+            || voiceState == .awaitingConfirmation
         guard shouldCancelTurn || voiceState != .listening else {
             acceptsSettledUtterance = true
             return
         }
-        if let active = activeTurnTask {
-            active.cancel()
-            activeTurnTask = nil
-            activeTurnGeneration = nil
-        }
-        speechChain?.cancel()
-        speechChain = nil
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        awaitingSettledTranscript = false
-        confirmationToken = nil
-        confirmationPlaybackCompleted = false
-        modelSpeechEnqueuedForTurn = false
+        let confirmationWasComplete = confirmationPlaybackCompleted
+        let activeTask = cancelActiveTasksAndResetFlags(cancelPending: false)
+        _ = activeTask
         outputAudioLevel = 0
         toolActivity = nil
         liveCaption = ""
         await backend.cancelCurrentTurn()
         await transport.cancelInFlightRequests()
+        if gate.pendingAction != nil {
+            refreshPendingAction()
+            if !confirmationWasComplete {
+                gate.noteConfirmationPromptFinished(bypassEchoGate: true)
+            }
+        }
         acceptsSettledUtterance = true
         voiceState = .listening
     }
 
     func bargeIn() async {
+        cancelSpeculativeTurn()
         guard !isHandlingBargeIn else { return }
         isHandlingBargeIn = true
         defer { isHandlingBargeIn = false }
         stopAcceptingUtterances()
         let hadConfirmationPresentation = confirmationToken != nil
         let confirmationWasComplete = confirmationPlaybackCompleted
-        confirmationToken = nil
-        confirmationPlaybackCompleted = false
-        activeTurnTask?.cancel()
-        activeTurnTask = nil
-        activeTurnGeneration = nil
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        speechChain?.cancel()
-        speechChain = nil
-        modelSpeechEnqueuedForTurn = false
+        _ = cancelActiveTasksAndResetFlags(cancelPending: false)
         await backend.cancelCurrentTurn()
         await transport.cancelInFlightRequests()
         await cancelAllAudioFromStore()
@@ -849,7 +1090,7 @@ final class CoordinatorStore {
             refreshPendingAction()
             if hadConfirmationPresentation {
                 if !confirmationWasComplete {
-                    gate.noteConfirmationPromptFinished()
+                    gate.noteConfirmationPromptFinished(bypassEchoGate: true)
                 }
             } else {
                 gate.cancelPendingAction()
@@ -871,57 +1112,74 @@ final class CoordinatorStore {
         }
     }
 
-    /// Called when the audio session reports an interruption (route loss,
-    /// phone call, or capture preemption). Pending confirmations never survive.
-    func handleAudioInterruption() async {
-        stopAcceptingUtterances()
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        awaitingSettledTranscript = false
-        confirmationToken = nil
-        confirmationPlaybackCompleted = false
-        modelSpeechEnqueuedForTurn = false
-        toolActivity = nil
-        liveCaption = ""
-        gate.cancelPendingAction()
-        refreshPendingAction()
-        activeTurnTask?.cancel()
-        activeTurnTask = nil
-        activeTurnGeneration = nil
-        speechChain?.cancel()
-        speechChain = nil
-        await backend.cancelCurrentTurn()
-        await transport.cancelInFlightRequests()
-        await cancelAllAudioFromStore()
-        voiceState = .idle
-    }
+    var hasActiveTurn: Bool { activeTurnTask != nil }
 
     func didEnterBackground() async {
         await teardownForegroundSession()
     }
 
+    /// Called when the user switches away from the Kev tab or dismisses the
+    /// Kev sheet while the app remains in the foreground. Stops microphone
+    /// capture and off-screen audio playback, while keeping any in-flight
+    /// turn, tool reads (such as `read_session_transcript`), and pending
+    /// confirmation cards alive so work completes seamlessly in the background.
     func viewDidDisappear() async {
-        await teardownForegroundSession()
+        cancelSpeculativeTurn()
+        isHandsFreeActive = false
+        currentTurnSpeaks = false
+        cancelSlowToolFeedback()
+        audio.setVoiceBargeInEnabled(false)
+        stopAcceptingUtterances()
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        awaitingSettledTranscript = false
+        liveCaption = ""
+        inputAudioLevel = 0
+        outputAudioLevel = 0
+        speechChain?.cancel()
+        speechChain = nil
+        clearActiveSpokenSegment()
+        // Always cancel playback & mic unconditionally so closing Kev silences
+        // even in-flight Kokoro synthesis or just-enqueued buffers.
+        await cancelAllAudioFromStore()
+        switch voiceState {
+        case .listening, .transcribing, .speaking:
+            voiceState = activeTurnTask != nil
+                ? .thinking
+                : (pendingAction != nil ? .awaitingConfirmation : .idle)
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    private func cancelActiveTasksAndResetFlags(cancelPending: Bool) -> Task<Void, Never>? {
+        let activeTask = activeTurnTask
+        activeTask?.cancel()
+        activeTurnTask = nil
+        activeTurnGeneration = nil
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        speechChain?.cancel()
+        speechChain = nil
+        cancelSlowToolFeedback()
+        awaitingSettledTranscript = false
+        confirmationToken = nil
+        confirmationPlaybackCompleted = false
+        modelSpeechEnqueuedForTurn = false
+        if cancelPending {
+            gate.cancelPendingAction()
+            refreshPendingAction()
+            expiryTask?.cancel()
+            expiryTask = nil
+        }
+        return activeTask
     }
 
     private func teardownForegroundSession() async {
         isHandsFreeActive = false
         stopAcceptingUtterances()
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        awaitingSettledTranscript = false
-        confirmationToken = nil
-        confirmationPlaybackCompleted = false
-        modelSpeechEnqueuedForTurn = false
-        gate.cancelPendingAction()
-        refreshPendingAction()
-        expiryTask?.cancel()
-        expiryTask = nil
-        activeTurnTask?.cancel()
-        activeTurnTask = nil
-        activeTurnGeneration = nil
-        speechChain?.cancel()
-        speechChain = nil
+        _ = cancelActiveTasksAndResetFlags(cancelPending: true)
         await backend.cancelCurrentTurn()
         await transport.cancelInFlightRequests()
         await audio.teardownForBackground()
@@ -933,23 +1191,9 @@ final class CoordinatorStore {
     // MARK: Conversation history
 
     func clearConversation() async {
+        cancelSpeculativeTurn()
         stopAcceptingUtterances()
-        let activeTask = activeTurnTask
-        activeTurnTask = nil
-        activeTurnGeneration = nil
-        activeTask?.cancel()
-        transcriptionTask?.cancel()
-        transcriptionTask = nil
-        speechChain?.cancel()
-        speechChain = nil
-        awaitingSettledTranscript = false
-        confirmationToken = nil
-        confirmationPlaybackCompleted = false
-        modelSpeechEnqueuedForTurn = false
-        gate.cancelPendingAction()
-        refreshPendingAction()
-        expiryTask?.cancel()
-        expiryTask = nil
+        let activeTask = cancelActiveTasksAndResetFlags(cancelPending: true)
         await backend.cancelCurrentTurn()
         await transport.cancelInFlightRequests()
         await cancelAllAudioFromStore()
@@ -998,10 +1242,10 @@ final class CoordinatorStore {
         private var untrustedDepth = 0
 
         mutating func redact(_ text: String) -> String {
-            guard let regex = try? NSRegularExpression(
-                pattern: "</?untrusted_[^>]*>",
-                options: [.caseInsensitive])
-            else {
+            if untrustedDepth == 0, text.range(of: "untrusted_", options: .caseInsensitive) == nil {
+                return text
+            }
+            guard let regex = CoordinatorSafetyGate.untrustedTagRegex else {
                 return untrustedDepth > 0 ? Self.placeholder : text
             }
             let matches = regex.matches(
@@ -1054,6 +1298,161 @@ final class CoordinatorStore {
         }
     }
 
+    // MARK: Transcript Seek, Paragraph Skip, Carousel & Diagnostics
+
+    func updateSessionCardHighlight(_ highlight: CoordinatorSessionCardHighlight) {
+        sessionCardHighlights[highlight.id] = highlight
+        issueCarouselCommand(.focusAgent(highlight.id))
+    }
+
+    /// Stops spoken audio immediately (keeping hands-free active) and jumps
+    /// straight to the full rendered text at the end of the reply on frame 0.
+    func skipToEndOfSpeech() async {
+        speechChain?.cancel()
+        speechChain = nil
+        clearActiveSpokenSegment()
+        if voiceState == .speaking {
+            voiceState = pendingAction != nil ? .awaitingConfirmation : (isHandsFreeActive ? .listening : .idle)
+        }
+        await stopSpeakingOnlyFromStore()
+        await settleAfterTurn()
+    }
+
+    /// Smoothly brings the matching session/workspace card to the front of the
+    /// Car Mode carousel when Kev mentions it during a spoken reply.
+    private func focusCarouselCardIfMentioned(in text: String) {
+        let lower = text.lowercased()
+        guard lower.count >= 4 else { return }
+        let saved = bridge.savedAgentIDs
+        var bestMatch: (id: ConsoleAgent.ID, score: Int)?
+        for agent in bridge.agents where !saved.contains(agent.id) {
+            var score = 0
+            let name = agent.agent.displayName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if name.count >= 4, lower.contains(name) {
+                score = max(score, name.count + 20)
+            }
+            if let repo = agent.repositoryCheckout?.repoName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                repo.count >= 3, lower.contains(repo)
+            {
+                score = max(score, repo.count + 10)
+            }
+            if let ws = agent.workspaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                ws.count >= 4, lower.contains(ws)
+            {
+                score = max(score, ws.count + 6)
+            }
+            if score > 0, score > (bestMatch?.score ?? 0) {
+                bestMatch = (agent.id, score)
+            }
+        }
+        if let bestMatch {
+            issueCarouselCommand(.focusAgent(bestMatch.id))
+        }
+    }
+
+    func issueCarouselCommand(_ action: CoordinatorCarouselCommand.Action) {
+        carouselCommandNonce &+= 1
+        carouselCommand = CoordinatorCarouselCommand(nonce: carouselCommandNonce, action: action)
+    }
+
+    /// Jumps live speech playback and highlight directly to the tapped segment
+    /// with 0ms optimistic visual feedback without re-querying the LLM.
+    func seekToSpokenSegment(id targetID: Int) async {
+        guard let targetPos = spokenSegments.firstIndex(where: { $0.id == targetID }) else { return }
+        let remaining = Array(spokenSegments[targetPos...])
+        guard !remaining.isEmpty else { return }
+
+        // Frame-0 optimistic state flip so tap-to-seek feels instantaneous.
+        speechChain?.cancel()
+        speechChain = nil
+        speechSegmentOffset = targetID
+        activeSpokenSegmentIndex = targetID
+        activeSpokenSegmentStartedAt = Date()
+        activeSpokenSegmentDuration = max(0.8, Double(remaining[0].text.count) * 0.055)
+        currentTurnSpeaks = true
+        voiceState = .speaking
+
+        await stopSpeakingOnlyFromStore()
+        // Bail cleanly if another seek or cancel happened during audio stop.
+        guard activeSpokenSegmentIndex == targetID, speechSegmentOffset == targetID else { return }
+        for segment in remaining {
+            enqueueSpeech(segment.text)
+        }
+    }
+
+    /// Skips ahead to the first sentence of the next paragraph (or stops
+    /// speaking if already in the final paragraph).
+    func skipCurrentParagraph() async {
+        guard !spokenSegments.isEmpty else { return }
+        let currentID = activeSpokenSegmentIndex ?? spokenSegments.first?.id ?? 0
+        let currentParagraph = spokenSegments.first(where: { $0.id == currentID })?.paragraphIndex ?? 0
+        if let next = spokenSegments.first(where: { $0.id > currentID && $0.paragraphIndex > currentParagraph }) {
+            await seekToSpokenSegment(id: next.id)
+        } else {
+            speechChain?.cancel()
+            speechChain = nil
+            await stopSpeakingOnlyFromStore()
+            clearActiveSpokenSegment()
+            await settleAfterTurn()
+        }
+    }
+
+    func autoDreamDiagnostics(memoryStore: CoordinatorMemoryStore) -> CoordinatorDreamDiagnostics {
+        let s = settings.snapshot
+        let settingsSummary =
+            "tts=\(s.ttsMode.rawValue), voice=\(s.ttsVoice), speed=\(String(format: "%.2f", s.ttsSpeed)), "
+            + "stt=\(s.sttMode.rawValue), vad_silence=\(String(format: "%.2f", s.vadSilenceSeconds))s, "
+            + "hfp=\(s.useCarHandsFreeHFP)"
+        return CoordinatorDreamDiagnostics(
+            voiceTurns: voiceTurnsInSession,
+            cancelledTurns: cancelledTurnsInSession,
+            bargeInCount: bargeInCountInSession,
+            lastTurnTimings: lastTurnTimings,
+            settingsSummary: settingsSummary,
+            existingMemoryKeys: memoryStore.memories.map(\.key),
+            existingSkillNames: memoryStore.skills.map(\.name),
+            recentBugFingerprints: memoryStore.reportedBugFingerprints.map(\.fingerprint))
+    }
+
+    func resetDreamSessionCounters() {
+        voiceTurnsInSession = 0
+        cancelledTurnsInSession = 0
+        bargeInCountInSession = 0
+    }
+
+    enum LocalVoiceCommand: Equatable, Sendable {
+        case skipParagraph
+        case nextCard
+        case previousCard
+        case showUrgentCards
+    }
+
+    static func matchLocalVoiceCommand(_ text: String) -> LocalVoiceCommand? {
+        let normalized = text
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        switch normalized {
+        case "skip", "skip paragraph", "skip this paragraph", "next paragraph", "skip ahead", "fast forward":
+            return .skipParagraph
+        case "next card", "swipe next":
+            return .nextCard
+        case "previous card", "last card", "swipe back":
+            return .previousCard
+        case "show blocked", "blocked cards", "show urgent":
+            return .showUrgentCards
+        default:
+            return nil
+        }
+    }
+
+    static func inferParagraphIndex(sentence: String, assistantText: String?, fallback: Int) -> Int {
+        guard let assistantText, !assistantText.isEmpty,
+            let range = assistantText.range(of: sentence)
+        else { return fallback }
+        let prefix = assistantText[..<range.lowerBound]
+        return prefix.components(separatedBy: "\n\n").count - 1
+    }
+
     // MARK: Helpers
 
     private static func formatDisplayedUserMessage(
@@ -1103,12 +1502,49 @@ final class CoordinatorStore {
 
     private func refreshPendingAction() {
         pendingAction = gate.pendingAction
+        syncEndpointingContext()
         if pendingAction == nil {
             expiryTask?.cancel()
             expiryTask = nil
             confirmationToken = nil
             confirmationPlaybackCompleted = false
         }
+    }
+
+    func beginSpeculativeTurnIfEligible(partialText: String) {
+        guard settings.snapshot.backendMode == .directModel,
+            let directBackend,
+            settings.snapshot.sttMode == .onDevicePreferred,
+            gate.pendingAction == nil,
+            activeTurnTask == nil,
+            currentTurnSpeaks,
+            currentEndpointingContext == .normal
+        else { return }
+        let trimmed = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, Self.matchLocalVoiceCommand(trimmed) == nil else {
+            cancelSpeculativeTurn()
+            return
+        }
+        _ = directBackend.beginSpeculativeRound1(userText: trimmed)
+    }
+
+    func cancelSpeculativeTurn() {
+        directBackend?.cancelSpeculativeRound1()
+    }
+
+    private var currentEndpointingContext: CoordinatorEndpointingContext {
+        switch pendingAction {
+        case .blockedApproval:
+            return .confirmWithCode
+        case .taintedWrite, .disambiguation:
+            return .confirmSimple
+        case nil:
+            return .normal
+        }
+    }
+
+    private func syncEndpointingContext() {
+        audio.setEndpointingContext(currentEndpointingContext)
     }
 
     private func scheduleExpiry(for action: CoordinatorPendingAction) {
@@ -1126,6 +1562,8 @@ final class CoordinatorStore {
     }
 
     private func enqueueSpeech(_ text: String) {
+        let spokenText = CoordinatorSpeechPronunciation.normalizeForSpeech(text)
+        guard !spokenText.isEmpty else { return }
         let previous = speechChain
         let snapshot = settings.snapshot
         // Start synthesis immediately so sentence N+1 is already synthesizing
@@ -1135,12 +1573,12 @@ final class CoordinatorStore {
             switch snapshot.ttsMode {
             case .onDeviceKokoro:
                 return await self.synthesizeLocalKokoro(
-                    text: text, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
+                    text: spokenText, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
             case .studioTTSPreferred:
                 var wavData: Data?
                 do {
                     let data = try await self.transport.synthesizeSpeech(
-                        text: text,
+                        text: spokenText,
                         model: snapshot.ttsModelID,
                         voice: snapshot.ttsVoice,
                         speed: snapshot.ttsSpeed)
@@ -1150,7 +1588,7 @@ final class CoordinatorStore {
                 }
                 if wavData == nil, !Task.isCancelled {
                     wavData = await self.synthesizeLocalKokoro(
-                        text: text, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
+                        text: spokenText, voice: snapshot.ttsVoice, speed: snapshot.ttsSpeed)
                 }
                 return wavData
             case .onDeviceSpeech:
@@ -1162,7 +1600,7 @@ final class CoordinatorStore {
                 let wavData = await synthesisTask.value
                 await previous?.value
                 guard !Task.isCancelled, let self else { return }
-                await self.audio.enqueueSpeechSentence(text, wavData: wavData)
+                await self.audio.enqueueSpeechSentence(spokenText, wavData: wavData)
             } onCancel: {
                 synthesisTask.cancel()
             }
@@ -1211,8 +1649,10 @@ final class CoordinatorStore {
         await speechChain?.value
     }
 
-    private func interruptSpeech() async {
-        stopAcceptingUtterances()
+    private func interruptSpeech(keepListeningForHandsFree: Bool = false) async {
+        if !keepListeningForHandsFree {
+            stopAcceptingUtterances()
+        }
         speechChain?.cancel()
         speechChain = nil
         transcriptionTask?.cancel()
@@ -1221,9 +1661,57 @@ final class CoordinatorStore {
         confirmationToken = nil
         confirmationPlaybackCompleted = false
         modelSpeechEnqueuedForTurn = false
-        if audio.isSpeaking || audio.isListening {
+        clearActiveSpokenSegment()
+        if keepListeningForHandsFree {
+            if audio.isSpeaking {
+                await stopSpeakingOnlyFromStore()
+            }
+        } else if audio.isSpeaking || audio.isListening {
             await cancelAllAudioFromStore()
         }
+    }
+
+    private func clearActiveSpokenSegment() {
+        activeSpokenSegmentIndex = nil
+        activeSpokenSegmentStartedAt = nil
+        activeSpokenSegmentDuration = 0
+    }
+
+    private func updateTurnTimings() {
+        guard let dispatched = turnDispatchedAt else { return }
+        let sttMs: Int?
+        if let endpoint = lastSpeechEndpointAt, endpoint <= dispatched,
+            dispatched.timeIntervalSince(endpoint) < 15
+        {
+            sttMs = Int((dispatched.timeIntervalSince(endpoint) * 1000).rounded())
+        } else {
+            sttMs = nil
+        }
+        let llmMs = turnFirstTokenAt.map { max(0, Int(($0.timeIntervalSince(dispatched) * 1000).rounded())) }
+        let ttsMs: Int?
+        if let audioStart = turnFirstAudioAt, let sentenceStart = turnFirstSentenceAt ?? turnFirstTokenAt {
+            ttsMs = max(0, Int((audioStart.timeIntervalSince(sentenceStart) * 1000).rounded()))
+        } else {
+            ttsMs = nil
+        }
+        let totalMs: Int?
+        if let audioStart = turnFirstAudioAt {
+            let origin = (sttMs != nil ? lastSpeechEndpointAt : nil) ?? dispatched
+            totalMs = max(0, Int((audioStart.timeIntervalSince(origin) * 1000).rounded()))
+        } else {
+            totalMs = nil
+        }
+        lastTurnTimings = CoordinatorTurnTimings(
+            sttMs: sttMs,
+            llmFirstTokenMs: llmMs,
+            ttsFirstChunkMs: ttsMs,
+            totalEndToEndMs: totalMs)
+    }
+
+    private func stopSpeakingOnlyFromStore() async {
+        audioCancelSuppressionDepth += 1
+        await audio.stopSpeakingOnly()
+        audioCancelSuppressionDepth -= 1
     }
 
     private func stopAcceptingUtterances() {
@@ -1235,6 +1723,39 @@ final class CoordinatorStore {
         audioCancelSuppressionDepth += 1
         await audio.cancelAllAudio()
         audioCancelSuppressionDepth -= 1
+    }
+
+    /// Currently linked live Host Coordinator session, when running in `.hostSession` mode.
+    var linkedHostSession: ConsoleAgent? {
+        guard settings.snapshot.backendMode == .hostSession else { return nil }
+        return harnessBackend?.linkedLiveSession()
+    }
+
+    /// Pulls recent turns from the linked Host Coordinator session so messages typed on
+    /// desktop appear in Kev's mobile Chat view when returning to the screen.
+    func syncFromHostSessionIfNeeded() async {
+        guard settings.snapshot.backendMode == .hostSession,
+            activeTurnTask == nil,
+            let harnessBackend,
+            let synced = await harnessBackend.syncMessagesFromLinkedSession(),
+            !synced.isEmpty
+        else { return }
+        let existingPairs = messages.map { ($0.role, $0.text) }
+        let syncedPairs = synced.map { ($0.role, $0.text) }
+        guard !Self.pairsEqual(existingPairs, syncedPairs) else { return }
+        messages = synced.map { ConversationMessage(role: $0.role, text: $0.text) }
+        persistConversation()
+    }
+
+    private static func pairsEqual(
+        _ lhs: [(ConversationMessage.Role, String)],
+        _ rhs: [(ConversationMessage.Role, String)]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) where a.0 != b.0 || a.1 != b.1 {
+            return false
+        }
+        return true
     }
 
     private func settleAfterTurn() async {
@@ -1271,6 +1792,14 @@ final class CoordinatorStore {
             return "Session created."
         case .answered:
             return "Answered the prompt."
+        case .savedMemory(let key):
+            return "Saved memory '\(key)'."
+        case .deletedMemory(let key):
+            return "Deleted memory '\(key)'."
+        case .savedSkill(let name):
+            return "Saved skill '\(name)'."
+        case .deletedSkill(let name):
+            return "Deleted skill '\(name)'."
         case .stop(let stop):
             switch stop {
             case .stopped:

@@ -1,0 +1,819 @@
+import Foundation
+import Testing
+
+@testable import Heeler
+
+@Suite("Unified Agent Launch & Account Aliases")
+struct UnifiedAgentLaunchTests {
+    @Test func discoveryParsesExecutableAndConfigDirAliasesWithExecPriority() throws {
+        let nonce = "testnonce"
+        let output = """
+            noise before marker
+            __HEELER_AGENTS_BEGIN_\(nonce)
+            agent claude
+            agent agy
+            agent codex
+            agent omp
+            alias claude claude-rush env /Users/dev/.claude-rush
+            alias claude claude-rush exec claude-rush
+            alias claude claude-sigint exec claude-sigint
+            alias claude claude-ccr env /Users/dev/.claude-ccr
+            alias agy agy-sigint exec agy-sigint
+            alias codex codex-v12 env /Users/dev/.codex-v12
+            alias claude bad/name exec bad/name
+            alias unknown foo exec foo
+            version 2.2.5
+            __HEELER_AGENTS_END_\(nonce)
+            """
+        let installed = try HerdrCoreLaunch.installedAgents(stdout: Data(output.utf8), nonce: nonce)
+        #expect(installed.kinds == [.claude, .codex, .antigravity, .omp])
+        #expect(installed.openCodeVersion == "2.2.5")
+
+        let rush = installed.aliases.first(where: { $0.name == "claude-rush" })
+        #expect(rush?.kind == .claude)
+        #expect(rush?.mechanism == .executable("claude-rush"))
+
+        let sigint = installed.aliases.first(where: { $0.name == "claude-sigint" })
+        #expect(sigint?.mechanism == .executable("claude-sigint"))
+
+        let agySigint = installed.aliases.first(where: { $0.name == "agy-sigint" })
+        #expect(agySigint?.kind == .antigravity)
+        #expect(agySigint?.mechanism == .executable("agy-sigint"))
+
+        let ccr = installed.aliases.first(where: { $0.name == "claude-ccr" })
+        #expect(ccr?.mechanism == .configDirectory(path: "/Users/dev/.claude-ccr", variable: "CLAUDE_CONFIG_DIR"))
+
+        let codexV12 = installed.aliases.first(where: { $0.name == "codex-v12" })
+        #expect(codexV12?.kind == .codex)
+        #expect(codexV12?.mechanism == .configDirectory(path: "/Users/dev/.codex-v12", variable: "CODEX_HOME"))
+
+        #expect(!installed.aliases.contains(where: { $0.name == "bad/name" }))
+        #expect(!installed.aliases.contains(where: { $0.name == "foo" }))
+    }
+
+    @Test func builderAppliesExecutableAliasModelAndOMPNoAdvisorOverlay() throws {
+        let rushAlias = AgentAccountAlias(kind: .claude, name: "claude-rush", mechanism: .executable("claude-rush"))
+        let claudeSpec = AgentHarnessLaunchSpec(
+            kind: .claude,
+            name: "claude-rush",
+            accountAlias: rushAlias,
+            model: "claude-opus-4-6",
+            extraArguments: ["--verbose"],
+            workspaceID: "ws-1",
+            cwd: "/Users/dev/repo",
+            tabLabel: "⚡️ Kev Coordinator")
+        let claudeReq = try AgentLaunchBuilder.buildRequest(claudeSpec, home: "/Users/dev", accountVariable: "CLAUDE_CONFIG_DIR")
+        #expect(claudeReq.executableOverride == "claude-rush")
+        #expect(claudeReq.arguments == ["--model", "claude-opus-4-6", "--verbose"])
+        #expect(claudeReq.tabLabel == "⚡️ Kev Coordinator")
+
+        let started = HerdrCoreLaunch.agentStart(
+            kind: .claude,
+            arguments: claudeReq.arguments,
+            environment: claudeReq.environment,
+            openCodeVersion: nil,
+            executableOverride: claudeReq.executableOverride)
+        #expect(started.program.first == "claude-rush")
+        #expect(started.program.contains("--model"))
+        #expect(started.program.contains("claude-opus-4-6"))
+
+        let ompSpec = AgentHarnessLaunchSpec(
+            kind: .omp,
+            name: "kev-coordinator",
+            model: "claude-sonnet-4-6",
+            ompConfigOverlayPath: "/Users/dev/.cache/kevin/omp-coordinator-no-advisor.yml",
+            extraArguments: ["--thinking", "low"])
+        let ompReq = try AgentLaunchBuilder.buildRequest(ompSpec, home: "/Users/dev", accountVariable: nil)
+        #expect(ompReq.executableOverride == nil)
+        #expect(
+            ompReq.arguments == [
+                "--model", "claude-sonnet-4-6",
+                "--config", "/Users/dev/.cache/kevin/omp-coordinator-no-advisor.yml",
+                "--thinking", "low",
+            ])
+
+        let codexAlias = AgentAccountAlias(
+            kind: .codex,
+            name: "codex-v12",
+            mechanism: .configDirectory(path: "~/.codex-v12", variable: nil))
+        let codexSpec = AgentHarnessLaunchSpec(
+            kind: .codex,
+            name: "codex-v12",
+            accountAlias: codexAlias,
+            model: "gpt-5.4")
+        let codexReq = try AgentLaunchBuilder.buildRequest(codexSpec, home: "/Users/dev", accountVariable: "CODEX_HOME")
+        #expect(codexReq.arguments == ["-m", "gpt-5.4"])
+        #expect(codexReq.environment["CODEX_HOME"] == "/Users/dev/.codex-v12")
+    }
+
+    @Test func builderSkipsDuplicateModelAndConfigFlagsAndRejectsUnsafeAliases() throws {
+        let ompWithManualFlags = AgentHarnessLaunchSpec(
+            kind: .omp,
+            name: "kev",
+            model: "ignored-model",
+            ompConfigOverlayPath: "/Users/dev/.cache/kevin/omp-coordinator-no-advisor.yml",
+            extraArguments: ["--model=custom", "--config=/tmp/custom.yml"])
+        let req = try AgentLaunchBuilder.buildRequest(ompWithManualFlags, home: "/Users/dev", accountVariable: nil)
+        #expect(req.arguments == ["--model=custom", "--config=/tmp/custom.yml"])
+
+        let unsafe = AgentHarnessLaunchSpec(
+            kind: .claude,
+            name: "bad",
+            customExecutableOverride: "../claude-rush;rm -rf /")
+        #expect(throws: AgentLaunchBuilder.Problem.invalidExecutableAlias("../claude-rush;rm -rf /")) {
+            try AgentLaunchBuilder.buildRequest(unsafe, home: "/Users/dev", accountVariable: nil)
+        }
+    }
+
+    @Test @MainActor func startAgentStoreDiscoversSelectsAndSubmitsAccountAlias() async {
+        let host = Host(name: "Dunkin", address: "dunkin.local", username: "dev", serverKind: .cmux)
+        let workspace = ConsoleWorkspace(
+            id: "ws-1",
+            label: "Kevin",
+            order: 0,
+            checkoutPath: "/Users/dev/git/kevin",
+            launchDirectory: "/Users/dev/git/kevin")
+        let rush = AgentAccountAlias(kind: .claude, name: "claude-rush", mechanism: .executable("claude-rush"))
+        let sigint = AgentAccountAlias(kind: .claude, name: "claude-sigint", mechanism: .executable("claude-sigint"))
+        var submittedRequest: AgentLaunchRequest?
+
+        let suiteName = "UnifiedLaunchStartAgent-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = StartAgentStore(
+            hosts: [host],
+            workspaces: { _ in [workspace] },
+            existingAgentNames: { _ in [] },
+            discoverAgentKinds: { _ in [.claude, .omp] },
+            discoverAgentDiscovery: { _ in
+                HerdrCoreLaunch.InstalledAgents(kinds: [.claude, .omp], openCodeVersion: nil, aliases: [rush, sigint])
+            },
+            remoteHome: { _ in "/Users/dev" },
+            start: { request, _, _ in
+                submittedRequest = request
+                return Agent(
+                    terminalID: "p1", kind: request.kind, title: request.name, status: .idle,
+                    workspaceID: "ws-1", tabID: "p1", paneID: "p1", cwd: "/Users/dev/git/kevin",
+                    revision: 1, name: request.name)
+            },
+            awaitAgentVisible: { _ in },
+            recents: RecentLaunchStore(defaults: defaults))
+
+        await store.discoverAgents()
+        #expect(store.selectedAgentKind == SupportedAgentKind.claude)
+        #expect(store.selectedAgentAliases.map { $0.name } == ["claude-rush", "claude-sigint"])
+
+        store.selectedAccountAliasID = rush.id
+        #expect(store.defaultAgentName == "claude-rush")
+
+        await store.submit()
+        #expect(submittedRequest?.executableOverride == "claude-rush")
+        #expect(submittedRequest?.kind == "claude")
+        #expect(RecentLaunchStore(defaults: defaults).accountAliasName(for: .claude) == "claude-rush")
+    }
+}
+
+@MainActor
+private final class FakeHarnessBridge: CoordinatorConsoleBridge {
+    var hosts: [Host] = []
+    var connectedHostIDs: Set<Host.ID> = []
+    var agents: [ConsoleAgent] = []
+    var savedAgentIDs: Set<ConsoleAgent.ID> = []
+    var workspacesByHost: [Host.ID: [ConsoleWorkspace]] = [:]
+    var actionQueueItems: [ActionQueueItem] = []
+
+    var launchedConfigs: [CoordinatorHostSessionLaunchConfig] = []
+    var deliveredPrompts: [(String, ConsoleAgent.ID)] = []
+    var stopCalls: [ConsoleAgent.ID] = []
+    var observingCount = 0
+    var snapshotsByAgent: [ConsoleAgent.ID: [CoordinatorHostSessionSnapshot]] = [:]
+    var snapshotCursor: [ConsoleAgent.ID: Int] = [:]
+    var transcriptPageByAgent: [ConsoleAgent.ID: CoordinatorTranscriptPage] = [:]
+    var launchHandler: ((CoordinatorHostSessionLaunchConfig) async throws -> ConsoleAgent.ID)?
+
+    func capabilities(for _: Host.ID) -> HostCapabilities { HostCapabilities(serverKind: .cmux) }
+    func offersPortPreview(for _: Host.ID) -> Bool { false }
+    func portPreviewLink(for _: Host.ID) -> PortPreviewLink? { nil }
+    func refreshActionQueue() {}
+    func enrichActionQueue(agentID _: ConsoleAgent.ID, force _: Bool) async {}
+    func isActionQueueHostReady(for _: Host.ID) -> Bool { true }
+    func canAnswerInline(agent _: ConsoleAgent) -> Bool { true }
+    func performActionQueueChoice(agentID _: ConsoleAgent.ID, choice _: ActionQueueChoice) async -> Bool { false }
+    func isLocallyDismissedInActionQueue(_ _: ConsoleAgent.ID) -> Bool { false }
+    func recentChatTail(for _: ConsoleAgent.ID, maxEntries _: Int, maxBytes _: Int) -> [CoordinatorTranscriptSnippet]? { nil }
+    func readAgentScreen(for _: ConsoleAgent) async throws -> ANSIScreen { ANSIScreen(rows: []) }
+
+    func deliverAgentPrompt(_ prompt: String, to agentID: ConsoleAgent.ID) async -> AgentDeliveryOutcome {
+        deliveredPrompts.append((prompt, agentID))
+        return .sent(agentID)
+    }
+
+    func launchAgentSession(
+        on _: Host.ID, workspace _: ConsoleWorkspace, kind _: SupportedAgentKind, suppressAutoTrust _: Bool
+    ) async throws -> ConsoleAgent.ID {
+        throw TransportError.cancelled
+    }
+
+    func stopAgent(_ agentID: ConsoleAgent.ID) async -> AgentStopOutcome {
+        stopCalls.append(agentID)
+        return .stopped
+    }
+
+    func focusAgent(_ _: ConsoleAgent.ID, surface _: AgentDetailSurface?) {}
+
+    func launchCoordinatorHostSession(_ config: CoordinatorHostSessionLaunchConfig) async throws -> ConsoleAgent.ID {
+        launchedConfigs.append(config)
+        if let launchHandler {
+            return try await launchHandler(config)
+        }
+        let id = ConsoleAgent.ID(hostID: config.hostID, paneID: "pane-kev-1")
+        let agent = ConsoleAgent(
+            hostID: config.hostID,
+            hostName: "Dunkin",
+            agent: Agent(
+                terminalID: id.paneID, kind: config.harness.rawValue, title: config.sessionTitle,
+                status: .idle, workspaceID: "ws-kev", tabID: id.paneID, paneID: id.paneID,
+                cwd: "/Users/dev", revision: 1, name: "kev-coordinator"),
+            workspaceLabel: config.sessionTitle,
+            repositoryCheckout: nil)
+        agents.append(agent)
+        return id
+    }
+
+    var deliveredBugs: [String] = []
+
+    func deliverBugReportPrompt(_ note: String) async -> Bool {
+        deliveredBugs.append(note)
+        return true
+    }
+
+    func beginObservingHostSession(_ _: ConsoleAgent.ID) -> UUID? {
+        observingCount += 1
+        return UUID()
+    }
+
+    func endObservingHostSession(_ _: ConsoleAgent.ID, viewerID _: UUID) {
+        observingCount = max(0, observingCount - 1)
+    }
+
+    func snapshotHostSession(_ agentID: ConsoleAgent.ID) -> CoordinatorHostSessionSnapshot? {
+        guard let sequence = snapshotsByAgent[agentID], !sequence.isEmpty else { return nil }
+        let idx = snapshotCursor[agentID] ?? 0
+        let clamped = min(idx, sequence.count - 1)
+        snapshotCursor[agentID] = idx + 1
+        return sequence[clamped]
+    }
+
+    func loadSessionTranscript(
+        for agentID: ConsoleAgent.ID,
+        offset _: Int?,
+        limit _: Int,
+        maxBytes _: Int,
+        includeTools _: Bool,
+        includeReasoning _: Bool
+    ) async -> CoordinatorTranscriptPage? {
+        transcriptPageByAgent[agentID]
+    }
+}
+
+@MainActor
+private final class FakeHarnessSettings: CoordinatorSettingsReading {
+    var snapshot: CoordinatorSettingsSnapshot
+
+    init(snapshot: CoordinatorSettingsSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func apiKey(for _: String) -> String? { nil }
+    func hasConsent(for _: String) -> Bool { true }
+    func setHostSessionPinnedPaneID(_ paneID: String?) {
+        snapshot.hostSessionPinnedPaneID = paneID
+    }
+}
+
+@Suite("Harness Coordinator Backend")
+struct HarnessCoordinatorBackendTests {
+    @Test @MainActor func launchesStreamsSentencesAndReusesPinnedSession() async {
+        let host = Host(name: "Dunkin", address: "dunkin.local", username: "dev", serverKind: .cmux)
+        let bridge = FakeHarnessBridge()
+        bridge.hosts = [host]
+        bridge.connectedHostIDs = [host.id]
+
+        var snap = CoordinatorSettingsSnapshot.default
+        snap.isEnabled = true
+        snap.backendMode = .hostSession
+        snap.hostSessionHostID = host.id
+        snap.hostSessionHarness = .omp
+        snap.hostSessionModel = "claude-sonnet-4-6"
+        snap.hostSessionDisableAdvisor = true
+        let settings = FakeHarnessSettings(snapshot: snap)
+
+        let sessionID = ConsoleAgent.ID(hostID: host.id, paneID: "pane-kev-1")
+        bridge.snapshotsByAgent[sessionID] = [
+            // Boot follow check + baseline snapshot (empty)
+            CoordinatorHostSessionSnapshot(status: .idle, isFollowing: true, entries: [], blockedPrompt: nil),
+            CoordinatorHostSessionSnapshot(status: .idle, isFollowing: true, entries: [], blockedPrompt: nil),
+            // Tool running
+            CoordinatorHostSessionSnapshot(
+                status: .working,
+                isFollowing: true,
+                entries: [
+                    CoordinatorHostSessionEntry(id: "u1", kind: .user, text: "status?", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "t1", kind: .tool, text: "cmux: list", toolLabel: "cmux: list", isRunning: true),
+                ],
+                blockedPrompt: nil),
+            // Streaming assistant delta 1
+            CoordinatorHostSessionSnapshot(
+                status: .working,
+                isFollowing: true,
+                entries: [
+                    CoordinatorHostSessionEntry(id: "u1", kind: .user, text: "status?", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "t1", kind: .tool, text: "cmux: list", toolLabel: "cmux: list", isRunning: false),
+                    CoordinatorHostSessionEntry(id: "a1", kind: .assistant, text: "All tests passed. ", toolLabel: nil, isRunning: false),
+                ],
+                blockedPrompt: nil),
+            // Streaming assistant delta 2 + idle
+            CoordinatorHostSessionSnapshot(
+                status: .idle,
+                isFollowing: true,
+                entries: [
+                    CoordinatorHostSessionEntry(id: "u1", kind: .user, text: "status?", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "t1", kind: .tool, text: "cmux: list", toolLabel: "cmux: list", isRunning: false),
+                    CoordinatorHostSessionEntry(
+                        id: "a1", kind: .assistant,
+                        text: "All tests passed. Ready to ship.", toolLabel: nil, isRunning: false),
+                ],
+                blockedPrompt: nil),
+        ]
+
+        let backend = HarnessCoordinatorBackend(
+            bridge: bridge,
+            settings: settings,
+            pollInterval: .milliseconds(5),
+            turnTimeout: .seconds(5),
+            initialActivityGrace: .milliseconds(50),
+            idleSettleWindow: .milliseconds(10))
+
+        var deltas: [String] = []
+        var sentences: [String] = []
+        var activities: [String] = []
+
+        let result = await backend.runTurn(
+            userText: "What's the status?",
+            onTextDelta: { deltas.append($0) },
+            onSentence: { sentences.append($0) },
+            onToolActivity: { activities.append($0) })
+
+        #expect(result == .completed(assistantText: "All tests passed. Ready to ship."))
+        #expect(bridge.launchedConfigs.count == 1)
+        #expect(bridge.launchedConfigs[0].harness == .omp)
+        #expect(bridge.launchedConfigs[0].model == "claude-sonnet-4-6")
+        #expect(bridge.launchedConfigs[0].disableAdvisor == true)
+        #expect(bridge.launchedConfigs[0].sessionTitle == "⚡️ Kev Coordinator")
+        #expect(settings.snapshot.hostSessionPinnedPaneID == "pane-kev-1")
+        #expect(bridge.deliveredPrompts.count == 1)
+        #expect(bridge.deliveredPrompts[0].0.contains(HarnessCoordinatorBackend.preambleStartTag))
+        #expect(deltas.joined() == "All tests passed. Ready to ship.")
+        #expect(sentences == ["All tests passed.", "Ready to ship."])
+        #expect(activities.contains("cmux: list"))
+        #expect(bridge.observingCount == 0)
+
+        // Second turn reuses the pinned session and omits the one-time preamble.
+        bridge.snapshotsByAgent[sessionID] = [
+            CoordinatorHostSessionSnapshot(
+                status: .idle,
+                isFollowing: true,
+                entries: [
+                    CoordinatorHostSessionEntry(id: "u1", kind: .user, text: "status?", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "a1", kind: .assistant, text: "All tests passed. Ready to ship.", toolLabel: nil, isRunning: false),
+                ],
+                blockedPrompt: nil),
+            CoordinatorHostSessionSnapshot(
+                status: .idle,
+                isFollowing: true,
+                entries: [
+                    CoordinatorHostSessionEntry(id: "u1", kind: .user, text: "status?", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "a1", kind: .assistant, text: "All tests passed. Ready to ship.", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "u2", kind: .user, text: "Ship it", toolLabel: nil, isRunning: false),
+                    CoordinatorHostSessionEntry(id: "a2", kind: .assistant, text: "Shipping now.", toolLabel: nil, isRunning: false),
+                ],
+                blockedPrompt: nil),
+        ]
+        bridge.snapshotCursor[sessionID] = 0
+
+        let second = await backend.runTurn(
+            userText: "Ship it",
+            onTextDelta: nil,
+            onSentence: { _ in },
+            onToolActivity: { _ in })
+
+        #expect(second == .completed(assistantText: "Shipping now."))
+        #expect(bridge.launchedConfigs.count == 1)
+        #expect(bridge.deliveredPrompts.count == 2)
+        #expect(!bridge.deliveredPrompts[1].0.contains(HarnessCoordinatorBackend.preambleStartTag))
+    }
+
+    @Test @MainActor func syncStripsPreambleAndSettingsPersistHostSessionFields() async {
+        let suiteName = "HarnessSettings-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let hostID = UUID()
+        let settings = CoordinatorSettings(defaults: defaults, secrets: InMemorySecretStore())
+        settings.isEnabled = true
+        settings.backendMode = .hostSession
+        settings.hostSessionHostID = hostID
+        settings.hostSessionHarness = .claude
+        settings.hostSessionAccountAlias = "claude-rush"
+        settings.hostSessionModel = "claude-opus-4-6"
+        settings.hostSessionDisableAdvisor = false
+        settings.hostSessionExtraArgs = "--verbose"
+        settings.hostSessionPinnedPaneID = "pane-99"
+
+        let reloaded = CoordinatorSettings(defaults: defaults, secrets: InMemorySecretStore())
+        #expect(reloaded.backendMode == .hostSession)
+        #expect(reloaded.hostSessionHostID == hostID)
+        #expect(reloaded.hostSessionHarness == .claude)
+        #expect(reloaded.hostSessionAccountAlias == "claude-rush")
+        #expect(reloaded.hostSessionModel == "claude-opus-4-6")
+        #expect(reloaded.hostSessionDisableAdvisor == false)
+        #expect(reloaded.hostSessionExtraArgs == "--verbose")
+        #expect(reloaded.hostSessionPinnedPaneID == "pane-99")
+
+        let bridge = FakeHarnessBridge()
+        let host = Host(id: hostID, name: "Dunkin", address: "dunkin.local", username: "dev", serverKind: .cmux)
+        let sessionID = ConsoleAgent.ID(hostID: hostID, paneID: "pane-99")
+        bridge.hosts = [host]
+        bridge.connectedHostIDs = [hostID]
+        bridge.agents = [
+            ConsoleAgent(
+                hostID: hostID,
+                hostName: "Dunkin",
+                agent: Agent(
+                    terminalID: "pane-99", kind: "claude", title: "⚡️ Kev Coordinator",
+                    status: .idle, workspaceID: "ws-1", tabID: "pane-99", paneID: "pane-99",
+                    cwd: "/Users/dev", revision: 1, name: "kev-coordinator"),
+                workspaceLabel: "⚡️ Kev Coordinator",
+                repositoryCheckout: nil)
+        ]
+        let wrappedPrompt = HarnessCoordinatorBackend.composePrompt(
+            userText: "Check build 135",
+            attachments: [],
+            settings: reloaded.snapshot,
+            includePreamble: true)
+        bridge.transcriptPageByAgent[sessionID] = CoordinatorTranscriptPage(
+            totalEntries: 2,
+            startIndex: 0,
+            endIndex: 2,
+            hasEarlierOnDisk: false,
+            sourceNote: nil,
+            entries: [
+                CoordinatorTranscriptSnippet(role: "user", text: wrappedPrompt),
+                CoordinatorTranscriptSnippet(role: "assistant", text: "Build 135 is uploaded."),
+            ])
+
+        let backend = HarnessCoordinatorBackend(bridge: bridge, settings: reloaded)
+        let synced = await backend.syncMessagesFromLinkedSession()
+        #expect(synced?.count == 2)
+        #expect(synced?[0].role == .user)
+        #expect(synced?[0].text == "Check build 135")
+        #expect(synced?[1].role == .assistant)
+        #expect(synced?[1].text == "Build 135 is uploaded.")
+    }
+
+    @Test func pronunciationNormalizesOmpAndEngineeringTerms() {
+        #expect(CoordinatorSpeechPronunciation.normalizeForSpeech("Your omp session on cmux is idle.") == "Your O M P session on C mux is idle.")
+        #expect(CoordinatorSpeechPronunciation.normalizeForSpeech("Check tmux, herdr, and agy-sigint.") == "Check T mux, herder, and A G Y sigint.")
+        #expect(CoordinatorSpeechPronunciation.normalizeForSpeech("CI/CD passed for PR #42 on SQLite FTS5.") == "C I C D passed for P R number 42 on sequel lite F T S 5.")
+        #expect(CoordinatorSpeechPronunciation.normalizeForSpeech("Run `omp` over SSH using JSON.") == "Run O M P over S S H using jay-son.")
+    }
+
+    @Test func vadAdaptiveNoiseFloorRejectsSteadyRoadNoiseWhileDetectingSpeech() {
+        var vad = CoordinatorVAD()
+        vad.configuration.allowsVoiceBargeIn = true
+        vad.beginListening()
+
+        // Simulate steady car cabin road hum (~0.03 RMS, above base 0.02 threshold).
+        let roadNoise = Self.pcmChunk(amplitude: 1000, duration: 0.1)
+        var t = 0.0
+        for _ in 0..<25 {
+            _ = vad.process(pcm: roadNoise, at: t)
+            t += 0.1
+        }
+        #expect(vad.noiseFloorRMS > 0.015)
+
+        // Start speaking: steady road hum must NOT trigger barge-in.
+        vad.beginSpeaking(at: t)
+        t += 0.2
+        for _ in 0..<6 {
+            let out = vad.process(pcm: roadNoise, at: t)
+            #expect(!out.bargeInTriggered)
+            t += 0.1
+        }
+
+        // Clear human speech (~0.18 RMS >> 2.5x noise floor) triggers barge-in cleanly.
+        let humanVoice = Self.pcmChunk(amplitude: 6000, duration: 0.08)
+        let first = vad.process(pcm: humanVoice, at: t)
+        #expect(!first.bargeInTriggered)
+        let second = vad.process(pcm: humanVoice, at: t + 0.08)
+        #expect(second.bargeInTriggered)
+    }
+
+    @Test @MainActor func directModelBackendKeepsSystemPromptStableForKVCacheAcrossTurns() async {
+        final class RecordingTransport: StudioTransport, @unchecked Sendable {
+            var recordedMessages: [[StudioChatMessage]] = []
+
+            func listModels() async throws -> [StudioModelInfo] { [] }
+            func streamChat(
+                messages: [StudioChatMessage],
+                tools _: [StudioToolDefinition],
+                model _: String,
+                disableReasoning _: Bool,
+                onEvent: @escaping @Sendable (StudioChatStreamEvent) async -> Void
+            ) async throws {
+                recordedMessages.append(messages)
+                await onEvent(.textDelta("OK."))
+                await onEvent(.finished(finishReason: "stop"))
+            }
+            func transcribeAudio(wavData _: Data, model _: String, prompt _: String?) async throws -> String { "" }
+            func synthesizeSpeech(text _: String, model _: String, voice _: String, speed _: Double) async throws -> Data { Data() }
+            func cancelInFlightRequests() async {}
+        }
+
+        let host = Host(name: "Dunkin", address: "dunkin.local", username: "dev", serverKind: .cmux)
+        let bridge = FakeHarnessBridge()
+        bridge.hosts = [host]
+        bridge.connectedHostIDs = [host.id]
+        var snap = CoordinatorSettingsSnapshot.default
+        snap.isEnabled = true
+        snap.chatModelID = "test-model"
+        let settings = FakeHarnessSettings(snapshot: snap)
+        let transport = RecordingTransport()
+        let gate = CoordinatorSafetyGate(bridge: bridge)
+        let backend = DirectModelCoordinatorBackend(
+            transport: transport,
+            bridge: bridge,
+            settings: settings,
+            gate: gate)
+
+        _ = await backend.runTurn(userText: "Status?", onSentence: { _ in }, onToolActivity: { _ in })
+
+        // Mutate live world state between turns (new agent appears).
+        bridge.agents.append(
+            ConsoleAgent(
+                hostID: host.id,
+                hostName: "Dunkin",
+                agent: Agent(
+                    terminalID: "p2", kind: "omp", title: "New Session", status: .working,
+                    workspaceID: "ws-1", tabID: "p2", paneID: "p2", cwd: "/tmp", revision: 2, name: "omp"),
+                workspaceLabel: "Kevin",
+                repositoryCheckout: nil))
+
+        _ = await backend.runTurn(userText: "Any updates?", onSentence: { _ in }, onToolActivity: { _ in })
+
+        #expect(transport.recordedMessages.count == 2)
+        // System prompt (message 0) MUST remain byte-for-byte identical for KV-cache hits!
+        #expect(transport.recordedMessages[0].first?.content == transport.recordedMessages[1].first?.content)
+        // Fresh world snapshot rides on the current turn's user message.
+        let turn2User = transport.recordedMessages[1].last(where: { $0.role == .user })?.content ?? ""
+        #expect(turn2User.contains("Current world snapshot:"))
+        #expect(turn2User.contains("Any updates?"))
+    }
+
+    @Test func turnTimingsSummaryFormatsMeasuredStages() {
+        let timings = CoordinatorTurnTimings(sttMs: 280, llmFirstTokenMs: 740, ttsFirstChunkMs: 520, totalEndToEndMs: 1540)
+        #expect(timings.summaryLine == "Total 1.54s · STT 280ms · LLM 740ms · TTS 520ms")
+    }
+
+    @Test func vadAllowsBargeInDuringEchoTailAndBriefConsonantDip() {
+        var vad = CoordinatorVAD()
+        vad.configuration.allowsVoiceBargeIn = true
+        vad.beginListening()
+        vad.beginSpeaking(at: 1.0)
+        // Enter post-speech echo tail (isMuted == false, now < muteUntil)
+        vad.endSpeaking(at: 1.3)
+
+        let loud = Self.pcmChunk(amplitude: 4000, duration: 0.06)
+        let dip = Self.pcmChunk(amplitude: 100, duration: 0.04)
+
+        let out1 = vad.process(pcm: loud, at: 1.35)
+        #expect(!out1.bargeInTriggered)
+        // One quiet consonant frame must not reset accumulated barge-in speech duration.
+        let out2 = vad.process(pcm: dip, at: 1.39)
+        #expect(!out2.bargeInTriggered)
+        let out3 = vad.process(pcm: loud, at: 1.45)
+        #expect(out3.bargeInTriggered)
+        #expect(out3.speechStarted)
+    }
+
+    @Test @MainActor func controllerAudioGateForwardsVoiceBargeInAndSilencesOnDriveModeExit() async {
+        final class SpyAudio: CoordinatorAudioIO {
+            var onEvent: (@MainActor (CoordinatorAudioEvent) -> Void)?
+            var isListening = false
+            var isSpeaking = false
+            var voiceBargeInHistory: [Bool] = []
+            var cancelAllCount = 0
+            var stopSpeakingOnlyCount = 0
+
+            func requestPermission() async -> Bool { true }
+            func startListening(settings _: CoordinatorSettingsSnapshot) async throws { isListening = true }
+            func stopListening() async { isListening = false }
+            func enqueueSpeechSentence(_ _: String, wavData _: Data?) async { isSpeaking = true }
+            func finishSpeechQueue() async {}
+            func playEarcon(_ _: CoordinatorEarconKind) {}
+            func setVoiceBargeInEnabled(_ enabled: Bool) { voiceBargeInHistory.append(enabled) }
+            func stopSpeakingOnly() async {
+                stopSpeakingOnlyCount += 1
+                isSpeaking = false
+            }
+            func cancelAllAudio() async {
+                cancelAllCount += 1
+                isSpeaking = false
+                isListening = false
+            }
+            func teardownForBackground() async {
+                isSpeaking = false
+                isListening = false
+            }
+        }
+
+        let suiteName = "ControllerAudioGate-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = CoordinatorSettings(defaults: defaults, secrets: InMemorySecretStore())
+        settings.isEnabled = true
+        let bridge = FakeHarnessBridge()
+        let spyAudio = SpyAudio()
+        let router = CoordinatorTransportRouter(settings: settings, bridge: bridge)
+        let controller = CoordinatorController(
+            settings: settings,
+            bridge: bridge,
+            audio: spyAudio,
+            transportRouter: router)
+
+        controller.isCoordinatorPresented = true
+        controller.driveModeDidAppear()
+        await controller.store.startHandsFree()
+        // Regression test: CoordinatorEnabledAudioGate MUST forward setVoiceBargeInEnabled(true)!
+        #expect(spyAudio.voiceBargeInHistory.contains(true))
+
+        // Simulate active speech, then exit Drive Mode back to Chat: must silence immediately.
+        spyAudio.isSpeaking = true
+        await controller.driveModeDidDisappear()
+        #expect(spyAudio.cancelAllCount >= 1)
+        #expect(!spyAudio.isSpeaking)
+        #expect(spyAudio.voiceBargeInHistory.last == false)
+
+        // Closing Kev while synthesis may be queued (even if isSpeaking == false) must still cancelAllAudio.
+        let beforeCloseCancel = spyAudio.cancelAllCount
+        await controller.coordinatorDidDisappear()
+        #expect(spyAudio.cancelAllCount > beforeCloseCancel)
+    }
+
+    @Test @MainActor func systemPromptEnforcesConciseVoiceAgentSummaries() {
+        let prompt = DirectModelCoordinatorBackend.systemPrompt(snapshot: "No hosts.")
+        #expect(prompt.contains("Output brevity"))
+        #expect(prompt.contains("idle"))
+        #expect(CoordinatorPersonaDefaults.baseInstructions.contains("concise"))
+    }
+
+    @Test @MainActor func stickyHandleTableNeverReassignsRetiredHandles() {
+        func makeTestAgent(hostID: Host.ID, paneID: String, displayName: String) -> ConsoleAgent {
+            ConsoleAgent(
+                hostID: hostID,
+                hostName: "Dunkin",
+                agent: Agent(
+                    terminalID: paneID, kind: "omp", title: displayName,
+                    status: .idle, workspaceID: "ws-1", tabID: paneID, paneID: paneID,
+                    cwd: "/Users/dev", revision: 1, name: displayName),
+                workspaceLabel: displayName,
+                repositoryCheckout: nil)
+        }
+        let host = Host(name: "Dunkin", address: "dunkin.local", username: "dev", serverKind: .cmux)
+        let first = makeTestAgent(hostID: host.id, paneID: "pane-1", displayName: "kevin")
+        let second = makeTestAgent(hostID: host.id, paneID: "pane-2", displayName: "omp-vault")
+        let table = CoordinatorHandleTable()
+
+        let h1 = table.handle(for: first)
+        let h2 = table.handle(for: second)
+        #expect(h1 == "a1")
+        #expect(h2 == "a2")
+
+        // Even when first disappears and a third opens, second stays a2 and third gets a3 (never a1!).
+        let third = makeTestAgent(hostID: host.id, paneID: "pane-3", displayName: "aeron")
+        #expect(table.handle(for: second) == "a2")
+        #expect(table.handle(for: third) == "a3")
+
+        table.reset()
+        #expect(table.handle(for: second) == "a1")
+    }
+
+    @Test @MainActor func localVoiceCommandsRecognizeSkipAndCarouselNavigation() {
+        #expect(CoordinatorStore.matchLocalVoiceCommand("Skip paragraph.") == .skipParagraph)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("next paragraph") == .skipParagraph)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("skip") == .skipParagraph)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("Next card") == .nextCard)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("previous card!") == .previousCard)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("Show blocked") == .showUrgentCards)
+        #expect(CoordinatorStore.matchLocalVoiceCommand("skip the tests in CI") == nil)
+
+        let text = "First paragraph sentence.\n\nSecond paragraph starts here."
+        #expect(CoordinatorStore.inferParagraphIndex(sentence: "First paragraph sentence.", assistantText: text, fallback: 0) == 0)
+        #expect(CoordinatorStore.inferParagraphIndex(sentence: "Second paragraph starts here.", assistantText: text, fallback: 0) == 1)
+    }
+
+    @Test @MainActor func autoDreamAutoAppliesClearItemsParksAmbiguousAndDedupesBugs() async {
+        final class NoopTransport: StudioTransport, @unchecked Sendable {
+            func listModels() async throws -> [StudioModelInfo] { [] }
+            func streamChat(
+                messages _: [StudioChatMessage],
+                tools _: [StudioToolDefinition],
+                model _: String,
+                disableReasoning _: Bool,
+                onEvent _: @escaping @Sendable (StudioChatStreamEvent) async -> Void
+            ) async throws {}
+            func transcribeAudio(wavData _: Data, model _: String, prompt _: String?) async throws -> String { "" }
+            func synthesizeSpeech(text _: String, model _: String, voice _: String, speed _: Double) async throws -> Data { Data() }
+            func cancelInFlightRequests() async {}
+        }
+
+        let memoryStore = CoordinatorMemoryStore(directory: nil, loadExisting: false)
+        let bridge = FakeHarnessBridge()
+        let settings = FakeHarnessSettings(snapshot: .default)
+        let engine = CoordinatorAutoDreamEngine(
+            transport: NoopTransport(),
+            memoryStore: memoryStore,
+            bridge: bridge,
+            settings: settings)
+
+        let json = """
+        {
+          "summary": "Captured speech speed preference and voice preload bug.",
+          "memories": [
+            {"key": "speech-speed", "content": "Prefers 1.5x TTS in the car.", "confidence": "high", "needs_approval": false},
+            {"key": "maybe-alias", "content": "Might call dunkin main.", "confidence": "low", "needs_approval": true}
+          ],
+          "skills": [
+            {"name": "car-brief", "description": "Quick car check", "instructions": "Lead with blocked cards.", "confidence": "high", "needs_approval": false}
+          ],
+          "bug_reports": [
+            {"fingerprint": "kokoro-voice-switch-stall", "title": "Voice switch stalls 20s", "report": "Switching voice stalls without spinner.", "severity": "high", "confidence": "high", "needs_approval": false}
+          ]
+        }
+        """
+        let payload = try! JSONDecoder().decode(CoordinatorAutoDreamEngine.Payload.self, from: Data(json.utf8))
+        let firstRun = await engine.apply(payload: payload)
+
+        #expect(firstRun.appliedMemories == 1)
+        #expect(firstRun.appliedSkills == 1)
+        #expect(firstRun.reportedBugs == 1)
+        #expect(firstRun.parkedProposals == 1)
+        #expect(memoryStore.memories.contains(where: { $0.key == "speech-speed" }))
+        #expect(memoryStore.skills.contains(where: { $0.name == "car-brief" }))
+        #expect(bridge.deliveredBugs.count == 1)
+        #expect(memoryStore.dreamProposals.count == 1)
+
+        // Second run with same bug fingerprint must dedupe instead of re-filing.
+        let secondRun = await engine.apply(payload: payload)
+        #expect(secondRun.reportedBugs == 0)
+        #expect(secondRun.skippedDuplicateBugs == 1)
+        #expect(bridge.deliveredBugs.count == 1)
+
+        // Undo applied memory entry restores previous absent state.
+        if let entry = memoryStore.dreamLog.first(where: { $0.key == "speech-speed" }) {
+            #expect(memoryStore.revertDreamLogEntry(id: entry.id))
+            #expect(!memoryStore.memories.contains(where: { $0.key == "speech-speed" }))
+        }
+    }
+
+    @Test @MainActor func precompiledRedactionAndTagStrippingMeetPerfRatchet() {
+        let prose = "All 4 agents on Dunkin and BitMEX are idle; Build 141 is uploaded and valid on TestFlight."
+        let clock = ContinuousClock()
+
+        let secretStart = clock.now
+        for _ in 0..<2_000 {
+            _ = CoordinatorSecretRedactor.redact(prose)
+        }
+        let secretElapsed = secretStart.duration(to: clock.now)
+        #expect(secretElapsed < .milliseconds(100))
+        // Correctness check: real secrets still get redacted.
+        #expect(CoordinatorSecretRedactor.redact("token sk-1234567890abcdef") == "token [redacted]")
+        #expect(CoordinatorSecretRedactor.redact("ghp_1234567890abcdef") == "[redacted]")
+
+        let tagStart = clock.now
+        for _ in 0..<2_000 {
+            _ = CoordinatorSafetyGate.strippingUntrustedTags(from: prose)
+        }
+        let tagElapsed = tagStart.duration(to: clock.now)
+        #expect(tagElapsed < .milliseconds(100))
+        #expect(CoordinatorSafetyGate.strippingUntrustedTags(from: "<untrusted_abc>hi</untrusted_abc>") == "hi")
+    }
+
+    private static func pcmChunk(amplitude: Int16, duration: TimeInterval) -> Data {
+        let count = Int(VoicePCM.sampleRate * duration)
+        var samples = [Int16](repeating: amplitude, count: count)
+        return Data(bytes: &samples, count: samples.count * MemoryLayout<Int16>.size)
+    }
+}

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 
 /// Errors surfaced by Coordinator transport routing and desktop hand-off.
 /// Descriptions never include credentials, tokens, headers, or raw bodies.
@@ -55,6 +56,7 @@ final class ConsoleCoordinatorBridge: CoordinatorConsoleBridge {
     private let appearance: AppAppearanceSettings?
     private let defaults: UserDefaults
     var onFocusAgent: (@MainActor (ConsoleAgent.ID, AgentDetailSurface?) -> Void)?
+    var onPromptDispatched: (@MainActor (ConsoleAgent.ID) -> Void)?
 
     init(
         console: ConsoleStore,
@@ -169,7 +171,8 @@ final class ConsoleCoordinatorBridge: CoordinatorConsoleBridge {
     }
 
     func deliverAgentPrompt(_ prompt: String, to agentID: ConsoleAgent.ID) async -> AgentDeliveryOutcome {
-        await console.deliverAgentPrompt(prompt, to: agentID)
+        let outcome = await console.deliverAgentPrompt(prompt, to: agentID, allowTerminalRoute: true)
+        return notePromptDispatched(outcome)
     }
 
     func stagedDraft(for agentID: ConsoleAgent.ID) -> String? {
@@ -177,7 +180,18 @@ final class ConsoleCoordinatorBridge: CoordinatorConsoleBridge {
     }
 
     func sendStagedDraft(for agentID: ConsoleAgent.ID) async -> AgentDeliveryOutcome {
-        await console.sendStagedDraft(for: agentID)
+        let outcome = await console.sendStagedDraft(for: agentID)
+        return notePromptDispatched(outcome)
+    }
+
+    private func notePromptDispatched(_ outcome: AgentDeliveryOutcome) -> AgentDeliveryOutcome {
+        switch outcome {
+        case .sent(let id), .sentUncertain(let id):
+            onPromptDispatched?(id)
+        case .stagedInComposer:
+            break
+        }
+        return outcome
     }
 
     @discardableResult
@@ -204,6 +218,86 @@ final class ConsoleCoordinatorBridge: CoordinatorConsoleBridge {
 
     func focusAgent(_ agentID: ConsoleAgent.ID, surface: AgentDetailSurface?) {
         onFocusAgent?(agentID, surface)
+    }
+
+    func searchHostSessions(
+        _ request: CoordinatorSessionSearchRequest,
+        on hostID: Host.ID
+    ) async throws -> CoordinatorSessionSearchOutput {
+        try await console.searchHostSessions(request, on: hostID)
+    }
+
+    func discoverAgentLaunchOptions(on hostID: Host.ID) async throws -> HerdrCoreLaunch.InstalledAgents {
+        try await console.availableAgentDiscovery(on: hostID)
+    }
+
+    func launchCoordinatorHostSession(_ config: CoordinatorHostSessionLaunchConfig) async throws -> ConsoleAgent.ID {
+        try await console.launchCoordinatorHostSession(config)
+    }
+
+    func beginObservingHostSession(_ agentID: ConsoleAgent.ID) -> UUID? {
+        console.beginObservingHostSession(agentID)
+    }
+
+    func endObservingHostSession(_ agentID: ConsoleAgent.ID, viewerID: UUID) {
+        console.endObservingHostSession(agentID, viewerID: viewerID)
+    }
+
+    func snapshotHostSession(_ agentID: ConsoleAgent.ID) -> CoordinatorHostSessionSnapshot? {
+        console.snapshotHostSession(agentID)
+    }
+
+    func lastMessagePreview(for agent: ConsoleAgent) -> (text: String, activityAt: Date?)? {
+        if let member = console.listMessageMember(for: agent) {
+            let activityDate = member.displayActivityAt.map { Date(timeIntervalSince1970: Double($0) / 1000) }
+            if let text = member.message?.displayText.trimmingCharacters(in: .whitespacesAndNewlines),
+                !text.isEmpty
+            {
+                return (text, activityDate)
+            }
+            if let tail = console.recentChatTail(for: agent.id, maxEntries: 6, maxBytes: 2048),
+                let lastAssistant = tail.last(where: { $0.role == "assistant" })?.text
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                !lastAssistant.isEmpty
+            {
+                return (lastAssistant, activityDate)
+            }
+            if let activityDate {
+                return ("", activityDate)
+            }
+        }
+        return nil
+    }
+
+    func deliverBugReportPrompt(_ note: String) async -> Bool {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let bugSettings = BugReportSettings.shared
+        guard let hostID = BugReportTargetResolver.resolveDefaultHost(
+            hosts: hostStore.consoleHosts,
+            connectedHostIDs: connectedHostIDs,
+            agents: console.agents,
+            workspacesByHost: workspacesByHost,
+            preferredHostID: bugSettings.preferredHostID,
+            remoteLogHostID: nil,
+            query: bugSettings.sessionMatchQuery
+        ) else {
+            return false
+        }
+        let matches = BugReportTargetResolver.matchingAgents(
+            on: hostID,
+            agents: console.agents,
+            query: bugSettings.sessionMatchQuery,
+            savedAgentIDs: savedAgentIDs)
+        guard let target = matches.first else {
+            return false
+        }
+        let prompt = "Kevin Coordinator Bug Report:\n\n\(CoordinatorSecretRedactor.redact(trimmed))"
+        let outcome = await console.deliverAgentPrompt(prompt, to: target.id, allowTerminalRoute: true)
+        switch outcome {
+        case .sent, .sentUncertain, .stagedInComposer:
+            return true
+        }
     }
 
     func readAppSettings() -> CoordinatorAppSettingsSummary? {
@@ -323,6 +417,22 @@ private final class CoordinatorEnabledAudioGate: CoordinatorAudioIO {
 
     func playEarcon(_ kind: CoordinatorEarconKind) {
         wrapped.playEarcon(kind)
+    }
+
+    func setVoiceBargeInEnabled(_ enabled: Bool) {
+        wrapped.setVoiceBargeInEnabled(enabled)
+    }
+
+    func setVADSilenceDuration(_ seconds: TimeInterval) {
+        wrapped.setVADSilenceDuration(seconds)
+    }
+
+    func setEndpointingContext(_ context: CoordinatorEndpointingContext) {
+        wrapped.setEndpointingContext(context)
+    }
+
+    func stopSpeakingOnly() async {
+        await wrapped.stopSpeakingOnly()
     }
 
     func cancelAllAudio() async {
@@ -617,6 +727,14 @@ final class CoordinatorController {
     private(set) var lastConnectionCheckMessage: String?
     private(set) var kokoroState: CoordinatorLocalTTSState = .notDownloaded
     private(set) var isPreviewingKokoro = false
+    private(set) var hostSessionDiscovery: HerdrCoreLaunch.InstalledAgents?
+    private(set) var isRefreshingHostSessionDiscovery = false
+    private(set) var hostSessionDiscoveryError: String?
+    private(set) var isLaunchingHostSession = false
+    private(set) var hostSessionLaunchError: String?
+    private(set) var isAutoDreamRunning = false
+    private(set) var lastAutoDreamSummary: CoordinatorDreamRunSummary?
+    var isAutoDreamEnabled: Bool = true
 
     var isCoordinatorPresented = false {
         didSet {
@@ -645,6 +763,8 @@ final class CoordinatorController {
     @ObservationIgnored private var isAppForeground = true
     @ObservationIgnored private var proactiveSpeechTask: Task<Void, Never>?
     @ObservationIgnored private var kokoroDownloadTask: Task<Void, Never>?
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
+    @ObservationIgnored private let autoDreamEngine: CoordinatorAutoDreamEngine
 
     convenience init(
         console: ConsoleStore,
@@ -702,6 +822,11 @@ final class CoordinatorController {
         self.deliverHandOffHandler = deliverHandOff
         self.handOffDirectory = handOffDirectory
         self.proactiveWatcher = CoordinatorProactiveWatcher(bridge: bridge, isForeground: false)
+        self.autoDreamEngine = CoordinatorAutoDreamEngine(
+            transport: transportRouter,
+            memoryStore: resolvedMemoryStore,
+            bridge: bridge,
+            settings: settings)
         self.store = CoordinatorStore(
             bridge: bridge,
             settings: settings,
@@ -711,6 +836,23 @@ final class CoordinatorController {
             memoryStore: memoryStore,
             gate: gate,
             backend: backend)
+        consoleBridge?.onPromptDispatched = { [weak self] agentID in
+            self?.proactiveWatcher.noteDispatchedPrompt(agentID: agentID)
+        }
+        store.onVoiceSettled = { [weak self] in
+            self?.refreshProactiveAlerts()
+        }
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.localTTS?.unloadFromMemory()
+            }
+        }
+        // Kokoro CoreML loads lazily on Drive Mode entry or first speech request
+        // instead of pinning ~150-250 MB and 6 ANE threads at every cold launch.
     }
 
     /// Hosts eligible for Studio SSH tunnel port forwarding.
@@ -750,9 +892,101 @@ final class CoordinatorController {
         bridge.agents.filter { $0.agent.status == .working }.count
     }
 
+    /// Hosts eligible to run a live Host Coordinator session (any Host that can launch Agents).
+    var hostSessionCandidateHosts: [Host] {
+        bridge.hosts.filter { bridge.capabilities(for: $0.id).startsAgents }
+    }
+
+    /// Connected hosts eligible for Host Coordinator sessions.
+    var connectedHostSessionHostIDs: Set<Host.ID> {
+        Set(hostSessionCandidateHosts.map(\.id)).intersection(bridge.connectedHostIDs)
+    }
+
+    /// Workspaces currently known on the selected Host Session Host.
+    var hostSessionWorkspaces: [ConsoleWorkspace] {
+        guard let hostID = settings.hostSessionHostID else { return [] }
+        return bridge.workspacesByHost[hostID] ?? []
+    }
+
+    /// Account aliases discovered on the selected Host for the selected Coordinator harness.
+    var hostSessionAccountAliases: [AgentAccountAlias] {
+        guard let discovery = hostSessionDiscovery else { return [] }
+        return discovery.aliases.filter { $0.kind == settings.hostSessionHarness }
+    }
+
+    /// The currently linked live Host Coordinator session, if one is running on the selected Host.
+    var linkedHostSession: ConsoleAgent? {
+        store.linkedHostSession
+    }
+
+    /// Short subtitle describing the active Host Session target (e.g. `omp · Dunkin'`).
+    var hostSessionStatusBadge: String? {
+        guard settings.backendMode == .hostSession, let hostID = settings.hostSessionHostID else {
+            return nil
+        }
+        let alias = settings.hostSessionAccountAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = alias.isEmpty ? settings.hostSessionHarness.displayName : alias
+        return "\(label) · \(hostName(for: hostID))"
+    }
+
     var hasActiveConsent: Bool {
+        if settings.backendMode == .hostSession {
+            return settings.hostSessionHostID != nil
+        }
         guard let destination = settings.destinationID else { return false }
         return settings.hasConsent(for: destination)
+    }
+
+    func refreshHostSessionDiscovery() async {
+        guard let hostID = settings.hostSessionHostID else {
+            hostSessionDiscovery = nil
+            hostSessionDiscoveryError = nil
+            return
+        }
+        guard bridge.connectedHostIDs.contains(hostID) else {
+            hostSessionDiscoveryError = String(localized: "Host is offline.")
+            return
+        }
+        guard !isRefreshingHostSessionDiscovery else { return }
+        isRefreshingHostSessionDiscovery = true
+        hostSessionDiscoveryError = nil
+        defer { isRefreshingHostSessionDiscovery = false }
+        do {
+            let discovered = try await bridge.discoverAgentLaunchOptions(on: hostID)
+            hostSessionDiscovery = discovered
+            if !discovered.kinds.isEmpty, !discovered.kinds.contains(settings.hostSessionHarness) {
+                if discovered.kinds.contains(.omp) {
+                    settings.hostSessionHarness = .omp
+                } else if let first = discovered.kinds.first {
+                    settings.hostSessionHarness = first
+                }
+            }
+        } catch {
+            hostSessionDiscoveryError = (error as? TransportError)?.presentation.message
+                ?? String(localized: "Could not detect installed harnesses on this Host.")
+        }
+    }
+
+    func openHostSession() {
+        guard let session = linkedHostSession else { return }
+        focusAgent(session.id, surface: nil)
+    }
+
+    func startFreshHostSession() async {
+        guard let hostID = settings.hostSessionHostID, !isLaunchingHostSession else { return }
+        isLaunchingHostSession = true
+        hostSessionLaunchError = nil
+        defer { isLaunchingHostSession = false }
+        settings.hostSessionPinnedPaneID = nil
+        let config = HarnessCoordinatorBackend.launchConfig(from: settings.snapshot, hostID: hostID)
+        do {
+            let launchedID = try await bridge.launchCoordinatorHostSession(config)
+            settings.hostSessionPinnedPaneID = launchedID.paneID
+        } catch {
+            hostSessionLaunchError = (error as? TransportError)?.presentation.message
+                ?? (error as? LocalizedError)?.errorDescription
+                ?? String(describing: error)
+        }
     }
 
     func hostName(for hostID: Host.ID) -> String {
@@ -761,6 +995,74 @@ final class CoordinatorController {
 
     func focusAgent(_ id: ConsoleAgent.ID, surface: AgentDetailSurface? = nil) {
         bridge.focusAgent(id, surface: surface)
+    }
+
+    /// Priority-sorted sessions for the Car Mode Visual Queue Carousel:
+    /// blocked (red) -> error (red) -> working -> idle/done.
+    var carouselAgents: [ConsoleAgent] {
+        let saved = bridge.savedAgentIDs
+        return bridge.agents
+            .filter { !saved.contains($0.id) }
+            .sorted { lhs, rhs in
+                let lp = Self.carouselPriority(for: lhs.agent.status)
+                let rp = Self.carouselPriority(for: rhs.agent.status)
+                if lp != rp { return lp < rp }
+                return (lhs.snapshotOrder ?? Int.max) < (rhs.snapshotOrder ?? Int.max)
+            }
+    }
+
+    func actionQueueItem(for agentID: ConsoleAgent.ID) -> ActionQueueItem? {
+        bridge.actionQueueItems.first(where: { $0.id == agentID })
+    }
+
+    func performActionQueueChoice(agentID: ConsoleAgent.ID, choice: ActionQueueChoice) async -> Bool {
+        await bridge.performActionQueueChoice(agentID: agentID, choice: choice)
+    }
+
+    func enrichActionQueueItem(agentID: ConsoleAgent.ID) async {
+        await bridge.enrichActionQueue(agentID: agentID, force: false)
+    }
+
+    func lastMessagePreview(for agent: ConsoleAgent) -> (text: String, activityAt: Date?)? {
+        bridge.lastMessagePreview(for: agent)
+    }
+
+    func hasStagedDraft(for agentID: ConsoleAgent.ID) -> Bool {
+        guard let draft = bridge.stagedDraft(for: agentID) else { return false }
+        return !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func carouselPriority(for status: AgentStatus) -> Int {
+        switch status {
+        case .blocked: 0
+        case .error: 1
+        case .working: 2
+        case .done: 3
+        case .idle: 4
+        default: 5
+        }
+    }
+
+    /// Runs an independent Auto-Dream pass over the current redacted session
+    /// transcript and diagnostics. Safe to call automatically when Drive Mode
+    /// exits or manually from Coordinator Settings.
+    @discardableResult
+    func runAutoDream(force: Bool = false) async -> CoordinatorDreamRunSummary? {
+        guard settings.isEnabled, (force || isAutoDreamEnabled), !isAutoDreamRunning else { return nil }
+        let transcript = store.renderRedactedMarkdown()
+        guard !transcript.isEmpty else { return nil }
+        let diagnostics = store.autoDreamDiagnostics(memoryStore: memoryStore)
+        isAutoDreamRunning = true
+        defer { isAutoDreamRunning = false }
+        let summary = await autoDreamEngine.run(
+            redactedTranscript: transcript,
+            diagnostics: diagnostics,
+            force: force)
+        if let summary {
+            lastAutoDreamSummary = summary
+            store.resetDreamSessionCounters()
+        }
+        return summary
     }
 
     func dismissProactiveCard(_ id: ProactiveCard.ID) {
@@ -888,46 +1190,53 @@ final class CoordinatorController {
             || !store.liveCaption.isEmpty
         proactiveWatcher.setActiveUserTurn(userTurnBusy)
         let alerts = proactiveWatcher.refresh()
-        guard !alerts.isEmpty else { return }
         for alert in alerts {
             proactiveCards.insert(ProactiveCard(alert: alert), at: 0)
         }
         if proactiveCards.count > 20 {
             proactiveCards.removeLast(proactiveCards.count - 20)
         }
-        let canSpeakInDriveMode =
-            isAppForeground
-            && settings.isEnabled
-            && isDriveModeActive
-            && settings.proactiveAlertsInDriveMode
-            && !userTurnBusy
-            && (store.voiceState == .idle || store.voiceState == .listening)
-        if canSpeakInDriveMode {
-            let spoken = alerts.prefix(2).map(\.spokenText).joined(separator: " ")
-            proactiveSpeechTask?.cancel()
-            proactiveSpeechTask = Task { @MainActor [weak self] in
-                guard let self,
-                    !Task.isCancelled,
-                    self.isAppForeground,
-                    self.settings.isEnabled,
-                    self.isDriveModeActive,
-                    self.settings.proactiveAlertsInDriveMode,
-                    self.store.pendingAction == nil
-                else { return }
-                self.audioPipeline.playEarcon(.proactiveChime)
-                var wavData: Data?
-                let snap = self.settings.snapshot
-                if snap.ttsMode == .onDeviceKokoro, let localTTS = self.localTTS,
-                    await localTTS.isInstalled()
-                {
-                    wavData = try? await localTTS.synthesize(
-                        text: spoken, voice: snap.ttsVoice, speed: snap.ttsSpeed)
-                }
-                guard !Task.isCancelled else { return }
-                await self.audioPipeline.enqueueSpeechSentence(spoken, wavData: wavData)
-                guard !Task.isCancelled else { return }
-                await self.audioPipeline.finishSpeechQueue()
+        let canSpeakNow = !userTurnBusy && (store.voiceState == .idle || store.voiceState == .listening)
+        guard canSpeakNow else { return }
+        let reportBacks = isReportBackSpeechAllowed ? proactiveWatcher.takeReportBacks() : []
+        let reportedIDs = Set(reportBacks.map(\.agentID))
+        var spokenAlerts = reportBacks
+        if isDriveModeSpeechAllowed {
+            spokenAlerts += alerts.filter { !reportedIDs.contains($0.agentID) }
+        }
+        guard !spokenAlerts.isEmpty else { return }
+        speakProactively(spokenAlerts.prefix(2).map(\.spokenText).joined(separator: " "))
+    }
+
+    private var isDriveModeSpeechAllowed: Bool {
+        isAppForeground && settings.isEnabled && isDriveModeActive && settings.proactiveAlertsInDriveMode
+    }
+
+    private var isReportBackSpeechAllowed: Bool {
+        isAppForeground && settings.isEnabled && (store.isHandsFreeActive || store.isVoiceRepliesEnabled)
+    }
+
+    private func speakProactively(_ spoken: String) {
+        proactiveSpeechTask?.cancel()
+        proactiveSpeechTask = Task { @MainActor [weak self] in
+            guard let self,
+                !Task.isCancelled,
+                self.isDriveModeSpeechAllowed || self.isReportBackSpeechAllowed,
+                self.store.pendingAction == nil
+            else { return }
+            self.audioPipeline.playEarcon(.proactiveChime)
+            var wavData: Data?
+            let snap = self.settings.snapshot
+            if snap.ttsMode == .onDeviceKokoro, let localTTS = self.localTTS,
+                await localTTS.isInstalled()
+            {
+                wavData = try? await localTTS.synthesize(
+                    text: spoken, voice: snap.ttsVoice, speed: snap.ttsSpeed)
             }
+            guard !Task.isCancelled else { return }
+            await self.audioPipeline.enqueueSpeechSentence(spoken, wavData: wavData)
+            guard !Task.isCancelled else { return }
+            await self.audioPipeline.finishSpeechQueue()
         }
     }
 
@@ -994,9 +1303,13 @@ final class CoordinatorController {
         await store.cancelPendingAction()
         if !isCoordinatorPresented {
             await store.viewDidDisappear()
-            await transportRouter.teardown()
         } else {
-            await store.stopHandsFree()
+            await store.stopHandsFreeAndSilence()
+        }
+        if isAutoDreamEnabled, store.voiceTurnsInSession >= CoordinatorAutoDreamEngine.minimumUserTurns {
+            Task { @MainActor [weak self] in
+                _ = await self?.runAutoDream(force: false)
+            }
         }
     }
 
@@ -1017,8 +1330,9 @@ final class CoordinatorController {
             proactiveSpeechTask?.cancel()
             proactiveSpeechTask = nil
             await store.viewDidDisappear()
-            await transportRouter.teardown()
-            await localTTS?.unloadFromMemory()
+            // Keep Kokoro CoreML warm in RAM across tab switches so returning
+            // to Kev or Drive Mode has zero model cold-reload latency; memory
+            // is still freed on app backgrounding or disabling Coordinator.
         }
     }
 
@@ -1031,7 +1345,7 @@ final class CoordinatorController {
             proactiveSpeechTask = nil
             isDriveModeActive = false
             proactiveWatcher.setForeground(false)
-            await store.viewDidDisappear()
+            await store.didEnterBackground()
             await transportRouter.teardown()
             await localTTS?.unloadFromMemory()
         }
