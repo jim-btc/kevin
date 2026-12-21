@@ -352,11 +352,6 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        viewModelScope.launch {
-            agents.collect { list ->
-                checkWatchedKevTargetsForReportBack(list)
-            }
-        }
     }
 
     private val agentCustomizationsFlow = combine(_pinnedSurfaceIds, _customTitles) { pins, titles ->
@@ -424,6 +419,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     ) { agentList, prompts, enriching, dismissed ->
         ActionQueueEngine.buildQueue(agentList, prompts, enriching, dismissed)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    init {
+        viewModelScope.launch {
+            agents.collect { list ->
+                checkWatchedKevTargetsForReportBack(list)
+            }
+        }
+    }
 
     fun clearToast() {
         _toastMessage.value = null
