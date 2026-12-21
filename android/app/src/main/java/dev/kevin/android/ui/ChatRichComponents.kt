@@ -1,12 +1,21 @@
 package dev.kevin.android.ui
 
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Base64
 import android.widget.Toast
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -775,6 +784,354 @@ fun FullScreenImageDialog(
                 }
             }
         }
+    }
+}
+
+/**
+ * Swipeable multi-image fullscreen gallery with pinch-to-zoom lock, thumbnail strip,
+ * MediaStore save/share, and eager neighbor image prefetching (upstream a3374cb, 8c10b91, e9fc0ff).
+ */
+@Composable
+fun FullScreenImageGalleryDialog(
+    images: List<ChatImageRef>,
+    initialIndex: Int,
+    chatImageBase64: Map<String, String>,
+    loadingChatImages: Set<String>,
+    onRequestLoadImage: (ChatImageRef) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (images.isEmpty()) {
+        onDismiss()
+        return
+    }
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val safeInitial = initialIndex.coerceIn(0, images.lastIndex)
+    val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { images.size })
+    var isCurrentPageZoomed by remember { mutableStateOf(false) }
+
+    // Eagerly prefetch current, previous, and next gallery images (upstream e9fc0ff).
+    LaunchedEffect(pagerState.currentPage, images) {
+        isCurrentPageZoomed = false
+        val page = pagerState.currentPage
+        listOf(page, page - 1, page + 1)
+            .filter { it in images.indices }
+            .forEach { idx ->
+                val ref = images[idx]
+                val key = ref.cacheKey()
+                if (chatImageBase64[key].isNullOrBlank() && key !in loadingChatImages) {
+                    onRequestLoadImage(ref)
+                }
+            }
+    }
+
+    val activeRef = images[pagerState.currentPage.coerceIn(0, images.lastIndex)]
+    val activeKey = activeRef.cacheKey()
+    val activeRawB64 = chatImageBase64[activeKey]
+    val activeBytes = remember(activeRawB64) {
+        activeRawB64?.let { raw ->
+            val clean = raw.substringAfter("base64,", raw).trim()
+            runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrNull()
+        }
+    }
+    val activeTitle = activeRef.alt?.takeIf { it.isNotBlank() }
+        ?: activeRef.localPath?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        ?: "Image ${pagerState.currentPage + 1}"
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.95f)),
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !isCurrentPageZoomed,
+                modifier = Modifier.fillMaxSize(),
+            ) { page ->
+                val ref = images[page]
+                val key = ref.cacheKey()
+                val rawB64 = chatImageBase64[key]
+                val pageBytes = remember(rawB64) {
+                    rawB64?.let { raw ->
+                        val clean = raw.substringAfter("base64,", raw).trim()
+                        runCatching { Base64.decode(clean, Base64.DEFAULT) }.getOrNull()
+                    }
+                }
+                val bitmap = remember(pageBytes) {
+                    pageBytes?.let { bytes ->
+                        runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+                    }
+                }
+                var scale by remember(page) { mutableFloatStateOf(1f) }
+                var offset by remember(page) { mutableStateOf(Offset.Zero) }
+                var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+                LaunchedEffect(pagerState.currentPage) {
+                    if (pagerState.currentPage != page && scale > 1f) {
+                        scale = 1f
+                        offset = Offset.Zero
+                    }
+                }
+
+                fun clampPan(candidate: Offset, targetScale: Float): Offset {
+                    if (targetScale <= 1.01f || containerSize.width <= 0 || containerSize.height <= 0) {
+                        return Offset.Zero
+                    }
+                    val maxX = ((targetScale - 1f) * containerSize.width) / 2f
+                    val maxY = ((targetScale - 1f) * containerSize.height) / 2f
+                    return Offset(
+                        x = candidate.x.coerceIn(-maxX, maxX),
+                        y = candidate.y.coerceIn(-maxY, maxY),
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged {
+                            containerSize = it
+                            offset = clampPan(offset, scale)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        bitmap != null -> {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = ref.alt ?: "Image ${page + 1}",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(page) {
+                                        detectTransformGestures { _, pan, zoom, _ ->
+                                            val nextScale = (scale * zoom).coerceIn(1f, IMAGE_MAX_ZOOM)
+                                            scale = nextScale
+                                            val zoomed = nextScale > 1.05f
+                                            if (pagerState.currentPage == page) {
+                                                isCurrentPageZoomed = zoomed
+                                            }
+                                            offset = if (!zoomed) Offset.Zero else clampPan(offset + pan, nextScale)
+                                        }
+                                    }
+                                    .pointerInput(page) {
+                                        detectTapGestures(
+                                            onDoubleTap = {
+                                                if (scale > 1.05f) {
+                                                    scale = 1f
+                                                    offset = Offset.Zero
+                                                    if (pagerState.currentPage == page) isCurrentPageZoomed = false
+                                                } else {
+                                                    scale = IMAGE_DOUBLE_TAP_ZOOM
+                                                    offset = Offset.Zero
+                                                    if (pagerState.currentPage == page) isCurrentPageZoomed = true
+                                                }
+                                            },
+                                        )
+                                    }
+                                    .graphicsLayer(
+                                        scaleX = scale,
+                                        scaleY = scale,
+                                        translationX = offset.x,
+                                        translationY = offset.y,
+                                    ),
+                            )
+                        }
+
+                        key in loadingChatImages -> {
+                            CircularProgressIndicator(
+                                color = KevinColors.Accent,
+                                modifier = Modifier.size(32.dp),
+                                strokeWidth = 2.5.dp,
+                            )
+                        }
+
+                        else -> {
+                            Surface(
+                                onClick = { onRequestLoadImage(ref) },
+                                color = KevinColors.SurfaceElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, KevinColors.Border),
+                            ) {
+                                Text(
+                                    text = "Tap to load image",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = KevinColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Top overlay header with counter, title, Save, Share, Close
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (images.size > 1) {
+                    Surface(
+                        color = KevinColors.SurfaceElevated.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, KevinColors.Border),
+                    ) {
+                        Text(
+                            text = "${pagerState.currentPage + 1} / ${images.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = KevinColors.TextPrimary,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = activeTitle,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = KevinColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (activeBytes != null) {
+                    IconButton(onClick = { saveOrShareImageBytes(context, activeBytes, activeTitle, shareAfter = false) }) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Save image",
+                            tint = KevinColors.TextPrimary,
+                        )
+                    }
+                    IconButton(onClick = { saveOrShareImageBytes(context, activeBytes, activeTitle, shareAfter = true) }) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Share image",
+                            tint = KevinColors.TextPrimary,
+                        )
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close",
+                        tint = KevinColors.TextPrimary,
+                    )
+                }
+            }
+
+            // Bottom thumbnail strip for multi-image messages
+            if (images.size > 1) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .navigationBarsPadding()
+                        .padding(vertical = 10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                ) {
+                    itemsIndexed(images, key = { idx, ref -> "${idx}-${ref.cacheKey()}" }) { idx, ref ->
+                        val selected = idx == pagerState.currentPage
+                        val rawB64 = chatImageBase64[ref.cacheKey()]
+                        val thumbBitmap = remember(rawB64) {
+                            rawB64?.let { raw ->
+                                runCatching {
+                                    val clean = raw.substringAfter("base64,", raw).trim()
+                                    val bytes = Base64.decode(clean, Base64.DEFAULT)
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                                }.getOrNull()
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                coroutineScope.launch { pagerState.animateScrollToPage(idx) }
+                            },
+                            color = KevinColors.SurfaceElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) ChatVisualPalette.Emerald else KevinColors.Border,
+                            ),
+                            modifier = Modifier.size(52.dp),
+                        ) {
+                            if (thumbBitmap != null) {
+                                Image(
+                                    bitmap = thumbBitmap,
+                                    contentDescription = "Thumbnail ${idx + 1}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KevinColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun saveOrShareImageBytes(
+    context: Context,
+    imageBytes: ByteArray,
+    title: String?,
+    shareAfter: Boolean,
+) {
+    runCatching {
+        val safeName = (title?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "kevin-image-${System.currentTimeMillis()}.png")
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val mimeType = when {
+            safeName.endsWith(".jpg", true) || safeName.endsWith(".jpeg", true) -> "image/jpeg"
+            safeName.endsWith(".webp", true) -> "image/webp"
+            safeName.endsWith(".gif", true) -> "image/gif"
+            else -> "image/png"
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Kevin")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Could not allocate MediaStore entry")
+        resolver.openOutputStream(uri)?.use { it.write(imageBytes) }
+            ?: error("Could not write image stream")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        }
+        if (shareAfter) {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Share image"))
+        } else {
+            Toast.makeText(context, "Saved to Pictures/Kevin", Toast.LENGTH_SHORT).show()
+        }
+    }.onFailure { err ->
+        Toast.makeText(context, "Image action failed: ${err.message ?: "unknown error"}", Toast.LENGTH_SHORT).show()
     }
 }
 

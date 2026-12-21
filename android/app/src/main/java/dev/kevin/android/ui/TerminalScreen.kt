@@ -752,7 +752,12 @@ private fun buildCmuxRow(
         val finalBg = if (st?.inverse == true) fg else bg
 
         val start = length
-        append(span.text)
+        val sanitizedText = if (span.text.contains("\uDBBB\uDEEE")) {
+            span.text.replace("\uDBBB\uDEEE", " ")
+        } else {
+            span.text
+        }
+        append(sanitizedText)
         addStyle(
             SpanStyle(
                 color = if (st?.faint == true) finalFg.copy(alpha = 0.6f) else finalFg,

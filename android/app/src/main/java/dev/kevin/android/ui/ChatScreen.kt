@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
@@ -311,6 +312,7 @@ fun ChatScreen(
     onOpenSwarm: (String) -> Unit = {},
     onSaveSnippet: (id: String?, title: String, body: String, category: String) -> Unit = { _, _, _, _ -> },
     onDeleteSnippet: (String) -> Unit = {},
+    onTalkToAgentWithKev: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -328,7 +330,7 @@ fun ChatScreen(
         timelineItems.size +
         (if (isAgentWorking) 1 else 0) +
         chatState.pendingEchoes.size
-    var fullscreenImage by remember { mutableStateOf<Pair<String?, ByteArray>?>(null) }
+    var galleryState by remember { mutableStateOf<Pair<List<ChatImageRef>, Int>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
 
     val latestInteractiveKey = remember(timelineItems) {
@@ -523,7 +525,7 @@ fun ChatScreen(
                                         chatImageBase64 = chatImageBase64,
                                         loadingChatImages = loadingChatImages,
                                         onRequestLoadImage = onRequestLoadImage,
-                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
                                     )
                                     is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
                                         item = item,
@@ -534,14 +536,14 @@ fun ChatScreen(
                                         loadingChatImages = loadingChatImages,
                                         onAnswerQuestion = onAnswerInteractiveQuestion,
                                         onRequestLoadImage = onRequestLoadImage,
-                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
                                     )
                                     is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
                                         group = item,
                                         chatImageBase64 = chatImageBase64,
                                         loadingChatImages = loadingChatImages,
                                         onRequestLoadImage = onRequestLoadImage,
-                                        onOpenFullscreen = { title, bytes -> fullscreenImage = title to bytes },
+                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
                                     )
                                     is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
                                     is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
@@ -745,8 +747,20 @@ fun ChatScreen(
                 }
                 IconButton(
                     enabled = !chatState.isSending,
+                    onClick = onTalkToAgentWithKev,
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = "Talk to this agent via Kev",
+                        tint = ChatVisualPalette.Emerald,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                IconButton(
+                    enabled = !chatState.isSending,
                     onClick = { showSnippetsSheet = true },
-                    modifier = Modifier.size(36.dp),
+                    modifier = Modifier.size(34.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.BookmarkBorder,
@@ -835,11 +849,14 @@ fun ChatScreen(
         }
     }
 
-    fullscreenImage?.let { (title, bytes) ->
-        FullScreenImageDialog(
-            imageBytes = bytes,
-            title = title,
-            onDismiss = { fullscreenImage = null },
+    galleryState?.let { (galleryImages, startIdx) ->
+        FullScreenImageGalleryDialog(
+            images = galleryImages,
+            initialIndex = startIdx,
+            chatImageBase64 = chatImageBase64,
+            loadingChatImages = loadingChatImages,
+            onRequestLoadImage = onRequestLoadImage,
+            onDismiss = { galleryState = null },
         )
     }
 
@@ -1145,7 +1162,7 @@ private fun UserPromptRow(
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
-    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val bubbleShape = RoundedCornerShape(
@@ -1201,7 +1218,7 @@ private fun UserPromptRow(
                             chatImageBase64 = chatImageBase64,
                             loadingChatImages = loadingChatImages,
                             onRequestLoadImage = onRequestLoadImage,
-                            onOpenFullscreen = onOpenFullscreen,
+                            onOpenGallery = onOpenGallery,
                         )
                     }
                 }
@@ -1227,7 +1244,7 @@ private fun AssistantOutputRow(
     loadingChatImages: Set<String> = emptySet(),
     onAnswerQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
-    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val fullCopyText = remember(item.text, item.questions) {
@@ -1310,7 +1327,7 @@ private fun AssistantOutputRow(
                 chatImageBase64 = chatImageBase64,
                 loadingChatImages = loadingChatImages,
                 onRequestLoadImage = onRequestLoadImage,
-                onOpenFullscreen = onOpenFullscreen,
+                onOpenGallery = onOpenGallery,
             )
         }
         if (fullCopyText.isNotBlank()) {
@@ -1425,7 +1442,7 @@ private fun CollapsibleToolGroupRow(
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
-    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
 ) {
     var expanded by remember(group.stableKey) { mutableStateOf(false) }
 
@@ -1499,7 +1516,7 @@ private fun CollapsibleToolGroupRow(
                         chatImageBase64 = chatImageBase64,
                         loadingChatImages = loadingChatImages,
                         onRequestLoadImage = onRequestLoadImage,
-                        onOpenFullscreen = onOpenFullscreen,
+                        onOpenGallery = onOpenGallery,
                     )
                 }
             }
@@ -1513,7 +1530,7 @@ private fun ToolActivityLine(
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
-    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit = { _, _ -> },
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     var showDetail by remember(entry) { mutableStateOf(false) }
@@ -1567,7 +1584,7 @@ private fun ToolActivityLine(
                 chatImageBase64 = chatImageBase64,
                 loadingChatImages = loadingChatImages,
                 onRequestLoadImage = onRequestLoadImage,
-                onOpenFullscreen = onOpenFullscreen,
+                onOpenGallery = onOpenGallery,
             )
         }
         if (showDetail && !entry.detail.isNullOrBlank()) {
@@ -1598,19 +1615,17 @@ private fun ChatImagesColumn(
     chatImageBase64: Map<String, String>,
     loadingChatImages: Set<String>,
     onRequestLoadImage: (ChatImageRef) -> Unit,
-    onOpenFullscreen: (title: String?, bytes: ByteArray) -> Unit,
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        images.forEach { ref ->
+        images.forEachIndexed { idx, ref ->
             val key = ref.cacheKey()
-            val title = ref.alt?.takeIf { it.isNotBlank() }
-                ?: ref.localPath?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             InlineChatImageThumbnail(
                 imageRef = ref,
                 base64Data = chatImageBase64[key],
                 isLoading = key in loadingChatImages,
                 onRequestLoad = { onRequestLoadImage(ref) },
-                onOpenFullscreen = { bytes -> onOpenFullscreen(title, bytes) },
+                onOpenFullscreen = { onOpenGallery(images, idx) },
             )
         }
     }

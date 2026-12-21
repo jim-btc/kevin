@@ -34,7 +34,7 @@ class KevUiLogicTest {
         """.trimIndent()
 
         val result = KevSpeechSanitizer.sanitizeForSpeech(input)
-        assertEquals("Here is the fix: code snippet And another block: code snippet Done.", result)
+        assertEquals("Here is the fix: And another block: Done.", result)
         assertFalse(result.contains("println"))
         assertFalse(result.contains("```"))
     }
@@ -43,7 +43,7 @@ class KevUiLogicTest {
     fun sanitizeForSpeechHandlesUnclosedFencedCodeBlock() {
         val input = "Starting snippet:\n```python\nprint('incomplete')"
         val result = KevSpeechSanitizer.sanitizeForSpeech(input)
-        assertEquals("Starting snippet: code snippet", result)
+        assertEquals("Starting snippet:", result)
     }
 
     @Test
@@ -56,7 +56,7 @@ class KevUiLogicTest {
 
         val result = KevSpeechSanitizer.sanitizeForSpeech(input)
         assertEquals(
-            "Status Update Worker-1 finished PR #42 using my_surface_id. Warning: please check old path and critical alert!",
+            "Status Update Worker-1 finished P R #42 using my_surface_id. Warning: please check old path and critical alert!",
             result,
         )
     }

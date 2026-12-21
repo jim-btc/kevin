@@ -191,6 +191,12 @@ fun KevinApp(
                     onToggleDriveMode = { vm.setKevDriveMode(it) },
                     onSaveConfig = { vm.saveKevConfig(it) },
                     onClearChat = { vm.clearKevChat() },
+                    onClearScope = { vm.clearKevAgentScope() },
+                    onOpenAgentChat = { sid ->
+                        vm.setKevDriveMode(false)
+                        showKevCoordinator = false
+                        vm.openAgent(sid, DetailSurface.CHAT)
+                    },
                 )
             }
         }
@@ -272,6 +278,10 @@ fun KevinApp(
                                 vm.saveSnippet(id, title, body, category)
                             },
                             onDeleteSnippet = { vm.deleteSnippet(it) },
+                            onTalkToAgentWithKev = {
+                                vm.openKevScopedToAgent(sid, driveMode = false)
+                                showKevCoordinator = true
+                            },
                             onShowMessage = { vm.showToast(it) },
                         )
 

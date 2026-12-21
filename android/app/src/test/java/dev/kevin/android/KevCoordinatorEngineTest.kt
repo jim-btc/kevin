@@ -170,9 +170,9 @@ class KevCoordinatorEngineTest {
         assertTrue(drivePrompt.contains("NEVER execute actions yourself", ignoreCase = true))
 
         // Drive mode vs standard chat mode
-        assertTrue(drivePrompt.contains("1 to 3 short sentences"))
-        assertTrue(drivePrompt.contains("NO markdown code blocks"))
-        assertFalse(chatPrompt.contains("1 to 3 short sentences"))
+        assertTrue(drivePrompt.contains("1 to 2 short sentences"))
+        assertTrue(drivePrompt.contains("fenced code blocks"))
+        assertFalse(chatPrompt.contains("1 to 2 short sentences"))
     }
 
     @Test

@@ -44,6 +44,23 @@ object KevSpeechSanitizer {
     private val STRIKE_REGEX = Regex("""~~([^~]+)~~""")
     private val ITALIC_STAR_REGEX = Regex("""\*([^*\n]+)\*""")
     private val ITALIC_UNDERSCORE_REGEX = Regex("""(^|[\s(\["'])_([^_\n]+)_(?=$|[\s.,!?;:)\]"'])""")
+    private val MARKDOWN_TABLE_ROW_REGEX = Regex("""(?m)^\s*\|.*\|\s*$""")
+    private val UNIFIED_DIFF_LINE_REGEX = Regex("""(?m)^(?:diff --git .*|index [0-9a-f]+\.\.[0-9a-f]+.*|--- [ab]/.*|\+\+\+ [ab]/.*|@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@.*)$""")
+    private val PHONETIC_RULES: List<Pair<Regex, String>> = listOf(
+        Regex("""\bcmux\b""", RegexOption.IGNORE_CASE) to "see-mux",
+        Regex("""\bkevind\b""", RegexOption.IGNORE_CASE) to "kevin-dee",
+        Regex("""\bagy\b""", RegexOption.IGNORE_CASE) to "aggy",
+        Regex("""\bSSH\b""") to "S S H",
+        Regex("""\bPR\b""") to "P R",
+        Regex("""\bPRs\b""") to "P Rs",
+        Regex("""\bAPI\b""") to "A P I",
+        Regex("""\bURL\b""") to "U R L",
+        Regex("""\bAPK\b""") to "A P K",
+        Regex("""\bTTS\b""") to "T T S",
+        Regex("""\bCI\b""") to "C I",
+        Regex("""\bUI\b""") to "U I",
+        Regex("""\bJSON\b""", RegexOption.IGNORE_CASE) to "Jason",
+    )
     private val WHITESPACE_REGEX = Regex("""\s+""")
 
     fun sanitizeForSpeech(markdownText: String): String =
@@ -55,8 +72,10 @@ object KevSpeechSanitizer {
         var cleaned = markdownText
         cleaned = KEV_ACTION_BLOCK_REGEX.replace(cleaned, " ")
         cleaned = ORPHAN_KEV_ACTION_TAG_REGEX.replace(cleaned, " ")
-        cleaned = FENCED_CODE_REGEX.replace(cleaned, " code snippet ")
-        cleaned = UNCLOSED_FENCED_CODE_REGEX.replace(cleaned, " code snippet ")
+        cleaned = FENCED_CODE_REGEX.replace(cleaned, " ")
+        cleaned = UNCLOSED_FENCED_CODE_REGEX.replace(cleaned, " ")
+        cleaned = MARKDOWN_TABLE_ROW_REGEX.replace(cleaned, " ")
+        cleaned = UNIFIED_DIFF_LINE_REGEX.replace(cleaned, " ")
         cleaned = MARKDOWN_IMAGE_REGEX.replace(cleaned) { match ->
             match.groupValues[1].ifBlank { "" }
         }
@@ -72,6 +91,9 @@ object KevSpeechSanitizer {
         cleaned = STRIKE_REGEX.replace(cleaned, "$1")
         cleaned = ITALIC_STAR_REGEX.replace(cleaned, "$1")
         cleaned = ITALIC_UNDERSCORE_REGEX.replace(cleaned, "$1$2")
+        for ((pattern, spoken) in PHONETIC_RULES) {
+            cleaned = pattern.replace(cleaned, spoken)
+        }
         cleaned = WHITESPACE_REGEX.replace(cleaned, " ").trim()
 
         if (cleaned.length <= maxLength) return cleaned
@@ -107,6 +129,7 @@ class KevVoiceController(
     private var isShutDown: Boolean = false
     private var currentUtteranceId: String? = null
     private var pendingSpeech: String? = null
+    private var speechRate: Float = 1.0f
 
     init {
         val instance = TextToSpeech(appContext) { status ->
@@ -140,6 +163,7 @@ class KevVoiceController(
             if (defaultResult == TextToSpeech.LANG_MISSING_DATA || defaultResult == TextToSpeech.LANG_NOT_SUPPORTED) {
                 runCatching { engine.setLanguage(Locale.US) }
             }
+            runCatching { engine.setSpeechRate(speechRate) }
             engine.setOnUtteranceProgressListener(
                 object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -184,6 +208,18 @@ class KevVoiceController(
                 currentUtteranceId = null
                 notifySpeaking(false)
             }
+        }
+    }
+
+    fun setSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.7f, 1.6f)
+        val engine: TextToSpeech?
+        synchronized(lock) {
+            speechRate = clamped
+            engine = if (isReady && !isShutDown) tts else null
+        }
+        if (engine != null) {
+            runCatching { engine.setSpeechRate(clamped) }
         }
     }
 

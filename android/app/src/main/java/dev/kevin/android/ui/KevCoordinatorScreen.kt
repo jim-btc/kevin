@@ -75,6 +75,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -84,6 +86,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -302,6 +305,8 @@ fun KevCoordinatorScreen(
     onToggleDriveMode: (Boolean) -> Unit,
     onSaveConfig: (KevEndpointConfig) -> Unit,
     onClearChat: () -> Unit,
+    onClearScope: () -> Unit = {},
+    onOpenAgentChat: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     var ttsSpeaking by remember { mutableStateOf(false) }
@@ -320,6 +325,10 @@ fun KevCoordinatorScreen(
         onDispose {
             voiceController.shutdown()
         }
+    }
+
+    LaunchedEffect(config.speechRate) {
+        voiceController.setSpeechRate(config.speechRate)
     }
 
     // Track initial last Kev message ID so re-opening the screen does not replay historical messages.
@@ -399,6 +408,11 @@ fun KevCoordinatorScreen(
                 voiceController.stopSpeaking()
                 onToggleDriveMode(false)
             },
+            onClearScope = onClearScope,
+            onOpenAgentChat = { sid ->
+                voiceController.stopSpeaking()
+                onOpenAgentChat(sid)
+            },
         )
     } else {
         KevStandardChatView(
@@ -442,6 +456,11 @@ fun KevCoordinatorScreen(
                 voiceController.stopSpeaking()
                 onClearChat()
             },
+            onClearScope = onClearScope,
+            onOpenAgentChat = { sid ->
+                voiceController.stopSpeaking()
+                onOpenAgentChat(sid)
+            },
         )
     }
 
@@ -480,6 +499,8 @@ private fun KevStandardChatView(
     onEnterDriveMode: () -> Unit,
     onOpenSettings: () -> Unit,
     onClearChat: () -> Unit,
+    onClearScope: () -> Unit = {},
+    onOpenAgentChat: (String) -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     LaunchedEffect(state.messages.size, state.isThinking, state.stagedAction?.id) {
@@ -611,6 +632,14 @@ private fun KevStandardChatView(
                 }
                 HorizontalDivider(color = ChatVisualPalette.DividerLine, thickness = 1.dp)
             }
+        }
+
+        if (!state.scopedSurfaceId.isNullOrBlank()) {
+            KevScopedAgentChipBar(
+                agentName = state.scopedAgentName ?: state.scopedSurfaceId,
+                onOpenChat = { onOpenAgentChat(state.scopedSurfaceId) },
+                onClearScope = onClearScope,
+            )
         }
 
         // Quick-action chips
@@ -1221,6 +1250,8 @@ private fun KevDriveModeView(
     onConfirmStaged: () -> Unit,
     onCancelStaged: () -> Unit,
     onExitDriveMode: () -> Unit,
+    onClearScope: () -> Unit = {},
+    onOpenAgentChat: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     DisposableEffect(context) {
@@ -1326,7 +1357,16 @@ private fun KevDriveModeView(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
+
+        if (!state.scopedSurfaceId.isNullOrBlank()) {
+            KevScopedAgentChipBar(
+                agentName = state.scopedAgentName ?: state.scopedSurfaceId,
+                onOpenChat = { onOpenAgentChat(state.scopedSurfaceId) },
+                onClearScope = onClearScope,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
 
         val banner = speechError ?: state.statusBanner
         if (!banner.isNullOrBlank()) {
@@ -1561,6 +1601,7 @@ private fun KevSettingsDialog(
     var apiKey by remember(config) { mutableStateOf(config.apiKey) }
     var speakInDrive by remember(config) { mutableStateOf(config.speakRepliesInDriveMode) }
     var speakInChat by remember(config) { mutableStateOf(config.speakRepliesInChat) }
+    var speechRate by remember(config) { mutableFloatStateOf(config.speechRate.coerceIn(0.75f, 1.5f)) }
     var showApiKey by remember { mutableStateOf(false) }
 
     val knownDefaultUrls = remember {
@@ -1767,6 +1808,39 @@ private fun KevSettingsDialog(
                     )
                 }
 
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Voice speed",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ChatVisualPalette.TextPrimary,
+                        )
+                        Text(
+                            text = String.format(java.util.Locale.US, "%.2fx", speechRate),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = ChatVisualPalette.Emerald,
+                        )
+                    }
+                    Slider(
+                        value = speechRate,
+                        onValueChange = { speechRate = it },
+                        valueRange = 0.75f..1.5f,
+                        steps = 14,
+                        colors = SliderDefaults.colors(
+                            thumbColor = ChatVisualPalette.Emerald,
+                            activeTrackColor = ChatVisualPalette.Emerald,
+                            inactiveTrackColor = ChatVisualPalette.ToolBorder,
+                        ),
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
@@ -1786,6 +1860,7 @@ private fun KevSettingsDialog(
                                     apiKey = apiKey.trim(),
                                     speakRepliesInDriveMode = speakInDrive,
                                     speakRepliesInChat = speakInChat,
+                                    speechRate = speechRate,
                                 ),
                             )
                         },
@@ -1797,6 +1872,63 @@ private fun KevSettingsDialog(
                         Text("Save", fontWeight = FontWeight.SemiBold)
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KevScopedAgentChipBar(
+    agentName: String,
+    onOpenChat: () -> Unit,
+    onClearScope: () -> Unit,
+) {
+    Surface(
+        color = ChatVisualPalette.EmeraldPillFill,
+        border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "Focused on $agentName",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = ChatVisualPalette.Emerald,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Surface(
+                onClick = onOpenChat,
+                color = ChatVisualPalette.SurfaceElevated,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+            ) {
+                Text(
+                    text = "Open Chat",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ChatVisualPalette.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+            IconButton(
+                onClick = onClearScope,
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Clear agent scope",
+                    tint = ChatVisualPalette.MutedInk,
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }

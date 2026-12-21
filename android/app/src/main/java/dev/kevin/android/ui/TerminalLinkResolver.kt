@@ -20,9 +20,10 @@ object TerminalLinkResolver {
         val segments: List<RowSpanRange>,
     )
 
-    private val URL_REGEX = Regex("""https?://[^\s<>"]+""")
+    private val URL_REGEX = Regex("""https?://[^\s<>"•◦▪●○\u2500-\u257F]+""")
     private val GUTTER_CHARS = setOf('│', '┃', '║', '▏', '▎', '▍', '▌', '|', '>')
     private val RIGHT_BORDER_CHARS = setOf('│', '┃', '║', '|')
+    private val BULLET_MARKER_CHARS = setOf('•', '◦', '▪', '●', '○', '▸', '▹', '⁃', '–', '—', '-', '*', '+')
     private val TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '>')
 
     private data class LogicalLineGroup(
@@ -77,6 +78,11 @@ object TerminalLinkResolver {
             content.startsWith("~/")
     }
 
+    private fun startsNewBulletItem(content: String): Boolean {
+        if (content.length < 2) return false
+        return content[0] in BULLET_MARKER_CHARS && content[1].isWhitespace()
+    }
+
     private fun marginsMatchForWrap(upperMargin: String, lowerMargin: String): Boolean {
         if (upperMargin == lowerMargin) return true
         // Allow slightly different leading space counts inside the same box gutter character
@@ -123,6 +129,13 @@ object TerminalLinkResolver {
         if (startsIndependentUrlOrPath(lowerContent) &&
             upperLast != '=' && upperLast != ',' && upperLast != ';'
         ) {
+            return null
+        }
+
+        // Never glue a new list bullet item (e.g. "• repo #39...") or a parenthetical/bracketed
+        // prose clause (e.g. "(feat/branch → main)") onto the end of a URL line (upstream f3e3bf6 + 33eea00).
+        val lowerFirst = lowerContent.first()
+        if (startsNewBulletItem(lowerContent) || lowerFirst == '(' || lowerFirst == '[' || lowerFirst == '{') {
             return null
         }
 

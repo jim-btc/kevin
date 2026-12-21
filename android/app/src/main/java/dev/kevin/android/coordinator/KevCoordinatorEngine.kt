@@ -27,6 +27,12 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+enum class KevSpokenGateIntent {
+    NONE,
+    CONFIRM,
+    CANCEL,
+}
+
 data class KevParsedResponse(
     val replyText: String,
     val stagedAction: KevStagedAction? = null,
@@ -120,7 +126,54 @@ object KevCoordinatorEngine {
         )
     }
 
-    fun buildSystemPrompt(snapshot: KevWorldSnapshot, driveMode: Boolean): String {
+    private val SPOKEN_CONFIRM_PHRASES = setOf(
+        "confirm",
+        "confirm ok",
+        "confirm okay",
+        "yes confirm",
+        "confirmed",
+        "go ahead",
+        "approve",
+        "send it",
+        "yes send it",
+        "execute",
+        "do it",
+    )
+    private val SPOKEN_CANCEL_PHRASES = setOf(
+        "cancel",
+        "cancel it",
+        "cancel that",
+        "abort",
+        "never mind",
+        "nevermind",
+        "don't send",
+        "dont send",
+        "no cancel",
+        "discard",
+        "clear staged",
+    )
+
+    /**
+     * Classifies short spoken utterances when a staged action is awaiting confirmation
+     * (ported from upstream `STRML/kevin` commit `ae206ec`).
+     */
+    fun classifySpokenGateCommand(rawText: String): KevSpokenGateIntent {
+        val normalized = rawText.lowercase()
+            .replace(Regex("[^a-z0-9'\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (normalized.isEmpty()) return KevSpokenGateIntent.NONE
+        if (normalized in SPOKEN_CANCEL_PHRASES) return KevSpokenGateIntent.CANCEL
+        if (normalized in SPOKEN_CONFIRM_PHRASES) return KevSpokenGateIntent.CONFIRM
+        return KevSpokenGateIntent.NONE
+    }
+
+    fun buildSystemPrompt(
+        snapshot: KevWorldSnapshot,
+        driveMode: Boolean,
+        scopedSurfaceId: String? = null,
+        scopedAgentName: String? = null,
+    ): String {
         val sb = StringBuilder()
         sb.appendLine("You are Kev, the developer's mobile Mac-fleet supervisor.")
         sb.appendLine()
@@ -131,14 +184,23 @@ object KevCoordinatorEngine {
         sb.appendLine("- Reference ONLY exact surfaceId values that appear in the snapshot.")
         sb.appendLine()
 
+        if (!scopedSurfaceId.isNullOrBlank()) {
+            val targetLabel = scopedAgentName?.takeIf { it.isNotBlank() } ?: scopedSurfaceId
+            sb.appendLine("ACTIVE AGENT SCOPE:")
+            sb.appendLine("- The user opened you directly from agent \"$targetLabel\" (surfaceId: $scopedSurfaceId).")
+            sb.appendLine("- Default all questions and staged actions to this agent unless the user explicitly names another agent.")
+            sb.appendLine()
+        }
+
         if (driveMode) {
             sb.appendLine("DRIVE MODE (HANDS-FREE VOICE):")
-            sb.appendLine("- Keep replies crisp and natural for text-to-speech: 1 to 3 short sentences.")
-            sb.appendLine("- Use NO markdown code blocks, NO bullet lists, and NEVER speak raw surfaceIds aloud (use agent display names in prose; put surfaceId only inside <kev_action>).")
+            sb.appendLine("- Keep replies crisp and natural for text-to-speech: 1 to 2 short sentences of outcome.")
+            sb.appendLine("- NEVER output markdown tables, unified diffs, fenced code blocks, bullet lists, or raw surfaceIds in prose (use agent display names in prose; put surfaceId only inside <kev_action>).")
             sb.appendLine()
         } else {
             sb.appendLine("STYLE:")
             sb.appendLine("- Be concise, factual, and scannable for a mobile screen.")
+            sb.appendLine("- Avoid verbose tables, raw diffs, or huge code dumps unless the user explicitly asks for them.")
             sb.appendLine()
         }
 
@@ -379,13 +441,20 @@ object KevCoordinatorEngine {
         history: List<KevChatMessage>,
         userText: String,
         driveMode: Boolean,
+        scopedSurfaceId: String? = null,
+        scopedAgentName: String? = null,
         httpClient: OkHttpClient = defaultHttpClient,
     ): KevParsedResponse {
         if (!config.isConfigured) {
             return answerLocallyWithoutApiKey(userText, snapshot)
         }
 
-        val systemPrompt = buildSystemPrompt(snapshot, driveMode)
+        val systemPrompt = buildSystemPrompt(
+            snapshot = snapshot,
+            driveMode = driveMode,
+            scopedSurfaceId = scopedSurfaceId,
+            scopedAgentName = scopedAgentName,
+        )
         val trimmedHistory = history
             .filter { !it.isError && it.role != KevRole.SYSTEM && it.text.isNotBlank() }
             .takeLast(MAX_HISTORY_MESSAGES)

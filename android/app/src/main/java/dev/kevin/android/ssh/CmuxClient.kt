@@ -661,15 +661,43 @@ class CmuxClient(
     /**
      * Sends a chat message cleanly via bracketed paste + Enter
      * (matching Kevin iOS `CmuxChatTyping`).
+     *
+     * Retries transient disconnects BEFORE writing (`sendInput`) for up to ~3.5s
+     * so sending right as the app wakes/reconnects succeeds without duplicating text
+     * (ported from upstream `STRML/kevin` commit `d6d44ba`).
      */
     suspend fun sendChatMessage(surfaceId: String, message: String) {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) return
-        val grid = readLiveGrid(surfaceId)
+        val deadlineMs = System.currentTimeMillis() + 3_500L
+        var grid: CmuxGrid? = null
+        while (true) {
+            val readResult = runCatching { readLiveGrid(surfaceId) }
+            if (readResult.isSuccess) {
+                grid = readResult.getOrNull()
+                break
+            }
+            val err = readResult.exceptionOrNull()
+            val transient = isTransientDisconnectError(err) || _status.value !is CmuxConnectionStatus.Connected
+            if (!transient || System.currentTimeMillis() >= deadlineMs) {
+                throw err ?: IllegalStateException("cmux not connected")
+            }
+            delay(250L)
+        }
         val usePaste = grid?.hasBracketedPaste() == true
         sendInput(surfaceId, trimmed, paste = usePaste)
         delay(40)
         sendKey(surfaceId, "enter")
+    }
+
+    private fun isTransientDisconnectError(err: Throwable?): Boolean {
+        val msg = err?.message?.lowercase().orEmpty()
+        return msg.contains("not connected") ||
+            msg.contains("closed") ||
+            msg.contains("broken pipe") ||
+            msg.contains("eof") ||
+            msg.contains("timeout") ||
+            msg.contains("reset")
     }
 
     /**

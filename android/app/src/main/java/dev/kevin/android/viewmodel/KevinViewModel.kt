@@ -9,6 +9,7 @@ import dev.kevin.android.coordinator.KevChatMessage
 import dev.kevin.android.coordinator.KevCoordinatorEngine
 import dev.kevin.android.coordinator.KevEndpointConfig
 import dev.kevin.android.coordinator.KevRole
+import dev.kevin.android.coordinator.KevSpokenGateIntent
 import dev.kevin.android.coordinator.KevStagedActionKind
 import dev.kevin.android.coordinator.KevUiState
 import dev.kevin.android.coordinator.KevWorldSnapshot
@@ -315,6 +316,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     val kevUiState: StateFlow<KevUiState> = _kevUiState
     private var kevTurnJob: Job? = null
 
+    private data class WatchedKevTarget(
+        val surfaceId: String,
+        val displayName: String,
+        val registeredAtMs: Long,
+        val initialStatus: AgentStatus,
+        val initialSummary: String?,
+        val sawWorking: Boolean,
+    )
+    private val watchedKevTargets = ConcurrentHashMap<String, WatchedKevTarget>()
+
     private val _isSubmittingBugReport = MutableStateFlow(false)
     val isSubmittingBugReport: StateFlow<Boolean> = _isSubmittingBugReport
 
@@ -339,6 +350,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 if (available) {
                     maybeTriggerAutoReconnect("network available")
                 }
+            }
+        }
+        viewModelScope.launch {
+            agents.collect { list ->
+                checkWatchedKevTargetsForReportBack(list)
             }
         }
     }
@@ -2914,8 +2930,24 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _kevUiState.update { it.copy(isDriveMode = enabled) }
     }
 
+    fun openKevScopedToAgent(surfaceId: String, driveMode: Boolean = false) {
+        val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        _kevUiState.update {
+            it.copy(
+                isDriveMode = driveMode,
+                scopedSurfaceId = surfaceId,
+                scopedAgentName = agent?.displayName ?: surfaceId,
+            )
+        }
+    }
+
+    fun clearKevAgentScope() {
+        _kevUiState.update { it.copy(scopedSurfaceId = null, scopedAgentName = null) }
+    }
+
     fun clearKevChat() {
         kevTurnJob?.cancel()
+        watchedKevTargets.clear()
         _kevUiState.update {
             it.copy(
                 messages = emptyList(),
@@ -2930,7 +2962,25 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
 
-        val historyBefore = _kevUiState.value.messages
+        // Voice / hands-free confirmation gate ("confirm", "confirm OK", "cancel", etc., upstream ae206ec).
+        if (_kevUiState.value.stagedAction != null) {
+            when (KevCoordinatorEngine.classifySpokenGateCommand(cleaned)) {
+                KevSpokenGateIntent.CONFIRM -> {
+                    confirmStagedKevAction()
+                    return
+                }
+                KevSpokenGateIntent.CANCEL -> {
+                    cancelStagedKevAction()
+                    return
+                }
+                KevSpokenGateIntent.NONE -> Unit
+            }
+        }
+
+        val stateBefore = _kevUiState.value
+        val historyBefore = stateBefore.messages
+        val scopedId = stateBefore.scopedSurfaceId
+        val scopedName = stateBefore.scopedAgentName
         val userMsg = KevChatMessage(
             id = "kev-u-${UUID.randomUUID().toString().take(8)}",
             role = KevRole.USER,
@@ -2956,6 +3006,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     "configured" to config.isConfigured.toString(),
                     "provider" to config.provider.name,
                     "driveMode" to driveMode.toString(),
+                    "scoped" to (!scopedId.isNullOrBlank()).toString(),
                     "agentCount" to snapshot.agents.size.toString(),
                 ),
             )
@@ -2966,6 +3017,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     history = historyBefore,
                     userText = cleaned,
                     driveMode = driveMode,
+                    scopedSurfaceId = scopedId,
+                    scopedAgentName = scopedName,
                 )
             }
             result.onSuccess { parsed ->
@@ -3015,11 +3068,13 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
         val confirmationNote = when (action.kind) {
             KevStagedActionKind.SEND_MESSAGE -> {
+                registerWatchedKevTarget(action.surfaceId, action.targetAgentName)
                 sendChatMessage(action.surfaceId, action.payload)
-                "Sent message to ${action.targetAgentName}."
+                "On it — sent message to ${action.targetAgentName}."
             }
 
             KevStagedActionKind.STOP_AGENT -> {
+                watchedKevTargets.remove(action.surfaceId)
                 stopAgent(action.surfaceId)
                 "Sent stop signal to ${action.targetAgentName}."
             }
@@ -3043,15 +3098,21 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     enrichPrompt(action.surfaceId)
                     "Prompt on ${action.targetAgentName} is no longer active — refreshed."
                 } else {
+                    registerWatchedKevTarget(action.surfaceId, action.targetAgentName)
                     submitPromptChoice(action.surfaceId, matchedChoice)
-                    "Submitted \"${matchedChoice.label}\" to ${action.targetAgentName}."
+                    "On it — submitted \"${matchedChoice.label}\" to ${action.targetAgentName}."
                 }
             }
         }
 
+        val ackRole = if (_kevUiState.value.isDriveMode || _kevConfig.value.speakRepliesInChat) {
+            KevRole.KEV
+        } else {
+            KevRole.SYSTEM
+        }
         val sysMsg = KevChatMessage(
             id = "kev-s-${UUID.randomUUID().toString().take(8)}",
-            role = KevRole.SYSTEM,
+            role = ackRole,
             text = confirmationNote,
         )
         _kevUiState.update { cur ->
@@ -3059,6 +3120,74 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 messages = (cur.messages + sysMsg).takeLast(60),
                 statusBanner = confirmationNote,
             )
+        }
+    }
+
+    private fun registerWatchedKevTarget(surfaceId: String, displayName: String) {
+        val current = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        watchedKevTargets[surfaceId] = WatchedKevTarget(
+            surfaceId = surfaceId,
+            displayName = displayName,
+            registeredAtMs = System.currentTimeMillis(),
+            initialStatus = current?.status ?: AgentStatus.IDLE,
+            initialSummary = current?.summary?.text?.trim(),
+            sawWorking = current?.status == AgentStatus.WORKING,
+        )
+    }
+
+    /**
+     * Proactive report-back watcher (ported from upstream `STRML/kevin` commit `939eb25`):
+     * when an agent prompted via Kev finishes, blocks, or errors within 30 minutes,
+     * posts a terse Kev update so hands-free TTS announces the result automatically.
+     */
+    private fun checkWatchedKevTargetsForReportBack(agentList: List<AgentItem>) {
+        if (watchedKevTargets.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        val ttlMs = 30 * 60_000L
+        val byId = agentList.associateBy { it.surfaceId }
+
+        for ((sid, watched) in watchedKevTargets.entries.toList()) {
+            if (nowMs - watched.registeredAtMs > ttlMs) {
+                watchedKevTargets.remove(sid)
+                continue
+            }
+            val agent = byId[sid] ?: continue
+            if (agent.status == AgentStatus.WORKING) {
+                if (!watched.sawWorking) {
+                    watchedKevTargets[sid] = watched.copy(sawWorking = true)
+                }
+                continue
+            }
+            val isTerminalStatus = agent.status == AgentStatus.DONE ||
+                agent.status == AgentStatus.BLOCKED ||
+                agent.status == AgentStatus.ERROR ||
+                (watched.sawWorking && agent.status == AgentStatus.IDLE)
+            val newSummary = agent.summary?.text?.trim()?.takeIf { it.isNotEmpty() }
+            val changedAfterSend = watched.sawWorking ||
+                (nowMs - watched.registeredAtMs >= 1_500L &&
+                    (agent.status != watched.initialStatus || (newSummary != null && newSummary != watched.initialSummary)))
+
+            if (isTerminalStatus && changedAfterSend) {
+                watchedKevTargets.remove(sid)
+                val statusPhrase = when (agent.status) {
+                    AgentStatus.BLOCKED -> "needs your input"
+                    AgentStatus.ERROR -> "hit an error"
+                    else -> "finished"
+                }
+                val preview = newSummary?.take(140)?.let { ": $it" }.orEmpty()
+                val reportText = "${watched.displayName} $statusPhrase$preview."
+                val msg = KevChatMessage(
+                    id = "kev-rb-${UUID.randomUUID().toString().take(8)}",
+                    role = KevRole.KEV,
+                    text = reportText,
+                )
+                _kevUiState.update { cur ->
+                    cur.copy(
+                        messages = (cur.messages + msg).takeLast(60),
+                        statusBanner = reportText,
+                    )
+                }
+            }
         }
     }
 
@@ -3187,10 +3316,27 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
         private val PROMPT_LINE_REGEX = Regex("^\\s*(?:[│┃|]\\s*)?[❯›>]\\s*(.*)$")
         private val HORIZONTAL_RULE_REGEX = Regex("^\\s*[╭╮╰╯├┤┌┐└┘─━═\\-_]{6,}\\s*$")
+        private val EMBEDDED_RULE_LABEL_REGEX = Regex("^\\s*[╭╰├┌└]?[─━═]{4,}\\s+[^─━═]+\\s+[─━═]{1,}[╮╯┤┐┘]?\\s*$")
         private val STATUS_FOOTER_REGEX = Regex(
             "(shift\\+tab|ctrl\\+[a-z]|alt\\+[a-z]|esc to interrupt|\\? for shortcuts|\\bctx\\b)",
             RegexOption.IGNORE_CASE,
         )
+
+        /**
+         * Matches plain composer rules (`────…`) and Antigravity CLI 1.6.0+ bottom rules with an
+         * embedded right-aligned indicator such as `────…──── ctx 87% ──` (upstream PR #2 / `7e435b2`).
+         * Rejects centered dividers like `── Conversation compacted ──`.
+         */
+        fun isComposerBottomRule(line: String): Boolean {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) return false
+            if (HORIZONTAL_RULE_REGEX.matches(trimmed)) return true
+            if (!EMBEDDED_RULE_LABEL_REGEX.matches(trimmed)) return false
+            val stripped = trimmed.trimStart('╭', '╰', '├', '┌', '└').trimEnd('╮', '╯', '┤', '┐', '┘')
+            val leading = stripped.takeWhile { it == '─' || it == '━' || it == '═' }.length
+            val trailing = stripped.takeLastWhile { it == '─' || it == '━' || it == '═' }.length
+            return leading >= 4 && trailing >= 1 && leading > trailing
+        }
 
         private val AGY_BRAIN_UUID_REGEX = Regex(
             "/brain/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/",
@@ -3352,7 +3498,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             if (firstLine.isNotEmpty()) parts.add(firstLine)
             for (i in (promptIdx + 1) until nonBlank.size) {
                 val line = nonBlank[i].trim()
-                if (HORIZONTAL_RULE_REGEX.matches(line) || STATUS_FOOTER_REGEX.containsMatchIn(line)) break
+                if (isComposerBottomRule(line) || STATUS_FOOTER_REGEX.containsMatchIn(line)) break
                 if (PROMPT_LINE_REGEX.containsMatchIn(line)) break
                 val stripped = line.trimStart('│', '┃', '|').trimEnd('│', '┃', '|').trim()
                 if (stripped.isNotEmpty()) parts.add(stripped)

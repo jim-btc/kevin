@@ -22,6 +22,7 @@ data class KevEndpointConfig(
     val apiKey: String = "",
     val speakRepliesInDriveMode: Boolean = true,
     val speakRepliesInChat: Boolean = false,
+    val speechRate: Float = 1.0f,
 ) {
     val isConfigured: Boolean
         get() = baseUrl.isNotBlank() && model.isNotBlank() && (
@@ -102,4 +103,6 @@ data class KevUiState(
     val isListening: Boolean = false,
     val isSpeaking: Boolean = false,
     val statusBanner: String? = null,
+    val scopedSurfaceId: String? = null,
+    val scopedAgentName: String? = null,
 )
