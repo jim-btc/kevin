@@ -3161,6 +3161,15 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 continue
             }
+            // Proactive idle guard (upstream dca5208): never report a Claude agent as "needs your input"
+            // if the live screen parser already confirmed the idle composer is open.
+            if (agent.status == AgentStatus.BLOCKED &&
+                agent.agentSource?.lowercase()?.contains("claude") == true &&
+                _promptsBySurface.value[sid]?.isIdleTerminal == true
+            ) {
+                continue
+            }
+
             val isTerminalStatus = agent.status == AgentStatus.DONE ||
                 agent.status == AgentStatus.BLOCKED ||
                 agent.status == AgentStatus.ERROR ||

@@ -17,16 +17,37 @@ object PromptParser {
     private val YES_NO_INLINE = Regex("""\[(Y/n|y/N|yes/no)]""", RegexOption.IGNORE_CASE)
     private val BASH_HEADER = Regex("""(?i)(bash|run command|execute|shell|terminal command)""")
     private val FILE_HEADER = Regex("""(?i)(edit file|write file|create file|patch|update file)""")
+    private val NETWORK_SANDBOX_HEADER = Regex("""(?i)(^network request outside of sandbox\b|^fetch\b)""")
+    private val ASK_HEADER = Regex("""^Ask\s*[·•:\-]\s*(.+)$""")
     private val FILE_ACCESS_HEADER = Regex("""(?i)(^file access\b|allow access to this file\?|^read file\b)""")
     private val FILE_ACCESS_ACTION = Regex(
         """(?i)^(read|view|write|edit|create|delete|remove|list|search|glob|grep|access|file|path)\s*:\s*(.+)$""",
     )
-    private val IDLE_INPUT_LINE = Regex("""^\s*[❯>›]\s*$""")
-    private val HORIZONTAL_RULE = Regex("""^[\s─━═\-_]{8,}$""")
+    private val IDLE_INPUT_LINE = Regex("""^\s*(?:[│┃|]\s*)?[❯>›](?:\s*|\s+Try\s+".*")(?:\s*[│┃|])?\s*$""")
+    private val HORIZONTAL_RULE = Regex("""^\s*[╭╮╰╯├┤┌┐└┘─━═\-_]{6,}\s*$""")
+    private val EMBEDDED_BOTTOM_RULE = Regex("""^\s*[╭╰├┌└]?[─━═]{4,}\s+[^─━═]+\s+[─━═]{1,}[╮╯┤┐┘]?\s*$""")
     private val OMP_PANEL_TITLE = Regex("""^╭─\s+(.+?)(?:\s+─+╮|\s*╮)$""")
     private val OMP_PANEL_COUNTDOWN = Regex("""\s*\(\d+s\)$""")
     private val CHECKBOX_PREFIX = Regex("""^(?:\[\s*[xX ]?\s*\]|[☐☑\uF096\uF14A])(?:\s+|$)""")
-    private val IDLE_STATUS_FOOTER = Regex("""(?i)(shift\+tab to cycle|auto mode|bypass permissions|plan mode|ctx\s+[─━█░▓▒\d]|/restart to apply|\?\s+for shortcuts)""")
+    private val IDLE_STATUS_FOOTER = Regex("""(?i)(shift\+tab to cycle|auto mode|bypass permissions|plan mode|ctx\s+[─━█░▓▒\d]|/restart to apply|\?\s+for shortcuts|esc to interrupt)""")
+
+    private fun isRuleLine(line: String): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return false
+        if (HORIZONTAL_RULE.matches(trimmed)) return true
+        if (!EMBEDDED_BOTTOM_RULE.matches(trimmed)) return false
+        val stripped = trimmed.trimStart('╭', '╰', '├', '┌', '└').trimEnd('╮', '╯', '┤', '┐', '┘')
+        val leading = stripped.takeWhile { it == '─' || it == '━' || it == '═' }.length
+        val trailing = stripped.takeLastWhile { it == '─' || it == '━' || it == '═' }.length
+        return leading >= 4 && trailing >= 1 && leading > trailing
+    }
+
+    private fun stripQuoteAndBoxBars(line: String): String {
+        return line.trim()
+            .trimStart('│', '┃', '║', '▎', '▏')
+            .trimEnd('│', '┃', '║')
+            .trim()
+    }
 
     fun parse(grid: CmuxGrid): PromptSnapshot {
         return parseLines(grid.extractScreenLines())
@@ -72,18 +93,31 @@ object PromptParser {
         if (choices.isNotEmpty()) {
             val contextLines = tail.subList(0, firstChoiceIdx).dropLastWhile { it.isBlank() }
             val detailSlice = contextLines.takeLast(12)
-            val isFileAccess = detailSlice.any { FILE_ACCESS_HEADER.containsMatchIn(it.trim()) }
+            val isFileAccess = detailSlice.any { FILE_ACCESS_HEADER.containsMatchIn(stripQuoteAndBoxBars(it)) }
+            val isAskDialog = detailSlice.any { ASK_HEADER.matches(stripQuoteAndBoxBars(it)) }
             val title = detectTitle(detailSlice)
-            val detailText = if (isFileAccess) {
-                formatFileAccessDetail(detailSlice)
-            } else {
-                detailSlice.joinToString("\n").trim()
+            val detailText = when {
+                isFileAccess -> formatFileAccessDetail(detailSlice)
+                isAskDialog -> detailSlice
+                    .map(::stripQuoteAndBoxBars)
+                    .filter { it.isNotEmpty() && !isRuleLine(it) && !ASK_HEADER.matches(it) }
+                    .joinToString("\n")
+                    .trim()
+                else -> detailSlice
+                    .map { line -> if (isRuleLine(line)) "" else stripQuoteAndBoxBars(line) }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                    .trim()
             }
             val isMono = isFileAccess || detailSlice.any {
-                BASH_HEADER.containsMatchIn(it) ||
-                    it.trimStart().startsWith("$") ||
-                    it.trimStart().startsWith("+") ||
-                    it.trimStart().startsWith("-")
+                val cleaned = stripQuoteAndBoxBars(it)
+                BASH_HEADER.containsMatchIn(cleaned) ||
+                    NETWORK_SANDBOX_HEADER.containsMatchIn(cleaned) ||
+                    cleaned.startsWith("Host:", ignoreCase = true) ||
+                    cleaned.startsWith("URL:", ignoreCase = true) ||
+                    cleaned.startsWith("$") ||
+                    cleaned.startsWith("+") ||
+                    cleaned.startsWith("-")
             }
 
             // Check if this looks like a multi-select prompt (checkboxes [ ] / [x])
@@ -118,11 +152,13 @@ object PromptParser {
             )
         }
 
-        // Detect idle agent input prompt (e.g. Claude/Agy bare ">" or "❯" between horizontal rules with status bar)
+        // Detect live idle agent composer (e.g. Claude/Agy bare ">" or "❯" or placeholder hint
+        // between horizontal rules / embedded ctx rule / status bar) to suppress bogus blocked alerts
+        // (ported from upstream `STRML/kevin` commit `3c6df03`).
         val recentTail = tail.takeLast(10)
         val hasIdleInputLine = recentTail.any { IDLE_INPUT_LINE.matches(it) }
         val hasStatusOrRule = recentTail.any { IDLE_STATUS_FOOTER.containsMatchIn(it) } ||
-            recentTail.count { HORIZONTAL_RULE.matches(it) } >= 2
+            recentTail.count { isRuleLine(it) } >= 2
         val isIdle = hasIdleInputLine && hasStatusOrRule
 
         // Fallback excerpt
@@ -370,15 +406,19 @@ object PromptParser {
     }
 
     private fun detectTitle(lines: List<String>): String {
-        val joined = lines.joinToString("\n")
+        val cleanedLines = lines.map(::stripQuoteAndBoxBars).filter { it.isNotEmpty() && !isRuleLine(it) }
+        val joined = cleanedLines.joinToString("\n")
+        val askMatch = cleanedLines.firstNotNullOfOrNull { ASK_HEADER.matchEntire(it) }
         return when {
-            lines.any { FILE_ACCESS_HEADER.containsMatchIn(it.trim()) } -> "File Access Approval"
+            askMatch != null -> "Ask · ${askMatch.groupValues[1].trim().take(60)}"
+            cleanedLines.any { NETWORK_SANDBOX_HEADER.containsMatchIn(it) } -> "Network Approval"
+            cleanedLines.any { FILE_ACCESS_HEADER.containsMatchIn(it) } -> "File Access Approval"
             BASH_HEADER.containsMatchIn(joined) -> "Command Approval"
             FILE_HEADER.containsMatchIn(joined) -> "File Edit Approval"
             joined.contains("?", ignoreCase = false) -> {
-                lines.lastOrNull { it.contains("?") }?.trim()?.take(80) ?: "Agent Question"
+                cleanedLines.lastOrNull { it.contains("?") }?.trim()?.take(80) ?: "Agent Question"
             }
-            else -> lines.firstOrNull { it.isNotBlank() }?.trim()?.take(72) ?: "Permission Request"
+            else -> cleanedLines.firstOrNull { it.isNotBlank() }?.trim()?.take(72) ?: "Permission Request"
         }
     }
 
