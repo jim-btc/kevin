@@ -330,6 +330,7 @@ final class CoordinatorSpeechQueue {
     private var finishRequested = false
     private var generation = 0
     private var drainTask: Task<Void, Never>?
+    private var prefetchTask: (index: Int, task: Task<[AVAudioPCMBuffer], Never>)?
     private var meterTask: Task<Void, Never>?
     private var activeTicket: PlaybackTicket?
 
@@ -349,6 +350,7 @@ final class CoordinatorSpeechQueue {
             onSpeechStarted?()
         }
         startDrainIfNeeded()
+        maybeStartPrefetch(generation: generation)
     }
 
     func finish() {
@@ -366,6 +368,7 @@ final class CoordinatorSpeechQueue {
         generation += 1
         drainTask?.cancel()
         drainTask = nil
+        cancelPrefetch()
         stopPlaybackMetering()
         pending.removeAll()
         finishRequested = false
@@ -413,14 +416,25 @@ final class CoordinatorSpeechQueue {
     private func drain(generation gen: Int) async {
         defer {
             if gen == generation {
+                cancelPrefetch()
                 drainTask = nil
                 finishIfDrained()
             }
         }
         while gen == generation {
             guard let sentence = takeNextSentence() else { return }
-            let buffers = await prepare(sentence, generation: gen)
+            let buffers: [AVAudioPCMBuffer]
+            if let prefetched = prefetchTask, prefetched.index == sentence.index {
+                prefetchTask = nil
+                buffers = await prefetched.task.value
+            } else {
+                cancelPrefetch()
+                buffers = await prepare(sentence, generation: gen)
+            }
             guard gen == generation else { return }
+            // Overlap synthesis/conversion of the next sentence with playback of this one
+            // so AVAudioPlayerNode does not stall between sentences.
+            maybeStartPrefetch(generation: gen)
             let totalDuration = buffers.reduce(0.0) { partial, buffer in
                 let rate = buffer.format.sampleRate
                 guard rate > 0 else { return partial }
@@ -434,6 +448,33 @@ final class CoordinatorSpeechQueue {
                 if !scheduled { break }
             }
         }
+    }
+
+    private func peekNextSentence() -> Sentence? {
+        if let sentence = pending[nextIndex] {
+            return sentence
+        }
+        if finishRequested, let key = pending.keys.min() {
+            return pending[key]
+        }
+        return nil
+    }
+
+    private func maybeStartPrefetch(generation gen: Int) {
+        guard gen == generation, drainTask != nil else { return }
+        guard let next = peekNextSentence() else { return }
+        if prefetchTask?.index == next.index { return }
+        cancelPrefetch()
+        let task = Task { @MainActor [weak self] () -> [AVAudioPCMBuffer] in
+            guard let self, gen == self.generation else { return [] }
+            return await self.prepare(next, generation: gen)
+        }
+        prefetchTask = (index: next.index, task: task)
+    }
+
+    private func cancelPrefetch() {
+        prefetchTask?.task.cancel()
+        prefetchTask = nil
     }
 
     private func takeNextSentence() -> Sentence? {
@@ -453,11 +494,13 @@ final class CoordinatorSpeechQueue {
             onError?(Self.playbackFailureMessage)
             return []
         }
-        if let wavData = sentence.wavData, !wavData.isEmpty,
-            let buffers = CoordinatorWAVDecoder.buffers(from: wavData, outputFormat: targetFormat),
-            !buffers.isEmpty
-        {
-            return buffers
+        if let wavData = sentence.wavData, !wavData.isEmpty {
+            let buffers = await Task.detached(priority: .userInitiated) {
+                CoordinatorWAVDecoder.buffers(from: wavData, outputFormat: targetFormat)
+            }.value
+            if let buffers, !buffers.isEmpty {
+                return buffers
+            }
         }
         guard gen == generation else { return [] }
         let synthesized: [AVAudioPCMBuffer]
@@ -477,24 +520,27 @@ final class CoordinatorSpeechQueue {
         }
         let nonEmpty = synthesized.filter { $0.frameLength > 0 }
         guard !nonEmpty.isEmpty else { return [] }
-        if let concatenated = CoordinatorAudioBufferConverter.concatenate(
-            nonEmpty, maximumDuration: CoordinatorWAVDecoder.maximumDuration),
-            let converted = CoordinatorAudioBufferConverter.convert(
-                concatenated, to: targetFormat, maximumOutputFrames: maximumOutputFrames)
-        {
-            return [converted]
-        }
-        let convertedBuffers = nonEmpty.compactMap {
-            CoordinatorAudioBufferConverter.convert($0, to: targetFormat, maximumOutputFrames: maximumOutputFrames)
-        }
-        guard convertedBuffers.count == nonEmpty.count,
-            let joined = CoordinatorAudioBufferConverter.concatenate(
+        let transfer = AudioBufferTransfer(buffers: nonEmpty, format: targetFormat)
+        let converted = await Task.detached(priority: .userInitiated) { () -> AVAudioPCMBuffer? in
+            if let concatenated = CoordinatorAudioBufferConverter.concatenate(
+                transfer.buffers, maximumDuration: CoordinatorWAVDecoder.maximumDuration),
+                let resampled = CoordinatorAudioBufferConverter.convert(
+                    concatenated, to: transfer.format, maximumOutputFrames: maximumOutputFrames)
+            {
+                return resampled
+            }
+            let convertedBuffers = transfer.buffers.compactMap {
+                CoordinatorAudioBufferConverter.convert($0, to: transfer.format, maximumOutputFrames: maximumOutputFrames)
+            }
+            guard convertedBuffers.count == transfer.buffers.count else { return nil }
+            return CoordinatorAudioBufferConverter.concatenate(
                 convertedBuffers, maximumDuration: CoordinatorWAVDecoder.maximumDuration)
-        else {
+        }.value
+        guard let converted else {
             onError?(Self.playbackFailureMessage)
             return []
         }
-        return [joined]
+        return [converted]
     }
 
     private func scheduleAndWait(_ buffer: AVAudioPCMBuffer) async -> Bool {
@@ -591,6 +637,13 @@ final class CoordinatorSpeechQueue {
     }
 }
 
+/// One-shot ownership transfer for immutable audio buffers into a detached
+/// conversion task without blocking `@MainActor`.
+private struct AudioBufferTransfer: @unchecked Sendable {
+    let buffers: [AVAudioPCMBuffer]
+    let format: AVAudioFormat
+}
+
 /// Resumes exactly once, whether the engine completes a buffer, fails to
 /// schedule it, or barge-in cancels it.
 @MainActor
@@ -657,30 +710,71 @@ enum CoordinatorEarcon {
     }
 
     private static func samples(for kind: CoordinatorEarconKind, sampleRate: Double) -> [Float] {
-        let tones: [(frequency: Double, duration: Double, amplitude: Double)]
+        struct Note {
+            let frequency: Double
+            let startOffset: Double
+            let duration: Double
+            let amplitude: Double
+            let shimmer: Double
+        }
+
+        // Gentle space-age harmonic chimes: warm fundamentals, soft fifth/octave
+        // shimmer, smooth cosine attack, and long exponential decay.
+        let notes: [Note]
+        let totalDuration: Double
         switch kind {
         case .listeningStart:
-            tones = [(660, 0.07, 0.16), (880, 0.09, 0.16)]
+            // Soft rising glass-harp interval (D5 -> A5)
+            notes = [
+                Note(frequency: 587.33, startOffset: 0.0, duration: 0.22, amplitude: 0.065, shimmer: 0.18),
+                Note(frequency: 880.00, startOffset: 0.075, duration: 0.26, amplitude: 0.055, shimmer: 0.22),
+            ]
+            totalDuration = 0.34
         case .thinkingTick:
-            tones = [(1200, 0.035, 0.12)]
+            // Whisper-quiet warm sonar pulse (E4 + subtle octave)
+            notes = [
+                Note(frequency: 329.63, startOffset: 0.0, duration: 0.20, amplitude: 0.038, shimmer: 0.14),
+                Note(frequency: 493.88, startOffset: 0.03, duration: 0.18, amplitude: 0.020, shimmer: 0.08),
+            ]
+            totalDuration = 0.22
         case .proactiveChime:
-            tones = [(523.25, 0.11, 0.15), (659.25, 0.14, 0.15)]
+            // Airy floating major-ninth chord swell (F4 -> C5 -> G5)
+            notes = [
+                Note(frequency: 349.23, startOffset: 0.0, duration: 0.36, amplitude: 0.055, shimmer: 0.12),
+                Note(frequency: 523.25, startOffset: 0.065, duration: 0.34, amplitude: 0.048, shimmer: 0.16),
+                Note(frequency: 783.99, startOffset: 0.13, duration: 0.32, amplitude: 0.034, shimmer: 0.20),
+            ]
+            totalDuration = 0.46
         case .confirmPrompt:
-            tones = [(880, 0.08, 0.16), (660, 0.12, 0.16)]
+            // Calm velvety descending fifth (G4 -> D4)
+            notes = [
+                Note(frequency: 392.00, startOffset: 0.0, duration: 0.24, amplitude: 0.060, shimmer: 0.14),
+                Note(frequency: 293.66, startOffset: 0.095, duration: 0.28, amplitude: 0.052, shimmer: 0.10),
+            ]
+            totalDuration = 0.38
         }
-        var output: [Float] = []
-        for tone in tones {
-            let frames = max(1, Int(tone.duration * sampleRate))
-            let rampFrames = min(frames / 4, max(1, Int(0.01 * sampleRate)))
-            for frame in 0..<frames {
-                let phase = 2 * Double.pi * tone.frequency * Double(frame) / sampleRate
-                var envelope = 1.0
-                if frame < rampFrames {
-                    envelope = Double(frame) / Double(rampFrames)
-                } else if frame >= frames - rampFrames {
-                    envelope = Double(frames - frame) / Double(rampFrames)
-                }
-                output.append(Float(sin(phase) * tone.amplitude * envelope))
+
+        let totalFrames = max(1, Int(totalDuration * sampleRate))
+        var output = [Float](repeating: 0, count: totalFrames)
+        let twoPi = 2.0 * Double.pi
+        for note in notes {
+            let startFrame = max(0, Int(note.startOffset * sampleRate))
+            let noteFrames = max(1, Int(note.duration * sampleRate))
+            let attackFrames = max(1, Int(0.018 * sampleRate))
+            let endFrame = min(totalFrames, startFrame + noteFrames)
+            for frame in startFrame..<endFrame {
+                let local = frame - startFrame
+                let t = Double(local) / sampleRate
+                let progress = Double(local) / Double(noteFrames)
+                let attack = local < attackFrames
+                    ? 0.5 * (1.0 - cos(Double.pi * Double(local) / Double(attackFrames)))
+                    : 1.0
+                let decay = exp(-progress * 4.2) * (1.0 - progress * progress)
+                let env = attack * decay
+                let fundamental = sin(twoPi * note.frequency * t)
+                let octave = sin(twoPi * note.frequency * 2.0 * t) * note.shimmer
+                let air = sin(twoPi * note.frequency * 3.002 * t) * (note.shimmer * 0.28)
+                output[frame] += Float((fundamental + octave + air) * note.amplitude * env)
             }
         }
         return output

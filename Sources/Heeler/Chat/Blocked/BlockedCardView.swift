@@ -235,7 +235,7 @@ private struct BlockedDialogCard: View {
             // keyboard it raises.
             textEntry
                 .disabled(!isReady)
-            if dialog.kind == .agyQuestion, let page = dialog.questionPage, page.index > 1 {
+            if canGoBackQuestion {
                 Button {
                     perform(.previousQuestion)
                 } label: {
@@ -444,20 +444,30 @@ private struct BlockedDialogCard: View {
         case .claudeQuestionReview, .ompQuestionReview:
             // Not on the answers' fill: these rows answer nothing.
             VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(subject.reviewAnswers.enumerated()), id: \.offset) { @Sendable index, pair in
-                    MainActorContent {
-                        if index > 0 {
-                            Divider()
-                        }
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(verbatim: pair.question)
+                if subject.reviewAnswers.isEmpty {
+                    ForEach(Array(dialog.body.enumerated()), id: \.offset) { @Sendable _, line in
+                        MainActorContent {
+                            Text(verbatim: line)
                                 .font(chatFonts.footnote)
                                 .foregroundStyle(.secondary)
-                            if pair.answer.isEmpty {
-                                Text("Not answered")
+                        }
+                    }
+                } else {
+                    ForEach(Array(subject.reviewAnswers.enumerated()), id: \.offset) { @Sendable index, pair in
+                        MainActorContent {
+                            if index > 0 {
+                                Divider()
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(verbatim: pair.question)
+                                    .font(chatFonts.footnote)
                                     .foregroundStyle(.secondary)
-                            } else {
-                                Text(verbatim: pair.answer)
+                                if pair.answer.isEmpty {
+                                    Text("Not answered")
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text(verbatim: pair.answer)
+                                }
                             }
                         }
                     }
@@ -583,6 +593,22 @@ private struct BlockedDialogCard: View {
     /// Matches the planners: Claude's page with a `Next` button, and
     /// Antigravity CLI's answers with check boxes. Oh My Pi's stay in the
     /// terminal.
+    private var canGoBackQuestion: Bool {
+        if dialog.kind == .agyQuestion, let page = dialog.questionPage, page.index > 1 {
+            return true
+        }
+        if dialog.kind == .claudeQuestionReview {
+            return true
+        }
+        if dialog.kind == .claudeQuestion,
+            dialog.subject.questionHeaders.count > 1,
+            dialog.progress == nil || dialog.progress != dialog.subject.questionHeaders.first
+        {
+            return true
+        }
+        return false
+    }
+
     private var isMultiSelect: Bool { dialog.isMultiSelect }
 
     /// What sends a multi-select page's answers: Claude's button, or

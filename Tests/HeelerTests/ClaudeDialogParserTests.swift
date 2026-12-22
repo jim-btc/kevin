@@ -751,6 +751,139 @@ struct ClaudeDialogParserTests {
         #expect(first.rows.map(\.trimmedText).contains("block this request in 10:00, to"))
         #expect(second.rows.map(\.trimmedText).contains("block this request in 9:59, to avoid"))
     }
+
+    @Test func networkRequestOutsideSandboxParsesAsFetchPermission() throws {
+        let width = 80
+        let rule = SGR.reset + SGR.claudeAccent + String(repeating: "─", count: width) + SGR.reset
+        let dashed = SGR.reset + SGR.fg(80, 80, 80) + String(repeating: "╌", count: width) + SGR.reset
+        let rows = [
+            rule,
+            SGR.reset + " " + SGR.bold + SGR.claudeAccent + "Network request outside of sandbox" + SGR.reset
+                + "   " + SGR.claudeInactive + "ctrl+x r to report unwanted prompt" + SGR.reset,
+            "",
+            dashed,
+            " Host: pypi.org",
+            dashed,
+            "",
+            " Do you want to allow this connection?",
+            SGR.reset + " " + SGR.claudeAccent + "❯ " + SGR.claudeInactive + "1. " + SGR.claudeAccent + "Yes" + SGR.reset,
+            SGR.reset + "   " + SGR.claudeInactive + "2. " + SGR.reset + "Yes, and don't ask again for pypi.org",
+            SGR.reset + "   " + SGR.claudeInactive + "3. " + SGR.reset + "No, and tell Claude what to do differently",
+            "",
+            SGR.reset + " " + SGR.claudeInactive + "enter to confirm · esc to cancel" + SGR.reset,
+        ]
+        let dialog = try #require(ClaudeDialogParser.parse(ScreenFixture.synthetic(rows)).dialog)
+        #expect(dialog.kind == .claudeFetch)
+        #expect(dialog.title == "Network request outside of sandbox")
+        #expect(dialog.subject.host == "pypi.org")
+        #expect(dialog.options.map(\.role) == [.approve, .approvePersistent, .decline])
+    }
+
+    @Test func askDotTopicQuestionParsesAsClaudeQuestion() throws {
+        let width = 88
+        let rule = SGR.reset + SGR.claudeAccent + String(repeating: "─", count: width) + SGR.reset
+        let bar = SGR.reset + "  " + SGR.dim + "│" + SGR.reset + " "
+        let rows = [
+            rule,
+            SGR.reset + "  " + SGR.bold + SGR.claudeAccent + "Ask" + SGR.reset
+                + SGR.claudeInactive + " · Send email" + SGR.reset,
+            "",
+            bar + "Should Claude send the revised draft to Brian as a reply?",
+            SGR.reset + "  " + SGR.claudeAccent + "❯ " + SGR.claudeInactive + "1. " + SGR.claudeAccent + "Send it (Recommended)" + SGR.reset,
+            SGR.reset + "       " + SGR.claudeInactive + "Replies to Brian only, no cc." + SGR.reset,
+            SGR.reset + "    " + SGR.claudeInactive + "2. " + SGR.reset + "Hold",
+            SGR.reset + "       " + SGR.claudeInactive + "Do not send." + SGR.reset,
+            SGR.reset + "    " + SGR.claudeInactive + "3. " + SGR.claudeInactive + "Type something else" + SGR.reset,
+            "",
+            SGR.reset + "  " + SGR.claudeInactive + "↑/↓ to navigate · enter to select · esc to cancel" + SGR.reset,
+        ]
+        let dialog = try #require(ClaudeDialogParser.parse(ScreenFixture.synthetic(rows)).dialog)
+        #expect(dialog.kind == .claudeQuestion)
+        #expect(dialog.subject.questionHeaders == ["Send email"])
+        #expect(dialog.options.count == 3)
+        #expect(dialog.options.map(\.role) == [.answer, .answer, .otherText])
+    }
+
+    @Test func multiTabAskHeaderWithoutGlyphsParsesAsClaudeQuestion() throws {
+        let width = 88
+        let rule = SGR.reset + SGR.claudeAccent + String(repeating: "─", count: width) + SGR.reset
+        let bar = SGR.reset + " " + SGR.dim + "│" + SGR.reset + " "
+        let rows = [
+            rule,
+            SGR.reset + " " + SGR.bold + "Ask" + SGR.reset + "  "
+                + SGR.reverse + " Worktrees " + SGR.reset + "   "
+                + "Phone checks    Submit",
+            "",
+            bar + "Should Claude remove the two leftover worktrees?",
+            bar,
+            bar + "Both branches are merged and live:",
+            bar + "- audit-fixes: PR #781",
+            bar + "- sign-in-proof: PR #780",
+            SGR.reset + SGR.claudeAccent + "❯ " + SGR.claudeInactive + "1. " + SGR.claudeAccent + "Remove audit-fixes only (Recommended)" + SGR.reset,
+            SGR.reset + "     " + SGR.claudeInactive + "Leaves sign-in-proof alone." + SGR.reset,
+            SGR.reset + "  " + SGR.claudeInactive + "2. " + SGR.reset + "Remove both",
+            SGR.reset + "     " + SGR.claudeInactive + "Moves sign-in-proof to Trash." + SGR.reset,
+            SGR.reset + "  " + SGR.claudeInactive + "3. " + SGR.reset + "Keep both",
+            SGR.reset + "     " + SGR.claudeInactive + "Changes nothing." + SGR.reset,
+            SGR.reset + "  " + SGR.claudeInactive + "4. " + SGR.claudeInactive + "Type something else" + SGR.reset,
+            "",
+            SGR.reset + " " + SGR.claudeInactive + "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel" + SGR.reset,
+        ]
+        let dialog = try #require(ClaudeDialogParser.parse(ScreenFixture.synthetic(rows)).dialog)
+        #expect(dialog.kind == .claudeQuestion)
+        #expect(dialog.subject.questionHeaders == ["Worktrees", "Phone checks"])
+        #expect(dialog.progress == "Worktrees")
+        #expect(dialog.title == "Should Claude remove the two leftover worktrees?")
+        #expect(dialog.body.contains(where: { $0.contains("audit-fixes") }))
+        #expect(dialog.options.count == 4)
+        #expect(dialog.options.map(\.role) == [.answer, .answer, .answer, .otherText])
+        #expect(dialog.terminalChoices.contains(where: { $0.choice == .tab("Worktrees") }))
+        #expect(dialog.terminalChoices.contains(where: { $0.choice == .tab("Phone checks") }))
+        #expect(dialog.terminalChoices.contains(where: { $0.choice == .tab("Submit") }))
+    }
+
+    @Test func answeredMultiTabAskHeaderStripsCheckmarksAndReviewKeepsSummary() throws {
+        let width = 88
+        let rule = SGR.reset + SGR.claudeAccent + String(repeating: "─", count: width) + SGR.reset
+        let bar = SGR.reset + " " + SGR.dim + "│" + SGR.reset + " "
+        let tab2Rows = [
+            rule,
+            SGR.reset + " " + SGR.bold + "Ask" + SGR.reset + "  "
+                + "Worktrees ✓   "
+                + SGR.reverse + " Phone checks ✓ " + SGR.reset + "   Submit",
+            "",
+            bar + "When will Sam run the three checks?",
+            SGR.reset + "  " + SGR.claudeInactive + "1. " + SGR.reset + "Sam runs them later",
+            SGR.reset + SGR.claudeAccent + "❯ " + SGR.claudeInactive + "2. " + SGR.claudeAccent + "Sam runs them now ✓" + SGR.reset,
+            SGR.reset + "  " + SGR.claudeInactive + "3. " + SGR.claudeInactive + "Type something else" + SGR.reset,
+            "",
+            SGR.reset + " " + SGR.claudeInactive + "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel" + SGR.reset,
+        ]
+        let tab2 = try #require(ClaudeDialogParser.parse(ScreenFixture.synthetic(tab2Rows)).dialog)
+        #expect(tab2.subject.questionHeaders == ["Worktrees", "Phone checks"])
+        #expect(tab2.progress == "Phone checks")
+
+        let reviewRows = [
+            rule,
+            SGR.reset + " " + SGR.bold + "Ask" + SGR.reset + "  "
+                + "Worktrees ✓   Phone checks ✓   "
+                + SGR.reverse + " Submit " + SGR.reset,
+            "",
+            bar + "● Should Claude remove the two leftover worktrees?",
+            bar + "  → Remove audit-fixes only",
+            bar + "● When will Sam run the three checks?",
+            bar + "  → Sam runs them now",
+            SGR.reset + SGR.claudeAccent + "❯ " + SGR.claudeInactive + "1. " + SGR.claudeAccent + "Submit answers" + SGR.reset,
+            SGR.reset + "  " + SGR.claudeInactive + "2. " + SGR.reset + "Cancel",
+            "",
+            SGR.reset + " " + SGR.claudeInactive + "↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel" + SGR.reset,
+        ]
+        let review = try #require(ClaudeDialogParser.parse(ScreenFixture.synthetic(reviewRows)).dialog)
+        #expect(review.kind == .claudeQuestionReview)
+        #expect(review.subject.reviewAnswers.count == 2)
+        #expect(review.subject.reviewAnswers[0].answer == "Remove audit-fixes only")
+        #expect(review.subject.reviewAnswers[1].answer == "Sam runs them now")
+    }
 }
 
 /// Synthetic Claude dialogs in the dark theme's colors, laid out like the

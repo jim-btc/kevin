@@ -36,7 +36,6 @@ struct CoordinatorChatView<TabMenu: View>: View {
     @State private var attachmentError: String?
     @State private var isShowingSettings = false
     @State private var isShowingHandOffSheet = false
-    @State private var isShowingDriveMode = false
     @State private var hasAppliedInitialDriveMode = false
     @State private var pendingOpenAgent: (id: ConsoleAgent.ID, surface: AgentDetailSurface?)?
     @State private var timelineAdapter = CoordinatorTimelineAdapter()
@@ -139,6 +138,16 @@ struct CoordinatorChatView<TabMenu: View>: View {
                         ToolbarItem(placement: .topBarLeading) {
                             tabMenu()
                         }
+                    } else {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                clearChat(store: store)
+                            } label: {
+                                Label("New Conversation", systemImage: "square.and.pencil")
+                            }
+                            .disabled(store.messages.isEmpty && controller.proactiveCards.isEmpty)
+                            .accessibilityIdentifier("coordinator.clearButton")
+                        }
                     }
                 } else {
                     ToolbarItem(placement: .cancellationAction) {
@@ -148,8 +157,8 @@ struct CoordinatorChatView<TabMenu: View>: View {
                 ToolbarItem(placement: .principal) {
                     navigationStatusHeader(store: store)
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if isEmbeddedInTab {
+                if isEmbeddedInTab && showsTabMenu {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             clearChat(store: store)
                         } label: {
@@ -158,7 +167,8 @@ struct CoordinatorChatView<TabMenu: View>: View {
                         .disabled(store.messages.isEmpty && controller.proactiveCards.isEmpty)
                         .accessibilityIdentifier("coordinator.clearButton")
                     }
-
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         Task { await store.setVoiceRepliesEnabled(!store.isVoiceRepliesEnabled) }
                     } label: {
@@ -169,14 +179,16 @@ struct CoordinatorChatView<TabMenu: View>: View {
                         )
                     }
                     .accessibilityIdentifier("coordinator.voiceRepliesToggle")
-
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        isShowingDriveMode = true
+                        controller.isDriveModeRequested = true
                     } label: {
                         Label("Drive Mode", systemImage: "car.fill")
                     }
                     .accessibilityIdentifier("coordinator.driveMode")
-
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if let linked = controller.linkedHostSession {
                             Button {
@@ -219,9 +231,9 @@ struct CoordinatorChatView<TabMenu: View>: View {
         .onAppear {
             controller.isCoordinatorPresented = true
             controller.onFocusAgent = { agentID, surface in
-                if isShowingDriveMode {
+                if controller.isDriveModeRequested {
                     pendingOpenAgent = (agentID, surface)
-                    isShowingDriveMode = false
+                    controller.isDriveModeRequested = false
                 } else {
                     if !isEmbeddedInTab { dismiss() }
                     onOpenAgent(agentID, surface)
@@ -233,7 +245,7 @@ struct CoordinatorChatView<TabMenu: View>: View {
             Task { await store.syncFromHostSessionIfNeeded() }
             if initialDriveMode, !hasAppliedInitialDriveMode {
                 hasAppliedInitialDriveMode = true
-                isShowingDriveMode = true
+                controller.isDriveModeRequested = true
             }
         }
         .onDisappear {
@@ -241,7 +253,7 @@ struct CoordinatorChatView<TabMenu: View>: View {
         }
         .onChange(of: controller.settings.isEnabled) { _, enabled in
             if !enabled {
-                isShowingDriveMode = false
+                controller.isDriveModeRequested = false
                 if !isEmbeddedInTab { dismiss() }
             }
         }
@@ -274,18 +286,23 @@ struct CoordinatorChatView<TabMenu: View>: View {
                     onOpenAgent(agentID, .chat)
                 })
         }
-        .fullScreenCover(isPresented: $isShowingDriveMode, onDismiss: {
-            if let pending = pendingOpenAgent {
-                pendingOpenAgent = nil
-                if !isEmbeddedInTab { dismiss() }
-                onOpenAgent(pending.id, pending.surface)
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { controller.isDriveModeRequested },
+                set: { controller.isDriveModeRequested = $0 }),
+            onDismiss: {
+                if let pending = pendingOpenAgent {
+                    pendingOpenAgent = nil
+                    if !isEmbeddedInTab { dismiss() }
+                    onOpenAgent(pending.id, pending.surface)
+                }
             }
-        }) {
+        ) {
             CoordinatorDriveModeView(
                 controller: controller,
                 scope: agentScope,
                 onClearScope: { scopedAgentID = nil },
-                onExit: { isShowingDriveMode = false })
+                onExit: { controller.isDriveModeRequested = false })
         }
         .photosPicker(
             isPresented: $isShowingPhotoPicker,
@@ -343,7 +360,6 @@ struct CoordinatorChatView<TabMenu: View>: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .layoutPriority(1)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(controller.settings.displayName), \(subtitle)")
@@ -464,7 +480,7 @@ struct CoordinatorChatView<TabMenu: View>: View {
                 onShowPhotoPicker: { isShowingPhotoPicker = true },
                 onPasteImage: { pasteClipboardImage() },
                 onShowFileImporter: { isShowingFileImporter = true },
-                onShowDriveMode: { isShowingDriveMode = true },
+                onShowDriveMode: { controller.isDriveModeRequested = true },
                 onClearChat: { clearChat(store: store) },
                 onSubmit: { text in submitDraft(text, store: store) })
         }
@@ -1648,29 +1664,90 @@ struct KevAvatarView: View {
 }
 
 /// Leading-edge swipe strip for compact screens so swiping from the left edge
-/// inside Kev opens the Agents list just like a regular Agent conversation.
+/// inside Kev interactively previews and opens the Agents list.
 private struct CoordinatorEdgeSwipeToAgents: View {
     let onOpenAgentsList: @MainActor () -> Void
-    private static let hitWidth: CGFloat = 24
-    private static let minimumTranslation: CGFloat = 60
+    private static let hitWidth: CGFloat = 32
+    private static let edgeStartLimit: CGFloat = 44
+    private static let commitDistance: CGFloat = 72
+    private static let commitFlick: CGFloat = 120
+
+    @State private var dragWidth: CGFloat = 0
+    @State private var thresholdCrossed = false
+
+    private var progress: CGFloat {
+        min(max(dragWidth / Self.commitDistance, 0), 1)
+    }
 
     var body: some View {
-        Color.clear
-            .frame(width: Self.hitWidth)
-            .frame(maxHeight: .infinity)
-            .contentShape(.rect)
-            .gesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                    .onEnded { value in
-                        let horizontal = value.translation.width
-                        guard value.startLocation.x <= Self.hitWidth + 8,
-                            horizontal >= Self.minimumTranslation,
-                            abs(value.translation.height) <= horizontal * 0.75
-                        else { return }
-                        onOpenAgentsList()
+        ZStack(alignment: .leading) {
+            Color.clear
+                .frame(width: Self.hitWidth)
+                .frame(maxHeight: .infinity)
+                .contentShape(.rect)
+                .gesture(
+                    DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                        .onChanged { value in
+                            guard value.startLocation.x <= Self.edgeStartLimit else { return }
+                            let horizontal = value.translation.width
+                            guard horizontal > 0, horizontal >= abs(value.translation.height) * 0.9 else { return }
+                            dragWidth = horizontal
+                            let crossed = horizontal >= Self.commitDistance
+                            if crossed != thresholdCrossed {
+                                thresholdCrossed = crossed
+                                if crossed {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                            }
+                        }
+                        .onEnded { value in
+                            let horizontal = value.translation.width
+                            let isValidEdgeDrag = value.startLocation.x <= Self.edgeStartLimit
+                                && horizontal >= 0
+                                && abs(value.translation.height) <= max(60, horizontal * 0.85)
+                            let shouldCommit = isValidEdgeDrag && (
+                                horizontal >= Self.commitDistance
+                                    || (horizontal >= 32 && value.predictedEndTranslation.width >= Self.commitFlick)
+                            )
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                dragWidth = 0
+                                thresholdCrossed = false
+                            }
+                            if shouldCommit {
+                                onOpenAgentsList()
+                            }
+                        }
+                )
+
+            if dragWidth > 8 {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 13, weight: .bold))
+                    if dragWidth >= 36 {
+                        Text("Agents")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
-            )
-            .accessibilityHidden(true)
+                }
+                .foregroundStyle(thresholdCrossed ? Color.black : Color.white)
+                .padding(.horizontal, dragWidth >= 36 ? 12 : 10)
+                .padding(.vertical, 8)
+                .background(
+                    Capsule()
+                        .fill(thresholdCrossed ? Color.white : Color.white.opacity(0.22))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)
+                )
+                .scaleEffect(0.88 + 0.12 * progress)
+                .offset(x: min(dragWidth * 0.35, 34))
+                .opacity(Double(min(progress * 1.4, 1)))
+                .allowsHitTesting(false)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 

@@ -355,27 +355,103 @@ private struct QuestionTabs {
     /// The highlighted tab's label.
     var active: String?
 
+    init(headers: [String], active: String?) {
+        self.headers = headers
+        self.active = active
+    }
+
     init?(row: ScreenRow) {
         let glyphs: Set<Character> = ["☐", "☒", "✔"]
-        guard row.text.contains(where: glyphs.contains) else { return nil }
-        var tabs: [(label: String, glyph: Character, isActive: Bool)] = []
-        for run in row.runs {
-            let highlighted = run.style.background != nil || run.style.isReverse
-            for character in run.text {
-                if glyphs.contains(character) {
-                    tabs.append(("", character, highlighted))
-                } else if character == "←" || character == "→" {
-                    continue
-                } else if let last = tabs.indices.last {
-                    tabs[last].label.append(character)
-                    if highlighted, !ScreenRow.isBlank(character) { tabs[last].isActive = true }
+        if row.text.contains(where: glyphs.contains) {
+            var tabs: [(label: String, glyph: Character, isActive: Bool)] = []
+            for run in row.runs {
+                let highlighted = run.style.background != nil || run.style.isReverse
+                for character in run.text {
+                    if glyphs.contains(character) {
+                        tabs.append(("", character, highlighted))
+                    } else if character == "←" || character == "→" {
+                        continue
+                    } else if let last = tabs.indices.last {
+                        tabs[last].label.append(character)
+                        if highlighted, !ScreenRow.isBlank(character) { tabs[last].isActive = true }
+                    }
                 }
             }
+            let cleaned = tabs.map { (label: $0.label.trimmingCharacters(in: .whitespaces), glyph: $0.glyph, isActive: $0.isActive) }
+            guard !cleaned.isEmpty, cleaned.allSatisfy({ !$0.label.isEmpty }) else { return nil }
+            headers = cleaned.filter { !($0.glyph == "✔" && $0.label == "Submit") }.map(\.label)
+            active = cleaned.first(where: \.isActive)?.label ?? (cleaned.count == 1 ? cleaned.first?.label : nil)
+            return
         }
-        let cleaned = tabs.map { (label: $0.label.trimmingCharacters(in: .whitespaces), glyph: $0.glyph, isActive: $0.isActive) }
-        guard !cleaned.isEmpty, cleaned.allSatisfy({ !$0.label.isEmpty }) else { return nil }
-        headers = cleaned.filter { !($0.glyph == "✔" && $0.label == "Submit") }.map(\.label)
-        active = cleaned.first(where: \.isActive)?.label ?? (cleaned.count == 1 ? cleaned.first?.label : nil)
+
+        // Claude Code 2.1.34x multi-tab Ask header without checkbox glyphs:
+        // `Ask  [Worktrees]   Phone checks    Submit`
+        guard let askTabs = Self.parseAskTabs(row: row) else { return nil }
+        headers = askTabs.headers
+        active = askTabs.active
+    }
+
+    private static func parseAskTabs(row: ScreenRow) -> (headers: [String], active: String?)? {
+        let raw = ScreenRow.normalizedSpaces(row.text)
+        guard let start = raw.firstIndex(where: { !ScreenRow.isBlank($0) }) else { return nil }
+        let afterStart = raw[start...]
+        guard afterStart.hasPrefix("Ask"),
+              afterStart.count > 3,
+              !afterStart.hasPrefix("Ask · ")
+        else { return nil }
+        let afterAsk = afterStart.dropFirst(3)
+        guard let firstChar = afterAsk.first, ScreenRow.isBlank(firstChar) else { return nil }
+
+        // Split remaining text into tab segments separated by 2+ spaces.
+        var segments: [(label: String, isActive: Bool)] = []
+        var current = ""
+        var currentActive = false
+        var spaceRun = 0
+        var column = TerminalCellWidth.width(of: raw[..<afterAsk.startIndex])
+
+        func flush() {
+            let trimmed = current
+                .trimmingCharacters(in: .whitespaces)
+                .replacingOccurrences(of: #"\s*[✓✔]$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                segments.append((trimmed, currentActive))
+            }
+            current = ""
+            currentActive = false
+        }
+
+        for char in afterAsk {
+            let charWidth = TerminalCellWidth.width(of: String(char))
+            if char == "←" || char == "→" {
+                flush()
+                spaceRun = 0
+                column += charWidth
+                continue
+            }
+            if ScreenRow.isBlank(char) {
+                spaceRun += 1
+                if spaceRun >= 2 {
+                    flush()
+                } else if !current.isEmpty {
+                    current.append(" ")
+                }
+            } else {
+                spaceRun = 0
+                current.append(char)
+                if let style = row.run(at: column)?.style, style.background != nil || style.isReverse {
+                    currentActive = true
+                }
+            }
+            column += charWidth
+        }
+        flush()
+
+        guard segments.count >= 2 else { return nil }
+        let cleanedHeaders = segments.filter { $0.label != "Submit" }.map(\.label)
+        guard !cleanedHeaders.isEmpty else { return nil }
+        let activeLabel = segments.first(where: \.isActive)?.label
+        return (cleanedHeaders, activeLabel)
     }
 }
 
@@ -391,6 +467,7 @@ private struct ClaudeDialogReader {
     private static let permissionTitles: [String: BlockedDialogKind] = [
         "Bash command": .claudeBash, "Edit file": .claudeFileEdit, "Create file": .claudeFileCreate,
         "Read file": .claudeFileRead, "Fetch": .claudeFetch,
+        "Network request outside of sandbox": .claudeFetch,
     ]
     private static let planQuestionPrefix = "Claude has written up a plan"
 
@@ -411,7 +488,7 @@ private struct ClaudeDialogReader {
         if let tabs = QuestionTabs(row: header) {
             let result = readQuestion(top: top, titleStart: headerRow + 1, tabs: tabs, firstOption: firstRow)
             guard case .dialog(var dialog) = result else { return result }
-            if tabs.headers.count > 1 || header.text.contains("✔") {
+            if tabs.headers.count > 1 || header.text.contains("✔") || header.text.contains("Submit") {
                 dialog.terminalChoices += (tabs.headers + ["Submit"]).compactMap {
                     TerminalDialogSpan.label($0, on: header, choice: .tab($0))
                 }
@@ -422,6 +499,20 @@ private struct ClaudeDialogReader {
             return readPlan(lowerRule: top, questionRow: headerRow, firstOption: firstRow)
         }
         let title = Self.title(of: header)
+        if title.text == "Ask", let topic = title.suffix?.trimmingCharacters(in: .whitespaces), !topic.isEmpty {
+            return readQuestion(
+                top: top, titleStart: headerRow + 1, tabs: QuestionTabs(headers: [topic], active: topic),
+                firstOption: firstRow)
+        }
+        let headerTrimmed = header.trimmedText
+        if headerTrimmed.hasPrefix("Ask · ") {
+            let topic = headerTrimmed.dropFirst("Ask · ".count).trimmingCharacters(in: .whitespaces)
+            if !topic.isEmpty {
+                return readQuestion(
+                    top: top, titleStart: headerRow + 1, tabs: QuestionTabs(headers: [topic], active: topic),
+                    firstOption: firstRow)
+            }
+        }
         guard let kind = Self.permissionTitles[title.text] else {
             guard !title.text.isEmpty else { return unrecognized(from: top, String(localized: "The dialog's title could not be read.")) }
             return unrecognized(from: top, String(localized: "Kevin does not know the dialog \u{201C}\(title.text)\u{201D}."))
@@ -480,12 +571,15 @@ private struct ClaudeDialogReader {
             subject.host = description.components(separatedBy: " from ").last.map {
                 $0.trimmingCharacters(in: .whitespaces)
             }
-            for entry in labeledEntries(sections.content, labels: ["url:", "prompt:"]) {
+            for entry in labeledEntries(sections.content, labels: ["url:", "prompt:", "host:"]) {
                 body.append(entry)
-                if entry.hasPrefix("url:") {
+                let lowered = entry.lowercased()
+                if lowered.hasPrefix("url:") {
                     subject.url = entry.dropFirst(4).trimmingCharacters(in: .whitespaces)
-                } else if entry.hasPrefix("prompt:") {
+                } else if lowered.hasPrefix("prompt:") {
                     subject.prompt = entry.dropFirst(7).trimmingCharacters(in: .whitespaces)
+                } else if lowered.hasPrefix("host:") {
+                    subject.host = entry.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 }
             }
         case .claudeFileRead:
@@ -583,7 +677,9 @@ private struct ClaudeDialogReader {
     private func readQuestion(
         top: Int, titleStart: Int, tabs: QuestionTabs?, firstOption: Int, clippedAt: Int? = nil
     ) -> DialogParseResult {
-        let titleRows = (titleStart..<firstOption).drop { rows[$0].isBlank }.prefix { !rows[$0].isBlank }
+        let titleRows = (titleStart..<firstOption)
+            .drop { withoutQuoteBar(rows[$0]).isBlank }
+            .prefix { !withoutQuoteBar(rows[$0]).isBlank }
         // Claude Code 2.1.330 draws a question that wraps with a quote bar.
         let title = joinRows(titleRows.map { withoutQuoteBar(rows[$0]) })
         let isReview = title == ClaudeDialogParser.reviewPage || tabs?.active == "Submit"
@@ -627,8 +723,11 @@ private struct ClaudeDialogReader {
                         ordinal: index + 1, number: draft.number, label: draft.label, role: role,
                         isFocused: draft.isFocused))
             }
-            let bodyRows = (titleRows.last.map { $0 + 1 } ?? titleStart)..<firstOption
-            let body = bodyRows.map { rows[$0].trimmedText }.filter { !$0.isEmpty }
+            let reviewStart = title == ClaudeDialogParser.reviewPage
+                ? (titleRows.last.map { $0 + 1 } ?? titleStart)
+                : titleStart
+            let bodyRows = reviewStart..<firstOption
+            let body = bodyRows.map { withoutQuoteBar(rows[$0]).trimmedText }.filter { !$0.isEmpty }
             subject.reviewAnswers = reviewAnswers(in: bodyRows)
             // Claude's own title, which the planner's page check expects;
             // the card names the page in the user's language.
@@ -676,8 +775,12 @@ private struct ClaudeDialogReader {
             return unrecognized(from: top, String(localized: "The question has no answers Kevin can read."), scan: scan)
         }
         subject.question = title
+        let bodyStart = titleRows.last.map { $0 + 1 } ?? titleStart
+        let questionBody: [String] = bodyStart < firstOption
+            ? paragraphs(in: bodyStart..<firstOption, unquoting: true)
+            : []
         return dialog(
-            kind: .claudeQuestion, title: title, sourceSuffix: nil, positionLabel: nil, body: [],
+            kind: .claudeQuestion, title: title, sourceSuffix: nil, positionLabel: nil, body: questionBody,
             progress: tabs?.active, options: options, top: top, scan: scan, subject: subject)
     }
 
@@ -1248,9 +1351,10 @@ private struct ClaudeDialogReader {
         // The text a further row may continue, with its marker's indent.
         var open: (isAnswer: Bool, indent: Int)?
         for index in range {
-            let text = rows[index].trimmedText
-            let indent = rows[index].indent ?? 0
-            if text.hasPrefix("●") {
+            let unquoted = withoutQuoteBar(rows[index])
+            let text = unquoted.trimmedText
+            let indent = unquoted.indent ?? 0
+            if text.hasPrefix("●") || text.hasPrefix("•") {
                 answers.append(.init(question: text.dropFirst().trimmingCharacters(in: .whitespaces), answer: ""))
                 open = (false, indent)
             } else if text.hasPrefix("→"), let last = answers.indices.last {
@@ -1274,7 +1378,8 @@ private struct ClaudeDialogReader {
         var entries: [(text: String, row: ScreenRow)] = []
         for row in content where !row.isBlank {
             let text = row.trimmedText
-            if labels.contains(where: text.hasPrefix) || entries.isEmpty {
+            let lowered = text.lowercased()
+            if labels.contains(where: lowered.hasPrefix) || entries.isEmpty {
                 entries.append((text, row))
             } else if let last = entries.indices.last {
                 entries[last].text = join(entries[last].text, text, after: entries[last].row, boxColumn: row.indent ?? 0)

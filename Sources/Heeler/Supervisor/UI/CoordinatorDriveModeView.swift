@@ -1,11 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// Fullscreen Live Voice / Drive Mode inspired by Claude and ChatGPT live
-/// voice interfaces: a lightweight GPU Canvas orb isolated from transcript
-/// updates (no per-frame Markdown re-parsing), speech-following word-highlighted
-/// live transcript, hands-free voice barge-in, quick speech settings, and
-/// foreground-only idle timer management.
+/// Fullscreen Live Voice / Drive Mode inspired by Gemini Live:
+/// pure OLED black canvas, clean bubble-free transcript & speech-following
+/// karaoke highlighting, a floating italic live user caption pill, and a
+/// compact glowing control capsule isolated from 30Hz audio meter ticks.
 struct CoordinatorDriveModeView: View {
     let controller: CoordinatorController
     var scope: CoordinatorAgentScope? = nil
@@ -17,74 +16,147 @@ struct CoordinatorDriveModeView: View {
     @State private var isShowingSpeechSettings = false
     @State private var isShowingCarousel = true
     @State private var activeCardAccent: Color? = nil
+    @State private var focusedAgentID: ConsoleAgent.ID? = nil
+    @State private var userPausedAutoCycle = false
+    @State private var exitDragOffset: CGSize = .zero
+    @State private var exitDragAxis: ExitDragAxis? = nil
+    @State private var exitThresholdCrossed = false
+    @State private var isDismissingBySwipe = false
+
+    private enum ExitDragAxis {
+        case horizontal
+        case vertical
+    }
+
+    private static let swipeEdgeWidth: CGFloat = 44
+    private static let swipeTopZoneHeight: CGFloat = 140
+    private static let swipeCommitDistance: CGFloat = 72
+    private static let swipeCommitFlick: CGFloat = 120
 
     var body: some View {
         let store = controller.store
-        ZStack {
-            CoordinatorDriveModeAmbientCanvas(
-                voiceState: store.voiceState,
-                activeCardAccent: activeCardAccent,
-                inputLevel: store.inputAudioLevel,
-                outputLevel: store.outputAudioLevel,
-                reduceMotion: reduceMotion
-            )
-            .ignoresSafeArea()
+        let exitProgress = currentExitProgress
+        GeometryReader { geo in
+            let isWide = geo.size.width > geo.size.height && geo.size.width >= 560
+            ZStack {
+                Color.black
+                    .ignoresSafeArea()
+                    .opacity(Double(max(0.55, 1.0 - exitProgress * 0.35)))
 
-            VStack(spacing: 12) {
-                topStrip(store: store)
-
-                if let scope {
-                    CoordinatorAgentScopeChip(scope: scope, onClear: onClearScope)
-                        .environment(\.colorScheme, .dark)
-                }
-
-                CoordinatorDriveModeOrbSection(
-                    store: store,
-                    activeCardAccent: activeCardAccent,
-                    reduceMotion: reduceMotion,
-                    hasCompactCarousel: isShowingCarousel && !controller.carouselAgents.isEmpty,
-                    onTapOrb: { Task { await handleOrbTap(store: store) } }
-                )
-                .padding(.top, 2)
-
-                if isShowingCarousel && !controller.carouselAgents.isEmpty {
-                    CoordinatorDriveModeSessionCarousel(
-                        controller: controller,
-                        store: store,
-                        reduceMotion: reduceMotion,
-                        initialFocusID: scope?.id,
-                        onOpenAgent: { agentID in
-                            Task { await store.stopHandsFreeAndSilence() }
-                            controller.focusAgent(agentID, surface: nil)
-                        },
-                        onActiveAccentChanged: { accent in
-                            if activeCardAccent != accent {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                                    activeCardAccent = accent
-                                }
-                            }
+                Group {
+                    if isWide {
+                        HStack(alignment: .center, spacing: 14) {
+                            mainColumn(store: store, includeTopControls: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            trailingRail
                         }
-                    )
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 12)
+                    } else {
+                        mainColumn(store: store, includeTopControls: true)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 12)
+                    }
                 }
+                .offset(
+                    x: exitDragAxis == .horizontal ? max(0, exitDragOffset.width * 0.55) : 0,
+                    y: exitDragAxis == .vertical ? max(0, exitDragOffset.height * 0.55) : 0)
+                .scaleEffect(exitDragAxis == .vertical ? 1.0 - exitProgress * 0.05 : 1.0)
+                .opacity(Double(1.0 - exitProgress * 0.22))
 
-                CoordinatorDriveModeTranscriptView(
-                    store: store,
-                    accentColor: Self.orbAccentColor(for: store.voiceState),
-                    reduceMotion: reduceMotion
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if let pending = store.pendingAction {
-                    pendingBanner(pending, store: store)
+                if exitDragAxis == .horizontal, exitDragOffset.width > 8 {
+                    HStack {
+                        swipeExitIndicator(
+                            systemImage: "chevron.left",
+                            progress: exitProgress,
+                            ready: exitThresholdCrossed)
+                            .padding(.leading, 10 + min(exitDragOffset.width * 0.25, 28))
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                } else if exitDragAxis == .vertical, exitDragOffset.height > 8 {
+                    VStack {
+                        swipeExitIndicator(
+                            systemImage: "chevron.down",
+                            progress: exitProgress,
+                            ready: exitThresholdCrossed)
+                            .padding(.top, 12 + min(exitDragOffset.height * 0.22, 24))
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
-
-                bottomControls(store: store)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 16)
         }
         .preferredColorScheme(.dark)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                .onChanged { value in
+                    guard !isDismissingBySwipe else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if exitDragAxis == nil {
+                        if value.startLocation.x < Self.swipeEdgeWidth,
+                            dx > 8,
+                            dx > abs(dy) * 1.15
+                        {
+                            exitDragAxis = .horizontal
+                        } else if value.startLocation.y < Self.swipeTopZoneHeight,
+                            dy > 8,
+                            dy > abs(dx) * 1.15
+                        {
+                            exitDragAxis = .vertical
+                        } else {
+                            return
+                        }
+                    }
+                    switch exitDragAxis {
+                    case .horizontal:
+                        exitDragOffset = CGSize(width: max(0, dx), height: 0)
+                    case .vertical:
+                        exitDragOffset = CGSize(width: 0, height: max(0, dy))
+                    case nil:
+                        return
+                    }
+                    let crossed = currentExitProgress >= 1.0
+                    if crossed != exitThresholdCrossed {
+                        exitThresholdCrossed = crossed
+                        if crossed {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard let axis = exitDragAxis, !isDismissingBySwipe else { return }
+                    let shouldExit: Bool
+                    switch axis {
+                    case .horizontal:
+                        shouldExit = value.translation.width >= Self.swipeCommitDistance
+                            || (value.translation.width >= 32
+                                && value.predictedEndTranslation.width >= Self.swipeCommitFlick)
+                    case .vertical:
+                        shouldExit = value.translation.height >= Self.swipeCommitDistance
+                            || (value.translation.height >= 32
+                                && value.predictedEndTranslation.height >= Self.swipeCommitFlick)
+                    }
+                    if shouldExit {
+                        isDismissingBySwipe = true
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            exitDragOffset = axis == .horizontal
+                                ? CGSize(width: 260, height: 0)
+                                : CGSize(width: 0, height: 220)
+                        }
+                        onExit()
+                    } else {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
+                            exitDragOffset = .zero
+                            exitDragAxis = nil
+                            exitThresholdCrossed = false
+                        }
+                    }
+                }
+        )
         .onAppear {
             controller.driveModeDidAppear()
             controller.store.prewarmTTS()
@@ -127,6 +199,217 @@ struct CoordinatorDriveModeView: View {
                 controller: controller)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Swipe Exit Helpers
+
+    private var currentExitProgress: CGFloat {
+        let distance: CGFloat
+        switch exitDragAxis {
+        case .horizontal:
+            distance = exitDragOffset.width
+        case .vertical:
+            distance = exitDragOffset.height
+        case nil:
+            distance = 0
+        }
+        return min(max(distance / Self.swipeCommitDistance, 0), 1)
+    }
+
+    private func swipeExitIndicator(systemImage: String, progress: CGFloat, ready: Bool) -> some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(ready ? Color.black : Color.white)
+            .frame(width: 34, height: 34)
+            .background(
+                Circle()
+                    .fill(ready ? Color.white : Color.white.opacity(0.22))
+            )
+            .overlay(
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.5)
+            )
+            .scaleEffect(0.85 + 0.15 * progress)
+            .opacity(Double(min(progress * 1.4, 1)))
+    }
+
+    // MARK: - Main Layout
+
+    private func hasLongInputText(store: CoordinatorStore) -> Bool {
+        let liveLen = store.liveCaption.trimmingCharacters(in: .whitespacesAndNewlines).count
+        if liveLen >= 40 { return true }
+        if store.voiceState == .thinking || store.voiceState == .executingTools || store.voiceState == .transcribing,
+            let lastUserLen = store.messages.last(where: { $0.role == .user })?.text.count,
+            lastUserLen >= 80
+        {
+            return true
+        }
+        return false
+    }
+
+    private func mainColumn(store: CoordinatorStore, includeTopControls: Bool) -> some View {
+        let hideCards = hasLongInputText(store: store) || store.pendingAction != nil
+        return VStack(spacing: 12) {
+            if includeTopControls {
+                topStrip(store: store)
+            } else {
+                compactStatusHeader
+            }
+
+            if let scope {
+                CoordinatorAgentScopeChip(scope: scope, onClear: onClearScope)
+                    .environment(\.colorScheme, .dark)
+            }
+
+            if !hideCards && isShowingCarousel && !controller.carouselAgents.isEmpty {
+                if scope == nil && store.voiceState != .speaking && store.activeSpokenSegmentIndex == nil {
+                    CoordinatorDriveModeRecapCard(
+                        controller: controller,
+                        store: store,
+                        focusedAgentID: focusedAgentID,
+                        reduceMotion: reduceMotion,
+                        onSelectAgent: { agentID in
+                            userPausedAutoCycle = true
+                            controller.store.issueCarouselCommand(.focusAgent(agentID))
+                        },
+                        onBriefMe: {
+                            userPausedAutoCycle = true
+                            Task {
+                                await store.sendUserText(
+                                    "Give me a quick recap of my active sessions",
+                                    fromVoice: false)
+                            }
+                        }
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                CoordinatorDriveModeSessionCarousel(
+                    controller: controller,
+                    store: store,
+                    reduceMotion: reduceMotion,
+                    initialFocusID: scope?.id,
+                    autoCycleEnabled: scope == nil
+                        && !userPausedAutoCycle
+                        && (store.voiceState == .idle || store.voiceState == .listening),
+                    onUserInteracted: {
+                        userPausedAutoCycle = true
+                    },
+                    onOpenAgent: { agentID in
+                        userPausedAutoCycle = true
+                        Task { await store.stopHandsFreeAndSilence() }
+                        controller.focusAgent(agentID, surface: nil)
+                    },
+                    onActiveAgentChanged: { agentID, accent in
+                        if focusedAgentID != agentID {
+                            focusedAgentID = agentID
+                        }
+                        if activeCardAccent != accent {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
+                                activeCardAccent = accent
+                            }
+                        }
+                    }
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            CoordinatorDriveModeTranscriptView(
+                store: store,
+                accentColor: Self.orbAccentColor(for: store.voiceState),
+                reduceMotion: reduceMotion
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let pending = store.pendingAction {
+                pendingBanner(pending, store: store)
+            }
+
+            CoordinatorDriveModeLiveCaptionPill(store: store, reduceMotion: reduceMotion)
+                .layoutPriority(2)
+
+            bottomControls(store: store)
+                .layoutPriority(3)
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: hideCards)
+    }
+
+    private var compactStatusHeader: some View {
+        HStack(spacing: 8) {
+            Text(controller.settings.displayName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            if controller.attentionCount > 0 {
+                Text("\(controller.attentionCount) blocked")
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(.orange, in: Capsule())
+                    .foregroundStyle(.black)
+            }
+            if controller.workingCount > 0 {
+                Text("\(controller.workingCount) working")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(.white.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+            Spacer()
+        }
+        .frame(maxWidth: 580)
+    }
+
+    private var trailingRail: some View {
+        VStack(spacing: 12) {
+            Spacer(minLength: 0)
+
+            VStack(spacing: 6) {
+                if !controller.carouselAgents.isEmpty {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                            isShowingCarousel.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isShowingCarousel ? "rectangle.stack.fill" : "rectangle.stack")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .foregroundStyle(isShowingCarousel ? .white : .white.opacity(0.75))
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("Session Cards")
+                    .accessibilityIdentifier("coordinator.driveMode.carouselToggle")
+                }
+
+                Button {
+                    isShowingSpeechSettings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("Speech Settings")
+                .accessibilityIdentifier("coordinator.driveMode.speechSettings")
+
+                Button(action: onExit) {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("Exit Drive Mode")
+                .accessibilityIdentifier("coordinator.driveMode.exit")
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 4)
+            .background(Color.white.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+
+            Spacer(minLength: 0)
         }
     }
 
@@ -279,76 +562,13 @@ struct CoordinatorDriveModeView: View {
     // MARK: - Bottom Voice Controls
 
     private func bottomControls(store: CoordinatorStore) -> some View {
-        let isMicLive = store.isHandsFreeActive || store.voiceState == .listening
-        return HStack(spacing: 20) {
-            Button {
-                Task {
-                    if isMicLive {
-                        await store.stopHandsFree()
-                    } else {
-                        await store.startHandsFree()
-                    }
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: isMicLive ? "mic.fill" : "mic.slash.fill")
-                        .font(.headline)
-                    Text(isMicLive ? "Mute" : "Unmute")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .frame(maxWidth: .infinity, minHeight: 54)
-                .background(
-                    isMicLive ? Color.white.opacity(0.14) : Color.orange.opacity(0.28),
-                    in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            isMicLive ? Color.white.opacity(0.22) : Color.orange.opacity(0.65),
-                            lineWidth: 1))
-                .foregroundStyle(.white)
-            }
-            .accessibilityLabel(isMicLive ? "Mute Microphone" : "Unmute Microphone")
-            .accessibilityIdentifier("coordinator.driveMode.mute")
-
-            if store.voiceState == .speaking || store.activeSpokenSegmentIndex != nil {
-                Button {
-                    Task { await store.skipToEndOfSpeech() }
-                } label: {
-                    Image(systemName: "forward.end.fill")
-                        .font(.headline)
-                        .frame(width: 54, height: 54)
-                        .background(.white.opacity(0.16), in: Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(.white.opacity(0.28), lineWidth: 1))
-                        .foregroundStyle(.white)
-                }
-                .accessibilityLabel("Skip to End")
-                .accessibilityIdentifier("coordinator.driveMode.skipToEnd")
-                .transition(.scale.combined(with: .opacity))
-            }
-
-            Button {
-                Task { await store.stopAll() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "stop.fill")
-                        .font(.subheadline)
-                    Text("Stop")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .frame(minWidth: 108, minHeight: 54)
-                .background(.red.opacity(0.28), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(.red.opacity(0.55), lineWidth: 1))
-                .foregroundStyle(.white)
-            }
-            .accessibilityLabel("Stop Everything")
-            .accessibilityIdentifier("coordinator.driveMode.stop")
-        }
-        .frame(maxWidth: 460)
-        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: store.voiceState == .speaking || store.activeSpokenSegmentIndex != nil)
+        CoordinatorDriveModeControlPill(
+            store: store,
+            displayName: controller.settings.displayName,
+            activeCardAccent: activeCardAccent,
+            reduceMotion: reduceMotion,
+            onTapStatus: { Task { await handleOrbTap(store: store) } }
+        )
     }
 
     // MARK: - Helpers
@@ -410,16 +630,17 @@ struct CoordinatorDriveModeView: View {
         idleFallback: Color
     ) -> Color {
         if agent.agent.status == .blocked || agent.agent.status == .error || highlight?.tone == .urgent {
-            return .red
+            return Color(AgentStatusPalette.redInk)
         }
         switch highlight?.tone {
-        case .warning: return .orange
-        case .success: return .green
-        case .urgent: return .red
+        case .warning: return Color(AgentStatusPalette.yellowInk)
+        case .success: return Color(AgentStatusPalette.greenInk)
+        case .urgent: return Color(AgentStatusPalette.redInk)
         case .info, .none:
             switch agent.agent.status {
-            case .working: return Color(red: 0.28, green: 0.68, blue: 1.0)
-            case .done: return .green
+            case .working: return Color(AgentStatusPalette.yellowInk)
+            case .done: return Color(AgentStatusPalette.greenInk)
+            case .idle: return Color(AgentStatusPalette.mutedInk)
             default: return idleFallback
             }
         }
@@ -427,7 +648,7 @@ struct CoordinatorDriveModeView: View {
 
     static func orbCaption(for state: CoordinatorStore.VoiceState, activity: String?) -> String {
         switch state {
-        case .idle: String(localized: "Tap to Speak")
+        case .idle: String(localized: "Ask Kev")
         case .listening: String(localized: "Listening")
         case .transcribing: String(localized: "Transcribing")
         case .thinking: String(localized: "Thinking")
@@ -440,293 +661,267 @@ struct CoordinatorDriveModeView: View {
     }
 }
 
-// MARK: - Isolated Orb Section (reads audio levels without invalidating transcript)
+// MARK: - Floating Live User Caption Pill
 
-private struct CoordinatorDriveModeAmbientCanvas: View {
-    let voiceState: CoordinatorStore.VoiceState
-    let activeCardAccent: Color?
-    let inputLevel: Double
-    let outputLevel: Double
+/// Displays the live italic speech-to-text transcript right above the bottom
+/// control pill, keeping what Kev hears instantly visible without cluttering
+/// the assistant reply stream.
+private struct CoordinatorDriveModeLiveCaptionPill: View {
+    let store: CoordinatorStore
     let reduceMotion: Bool
 
-    private var energy: Double {
-        CoordinatorDriveModeView.activeAudioLevel(for: voiceState, input: inputLevel, output: outputLevel)
+    private var liveSpeech: String {
+        store.liveCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var pendingUserEcho: String? {
+        guard liveSpeech.isEmpty,
+            store.voiceState == .thinking || store.voiceState == .executingTools || store.voiceState == .transcribing
+        else { return nil }
+        return store.messages.last(where: { $0.role == .user })?.text
+    }
+
+    private var displayedText: String? {
+        if !liveSpeech.isEmpty { return liveSpeech }
+        return pendingUserEcho
     }
 
     var body: some View {
-        let primary = CoordinatorDriveModeView.orbAccentColor(for: voiceState)
-        let secondary = CoordinatorDriveModeView.orbSecondaryColor(for: voiceState)
-        let cardGlow = activeCardAccent ?? primary
-        let shouldAnimate = !reduceMotion && (voiceState != .idle || activeCardAccent != nil)
-
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { context in
-            let t = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
-            Canvas { ctx, size in
-                ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black))
-
-                let topCenter = CGPoint(
-                    x: size.width * (0.5 + 0.08 * sin(t * 0.55)),
-                    y: size.height * (0.18 + 0.03 * cos(t * 0.45)))
-                let topR = max(size.width, size.height) * (0.48 + 0.06 * energy)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: topCenter.x - topR, y: topCenter.y - topR, width: topR * 2, height: topR * 2)),
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            primary.opacity(0.24 + 0.14 * energy),
-                            secondary.opacity(0.08),
-                            .clear,
-                        ]),
-                        center: topCenter,
-                        startRadius: 10,
-                        endRadius: topR))
-
-                let midCenter = CGPoint(
-                    x: size.width * (0.5 - 0.14 * cos(t * 0.38)),
-                    y: size.height * (0.39 + 0.03 * sin(t * 0.5)))
-                let midR = size.width * (0.72 + 0.08 * energy)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: midCenter.x - midR, y: midCenter.y - midR, width: midR * 2, height: midR * 2)),
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            cardGlow.opacity(0.18 + 0.08 * sin(t * 1.1)),
-                            .clear,
-                        ]),
-                        center: midCenter,
-                        startRadius: 12,
-                        endRadius: midR))
-
-                let lowCenter = CGPoint(
-                    x: size.width * (0.72 + 0.10 * sin(t * 0.31)),
-                    y: size.height * 0.86)
-                let lowR = size.width * 0.65
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: lowCenter.x - lowR, y: lowCenter.y - lowR, width: lowR * 2, height: lowR * 2)),
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            secondary.opacity(0.09),
-                            .clear,
-                        ]),
-                        center: lowCenter,
-                        startRadius: 8,
-                        endRadius: lowR))
+        Group {
+            if let text = displayedText, !text.isEmpty {
+                Text(text)
+                    .font(.subheadline.italic())
+                    .foregroundStyle(.white.opacity(liveSpeech.isEmpty ? 0.62 : 0.92))
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .background(
+                        Color(white: 0.13),
+                        in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                    .frame(maxWidth: 520)
+                    .frame(maxHeight: 96)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: displayedText != nil)
     }
 }
 
-private struct CoordinatorDriveModeOrbSection: View {
+// MARK: - Glowing Control Pill (isolated from transcript invalidation)
+
+/// Single Gemini-Live-inspired control capsule with an ambient bottom-edge
+/// aurora keyed to voice state and audio level. Runs in a lightweight local
+/// TimelineView so 24Hz metering never invalidates the transcript view.
+private struct CoordinatorDriveModeControlPill: View {
     let store: CoordinatorStore
+    let displayName: String
     let activeCardAccent: Color?
     let reduceMotion: Bool
-    let hasCompactCarousel: Bool
-    let onTapOrb: () -> Void
+    let onTapStatus: () -> Void
+
+    @State private var isStopped = false
 
     var body: some View {
-        let isCompact = store.pendingAction != nil || hasCompactCarousel
-        let size: CGFloat = isCompact ? 112 : 196
         let state = store.voiceState
+        let isMicLive = store.isHandsFreeActive || state == .listening
+        let isSpeaking = state == .speaking || store.activeSpokenSegmentIndex != nil
+        let isBusy = store.isPreparingVoice || state == .thinking || state == .executingTools || state == .transcribing
         let primary = CoordinatorDriveModeView.orbAccentColor(for: state)
         let secondary = CoordinatorDriveModeView.orbSecondaryColor(for: state)
-        let caption = CoordinatorDriveModeView.orbCaption(for: state, activity: store.toolActivity)
+        let caption = store.isPreparingVoice
+            ? String(localized: "Loading voice…")
+            : (state == .idle ? String(localized: "Ask \(displayName)") : CoordinatorDriveModeView.orbCaption(for: state, activity: store.toolActivity))
+        let level = CoordinatorDriveModeView.activeAudioLevel(
+            for: state,
+            input: store.inputAudioLevel,
+            output: store.outputAudioLevel)
+        let shouldAnimate = !reduceMotion && (state != .idle || store.isHandsFreeActive)
 
-        return VStack(spacing: isCompact ? 6 : 10) {
-            Button(action: onTapOrb) {
-                CoordinatorLiveVoiceOrbCanvas(
-                    voiceState: state,
-                    inputLevel: store.inputAudioLevel,
-                    outputLevel: store.outputAudioLevel,
-                    primaryColor: primary,
-                    secondaryColor: secondary,
-                    resonanceColor: activeCardAccent,
-                    reduceMotion: reduceMotion,
-                    isHandsFreeActive: store.isHandsFreeActive
-                )
-                .frame(width: size, height: size)
+        HStack(spacing: 8) {
+            if isSpeaking {
+                Button {
+                    Task { await store.skipToEndOfSpeech() }
+                } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 40, height: 40)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .background(Color.white.opacity(0.10), in: Circle())
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel("Skip to End")
+                .accessibilityIdentifier("coordinator.driveMode.skipToEnd")
+                .transition(.scale.combined(with: .opacity))
+            }
+
+            Button(action: onTapStatus) {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white.opacity(0.85))
+                    } else if state == .awaitingConfirmation {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    } else if state == .error {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+                    Text(caption)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.white.opacity(state == .idle ? 0.72 : 0.94))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(caption)
             .accessibilityIdentifier("coordinator.driveMode.orb")
 
-            HStack(spacing: 6) {
-                if store.isPreparingVoice || state == .thinking || state == .executingTools || state == .transcribing {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(.white.opacity(0.75))
+            Button {
+                Task {
+                    if isMicLive {
+                        await store.stopHandsFree()
+                    } else {
+                        await store.startHandsFree()
+                    }
                 }
-                Text(store.isPreparingVoice ? String(localized: "Loading voice…") : caption)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
+            } label: {
+                Image(systemName: isMicLive ? "mic.fill" : "mic.slash.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 42, height: 42)
+                    .foregroundStyle(isMicLive ? .white : .orange)
+                    .background(
+                        isMicLive ? Color.white.opacity(0.08) : Color.orange.opacity(0.24),
+                        in: Circle())
+                    .overlay(
+                        Circle().strokeBorder(
+                            isMicLive ? Color.clear : Color.orange.opacity(0.55),
+                            lineWidth: 1))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(isMicLive ? "Mute Microphone" : "Unmute Microphone")
+            .accessibilityIdentifier("coordinator.driveMode.mute")
+
+            Button {
+                if isStopped {
+                    isStopped = false
+                    Task { await store.startHandsFree() }
+                } else {
+                    isStopped = true
+                    Task { await store.stopAll() }
+                }
+            } label: {
+                Image(systemName: isStopped ? "play.fill" : "stop.fill")
+                    .font(.caption.weight(.bold))
+                    .frame(width: 42, height: 42)
+                    .foregroundStyle(.white)
+                    .background(
+                        isStopped ? Color.green.opacity(0.32) : Color.red.opacity(0.28),
+                        in: Circle())
+                    .overlay(
+                        Circle().strokeBorder(
+                            isStopped ? Color.green.opacity(0.58) : Color.red.opacity(0.52),
+                            lineWidth: 1))
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel(isStopped ? "Resume Listening" : "Stop Everything")
+            .accessibilityIdentifier("coordinator.driveMode.stop")
+        }
+        .onChange(of: isMicLive || isSpeaking || isBusy) { _, active in
+            if active, isStopped {
+                isStopped = false
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background {
+            CoordinatorDriveModePillAura(
+                primary: primary,
+                secondary: secondary,
+                resonance: activeCardAccent,
+                energy: level,
+                isActive: state != .idle || store.isHandsFreeActive,
+                shouldAnimate: shouldAnimate
+            )
+        }
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.20),
+                            primary.opacity(state == .idle ? 0.25 : 0.65),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom),
+                    lineWidth: 1))
+        .shadow(
+            color: primary.opacity(shouldAnimate ? (0.30 + level * 0.28) : 0.14),
+            radius: shouldAnimate ? (18 + level * 10) : 10,
+            x: 0,
+            y: 4)
+        .frame(maxWidth: 460)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.82), value: isSpeaking)
     }
 }
 
-/// GPU-accelerated single-pass Canvas orb: avoids offscreen `.blur()` and
-/// dynamic `.shadow()` compositing passes that stalled Drive Mode on device.
-private struct CoordinatorLiveVoiceOrbCanvas: View {
-    let voiceState: CoordinatorStore.VoiceState
-    let inputLevel: Double
-    let outputLevel: Double
-    let primaryColor: Color
-    let secondaryColor: Color
-    let resonanceColor: Color?
-    let reduceMotion: Bool
-    let isHandsFreeActive: Bool
-
-    private var activeLevel: Double {
-        CoordinatorDriveModeView.activeAudioLevel(for: voiceState, input: inputLevel, output: outputLevel)
-    }
-
-    private var shouldAnimate: Bool {
-        guard !reduceMotion else { return false }
-        return voiceState != .idle || isHandsFreeActive
-    }
+/// GPU-native glowing aurora clipped to the bottom control capsule.
+private struct CoordinatorDriveModePillAura: View {
+    let primary: Color
+    let secondary: Color
+    let resonance: Color?
+    let energy: Double
+    let isActive: Bool
+    let shouldAnimate: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !shouldAnimate)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: !shouldAnimate)) { context in
             let t = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
-            let isThinking = voiceState == .thinking || voiceState == .executingTools || voiceState == .transcribing
-            let isSpeaking = voiceState == .speaking
-            let isListening = voiceState == .listening
-            let energy = activeLevel
+            Canvas { ctx, size in
+                ctx.fill(
+                    Path(CGRect(origin: .zero, size: size)),
+                    with: .color(Color(red: 0.08, green: 0.09, blue: 0.12)))
 
-            ZStack {
-                Canvas { ctx, size in
-                    let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
-                    let radius = min(size.width, size.height) * 0.5
-                    let breathe = sin(t * (isThinking ? 3.2 : (isSpeaking ? 4.4 : 1.6)))
-                    let coreRadius = radius * (0.64 + energy * 0.08 + breathe * (isThinking ? 0.028 : 0.016))
-                    let bloomRadius = radius * (0.95 + energy * 0.12 + breathe * 0.03)
+                let drift = 0.5 + 0.24 * sin(t * 1.1)
+                let baseAlpha = isActive ? (0.45 + energy * 0.35) : 0.20
+                let leftCenter = CGPoint(x: size.width * drift, y: size.height * 1.18)
+                let leftR = max(size.width * 0.52, size.height * 1.9) * (1.0 + energy * 0.18)
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: leftCenter.x - leftR, y: leftCenter.y - leftR, width: leftR * 2, height: leftR * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            primary.opacity(baseAlpha),
+                            secondary.opacity(baseAlpha * 0.55),
+                            .clear,
+                        ]),
+                        center: leftCenter,
+                        startRadius: 2,
+                        endRadius: leftR))
 
-                    // Outer ambient bloom (native radial gradient, zero offscreen blur).
-                    let bloomRect = CGRect(
-                        x: center.x - bloomRadius, y: center.y - bloomRadius,
-                        width: bloomRadius * 2, height: bloomRadius * 2)
-                    ctx.fill(
-                        Path(ellipseIn: bloomRect),
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                primaryColor.opacity(0.36 + energy * 0.24),
-                                secondaryColor.opacity(0.12 + energy * 0.08),
-                                .clear,
-                            ]),
-                            center: center,
-                            startRadius: coreRadius * 0.55,
-                            endRadius: bloomRadius))
-
-                    // Expanding acoustic ripple ring.
-                    if (isListening || isSpeaking) && shouldAnimate {
-                        let phase = (t * (isSpeaking ? 1.1 : 0.85)).truncatingRemainder(dividingBy: 1.0)
-                        let rippleR = coreRadius * (1.02 + phase * (0.34 + energy * 0.18))
-                        let rippleRect = CGRect(
-                            x: center.x - rippleR, y: center.y - rippleR,
-                            width: rippleR * 2, height: rippleR * 2)
-                        ctx.stroke(
-                            Path(ellipseIn: rippleRect),
-                            with: .color(primaryColor.opacity((1.0 - phase) * (0.38 + energy * 0.4))),
-                            lineWidth: 2)
-                    }
-
-                    // Harmonic card-resonance ring tinted to the focused session card while speaking.
-                    if isSpeaking, let resonanceColor, shouldAnimate {
-                        let resPhase = (t * 0.72 + 0.45).truncatingRemainder(dividingBy: 1.0)
-                        let resR = coreRadius * (1.06 + resPhase * 0.44)
-                        let resRect = CGRect(x: center.x - resR, y: center.y - resR, width: resR * 2, height: resR * 2)
-                        ctx.stroke(
-                            Path(ellipseIn: resRect),
-                            with: .color(resonanceColor.opacity((1.0 - resPhase) * 0.45)),
-                            lineWidth: 2.2)
-                    }
-
-                    // Swirling orbital arcs while thinking.
-                    if isThinking {
-                        let arcR1 = coreRadius * 1.18
-                        let start1 = Angle.degrees(t * 140)
-                        var p1 = Path()
-                        p1.addArc(center: center, radius: arcR1, startAngle: start1, endAngle: start1 + .degrees(135), clockwise: false)
-                        ctx.stroke(p1, with: .color(primaryColor.opacity(0.9)), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-
-                        let arcR2 = coreRadius * 1.29
-                        let start2 = Angle.degrees(-t * 95 + 180)
-                        var p2 = Path()
-                        p2.addArc(center: center, radius: arcR2, startAngle: start2, endAngle: start2 + .degrees(110), clockwise: false)
-                        ctx.stroke(p2, with: .color(secondaryColor.opacity(0.8)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    }
-
-                    // Core orb clipped circle with drifting internal aurora gradients.
-                    let coreRect = CGRect(
-                        x: center.x - coreRadius, y: center.y - coreRadius,
-                        width: coreRadius * 2, height: coreRadius * 2)
-                    let corePath = Path(ellipseIn: coreRect)
-                    let focal = CGPoint(
-                        x: center.x + cos(t * (isThinking ? 2.4 : 1.1)) * coreRadius * 0.24 - coreRadius * 0.1,
-                        y: center.y + sin(t * (isThinking ? 2.0 : 0.9)) * coreRadius * 0.24 - coreRadius * 0.16)
-                    ctx.fill(
-                        corePath,
-                        with: .radialGradient(
-                            Gradient(colors: [
-                                .white.opacity(0.92),
-                                primaryColor,
-                                secondaryColor.opacity(0.88),
-                            ]),
-                            center: focal,
-                            startRadius: coreRadius * 0.06,
-                            endRadius: coreRadius * 1.15))
-
-                    let lobeCenter = CGPoint(
-                        x: center.x - cos(t * 1.4) * coreRadius * 0.28,
-                        y: center.y + sin(t * 1.2) * coreRadius * 0.28)
-                    ctx.drawLayer { layer in
-                        layer.clip(to: corePath)
-                        layer.fill(
-                            corePath,
-                            with: .radialGradient(
-                                Gradient(colors: [
-                                    secondaryColor.opacity(0.62),
-                                    primaryColor.opacity(0.15),
-                                    .clear,
-                                ]),
-                                center: lobeCenter,
-                                startRadius: 2,
-                                endRadius: coreRadius * 0.85))
-                    }
-
-                    ctx.stroke(corePath, with: .color(.white.opacity(0.28 + energy * 0.2)), lineWidth: 1)
-
-                    // Equalizer bars when listening or speaking.
-                    if isListening || isSpeaking {
-                        let barWidth = max(4.0, coreRadius * 0.075)
-                        let spacing = barWidth * 1.25
-                        let totalWidth = barWidth * 5 + spacing * 4
-                        let startX = center.x - totalWidth * 0.5
-                        for idx in 0..<5 {
-                            let phase = sin(t * (isSpeaking ? 8.5 : 7.0) + Double(idx) * 1.05)
-                            let envelope: Double = (idx == 2 ? 1.0 : (idx == 1 || idx == 3 ? 0.78 : 0.52))
-                            let minH = coreRadius * 0.16
-                            let maxH = coreRadius * (0.58 + energy * 0.52) * envelope
-                            let barH = max(minH, minH + (maxH - minH) * (0.28 + 0.72 * abs(phase)) * (0.35 + energy * 0.85))
-                            let rect = CGRect(
-                                x: startX + CGFloat(idx) * (barWidth + spacing),
-                                y: center.y - barH * 0.5,
-                                width: barWidth,
-                                height: barH)
-                            ctx.fill(
-                                Path(roundedRect: rect, cornerRadius: barWidth * 0.5),
-                                with: .color(.white.opacity(0.94)))
-                        }
-                    }
-                }
-
-                if voiceState == .awaitingConfirmation {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(.white)
-                } else if voiceState == .error {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
+                let rightColor = resonance ?? secondary
+                let rightCenter = CGPoint(x: size.width * (0.78 - 0.18 * cos(t * 0.85)), y: size.height * 1.24)
+                let rightR = max(size.width * 0.44, size.height * 1.7)
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: rightCenter.x - rightR, y: rightCenter.y - rightR, width: rightR * 2, height: rightR * 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [
+                            rightColor.opacity(baseAlpha * 0.85),
+                            .clear,
+                        ]),
+                        center: rightCenter,
+                        startRadius: 2,
+                        endRadius: rightR))
             }
         }
     }
@@ -749,10 +944,6 @@ private struct CoordinatorDriveModeTranscriptView: View {
 
     private var latestAssistant: String? {
         store.messages.last(where: { $0.role == .assistant })?.text
-    }
-
-    private var latestUser: String? {
-        store.messages.last(where: { $0.role == .user })?.text
     }
 
     private var liveSpeech: String {
@@ -779,30 +970,6 @@ private struct CoordinatorDriveModeTranscriptView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 14) {
-                        if !liveSpeech.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("You")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                Text(liveSpeech)
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.white.opacity(0.9))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .id("driveMode.liveSpeech")
-                        } else if let latestUser,
-                            store.voiceState == .thinking || store.voiceState == .executingTools || store.voiceState == .transcribing
-                        {
-                            Text(latestUser)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.55))
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .multilineTextAlignment(.center)
-                        }
-
                         if showSpeechMode && !store.spokenSegments.isEmpty {
                             let activeIndex = store.activeSpokenSegmentIndex ?? store.spokenSegments.first?.id ?? 0
                             VStack(alignment: .leading, spacing: 12) {
@@ -894,12 +1061,6 @@ private struct CoordinatorDriveModeTranscriptView: View {
                     guard let activeIndex else { return }
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
                         proxy.scrollTo("driveMode.seg.\(activeIndex)", anchor: .center)
-                    }
-                }
-                .onChange(of: liveSpeech) { _, value in
-                    guard !value.isEmpty else { return }
-                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
-                        proxy.scrollTo("driveMode.liveSpeech", anchor: .top)
                     }
                 }
             }
@@ -1019,11 +1180,75 @@ private struct CoordinatorQuickSpeechSettingsSheet: View {
                 Section("Voice & Speech") {
                     Picker("Voice Replies", selection: $settings.ttsMode) {
                         Text("On-Device Kokoro").tag(CoordinatorTTSMode.onDeviceKokoro)
+                        Text("On-Device PocketTTS").tag(CoordinatorTTSMode.onDevicePocketTTS)
                         Text("Remote TTS").tag(CoordinatorTTSMode.studioTTSPreferred)
                         Text("System Speech").tag(CoordinatorTTSMode.onDeviceSpeech)
                     }
+                    .onChange(of: settings.ttsMode) { _, _ in
+                        controller.store.prewarmTTS()
+                    }
 
-                    if settings.ttsMode == .onDeviceKokoro {
+                    if settings.ttsMode == .onDevicePocketTTS {
+                        Picker("Voice", selection: $settings.ttsVoice) {
+                            ForEach(PocketTTSCoreMLProvider.curatedVoices) { voice in
+                                Text(voice.label).tag(voice.id)
+                            }
+                        }
+                        .onChange(of: settings.ttsVoice) { _, newVoice in
+                            controller.store.prewarmTTS(voice: newVoice)
+                        }
+
+                        if controller.store.isPreparingVoice {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading PocketTTS model…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        switch controller.pocketTTSState {
+                        case .notDownloaded:
+                            Button("Download PocketTTS Model") {
+                                controller.downloadPocketTTSModel()
+                            }
+                        case .downloading:
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Downloading PocketTTS…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Cancel", role: .cancel) {
+                                    controller.cancelPocketTTSDownload()
+                                }
+                                .font(.footnote)
+                            }
+                        case .ready(let byteCount):
+                            HStack {
+                                Text("Ready (\(ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file)))")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Remove", role: .destructive) {
+                                    Task { await controller.removePocketTTSModel() }
+                                }
+                                .font(.footnote)
+                            }
+                        case .failed(let message):
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(message)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                Button("Retry Download") {
+                                    controller.downloadPocketTTSModel()
+                                }
+                                .font(.footnote)
+                            }
+                        }
+                    } else if settings.ttsMode == .onDeviceKokoro {
                         Picker("Voice", selection: $settings.ttsVoice) {
                             ForEach(KokoroCoreMLTTSProvider.curatedVoices) { voice in
                                 Text(voice.label).tag(voice.id)
@@ -1107,12 +1332,169 @@ private struct CoordinatorQuickSpeechSettingsSheet: View {
             }
             .navigationTitle("Speech Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .task {
+                await controller.refreshPocketTTSStatus()
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
+    }
+}
+
+// MARK: - Startup Recap Header
+
+/// Glanceable Gemini-Live-inspired overview shown at the top of Kev when no
+/// specific session is scoped. Summarizes live fleet counts and highlights the
+/// top sessions in sync with the auto-cycling carousel underneath.
+private struct CoordinatorDriveModeRecapCard: View {
+    let controller: CoordinatorController
+    let store: CoordinatorStore
+    let focusedAgentID: ConsoleAgent.ID?
+    let reduceMotion: Bool
+    let onSelectAgent: (ConsoleAgent.ID) -> Void
+    let onBriefMe: () -> Void
+
+    private var allAgents: [ConsoleAgent] {
+        controller.carouselAgents
+    }
+
+    private var pulseSummary: String {
+        let agents = controller.carouselAgents
+        let blocked = controller.attentionCount
+        let working = controller.workingCount
+        let idle = max(0, agents.count - blocked - working)
+
+        var parts: [String] = []
+        if blocked > 0 { parts.append("\(blocked) need you") }
+        if working > 0 { parts.append("\(working) working") }
+        if parts.isEmpty, idle > 0 {
+            parts.append(idle == 1 ? "1 idle session" : "\(idle) idle sessions")
+        } else if idle > 0 {
+            parts.append("\(idle) idle")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var headlineText: String {
+        if controller.attentionCount > 0 {
+            return String(localized: "Needs attention")
+        } else if controller.workingCount > 0 {
+            return String(localized: "Active right now")
+        } else {
+            return String(localized: "Session recap")
+        }
+    }
+
+    private func rowSnippet(for agent: ConsoleAgent) -> String {
+        if let highlight = store.sessionCardHighlights[agent.id]?.headline, !highlight.isEmpty {
+            return highlight
+        }
+        if let preview = controller.lastMessagePreview(for: agent)?.text, !preview.isEmpty {
+            return preview.replacingOccurrences(of: "\n", with: " ")
+        }
+        if let repo = agent.repositoryCheckout?.repoName, !repo.isEmpty {
+            return repo
+        }
+        return controller.hostName(for: agent.hostID)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(headlineText)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                    if !pulseSummary.isEmpty {
+                        Text(pulseSummary)
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.60))
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(action: onBriefMe) {
+                    Label("Recap", systemImage: "waveform")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("coordinator.driveMode.recapButton")
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(allAgents, id: \.id) { agent in
+                            let isFocused = agent.id == focusedAgentID
+                            let accent = CoordinatorDriveModeView.cardAccentColor(
+                                for: agent,
+                                highlight: store.sessionCardHighlights[agent.id],
+                                idleFallback: Color(AgentStatusPalette.mutedInk))
+                            Button {
+                                onSelectAgent(agent.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    AgentStatusAvatar(
+                                        mark: AgentKindMark(kind: agent.agent.kind),
+                                        status: agent.agent.status,
+                                        diameter: 20)
+                                    Text(agent.agent.displayName)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(isFocused ? 1.0 : 0.80))
+                                        .lineLimit(1)
+                                    Text(rowSnippet(for: agent))
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(isFocused ? 0.72 : 0.48))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    isFocused ? accent.opacity(0.14) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(
+                                            isFocused ? accent.opacity(0.32) : Color.clear,
+                                            lineWidth: 1))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(agent.id)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: isFocused)
+                        }
+                    }
+                }
+                .frame(minHeight: 72, maxHeight: 112)
+                .scrollBounceBehavior(.basedOnSize)
+                .onAppear {
+                    if let focusedAgentID {
+                        proxy.scrollTo(focusedAgentID, anchor: .center)
+                    }
+                }
+                .onChange(of: focusedAgentID) { _, nextID in
+                    guard let nextID else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(nextID, anchor: .center)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 580, alignment: .leading)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
     }
 }
 
@@ -1123,26 +1505,36 @@ private struct CoordinatorDriveModeSessionCarousel: View {
     let store: CoordinatorStore
     let reduceMotion: Bool
     let initialFocusID: ConsoleAgent.ID?
+    let autoCycleEnabled: Bool
+    let onUserInteracted: () -> Void
     let onOpenAgent: (ConsoleAgent.ID) -> Void
-    let onActiveAccentChanged: (Color) -> Void
+    let onActiveAgentChanged: (ConsoleAgent.ID, Color) -> Void
 
     @State private var scrolledID: ConsoleAgent.ID?
+    @State private var isProgrammaticScroll = false
 
     private var agents: [ConsoleAgent] {
         controller.carouselAgents
+    }
+
+    private var cycleCandidates: [ConsoleAgent] {
+        let active = agents.filter {
+            $0.agent.status == .blocked || $0.agent.status == .error || $0.agent.status == .working
+        }
+        return active.count >= 2 ? active : agents
     }
 
     private func cardAccent(for agent: ConsoleAgent) -> Color {
         CoordinatorDriveModeView.cardAccentColor(
             for: agent,
             highlight: store.sessionCardHighlights[agent.id],
-            idleFallback: Color(red: 0.52, green: 0.62, blue: 0.80))
+            idleFallback: Color(AgentStatusPalette.mutedInk))
     }
 
     var body: some View {
         VStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     ForEach(agents, id: \.id) { agent in
                         let queueItem = controller.actionQueueItem(for: agent.id)
                         let highlight = store.sessionCardHighlights[agent.id]
@@ -1162,8 +1554,8 @@ private struct CoordinatorDriveModeSessionCarousel: View {
                                 Task { _ = await controller.performActionQueueChoice(agentID: agent.id, choice: choice) }
                             },
                             onAskKev: {
-                                let title = agent.agent.displayName
-                                Task { await store.sendUserText("Brief me on \(title)", fromVoice: false) }
+                                let prompt = briefMePrompt(for: agent)
+                                Task { await store.sendUserText(prompt, fromVoice: false) }
                             },
                             onOpen: {
                                 onOpenAgent(agent.id)
@@ -1192,13 +1584,35 @@ private struct CoordinatorDriveModeSessionCarousel: View {
                         }
                     }
                 }
+                .padding(.vertical, 6)
                 .scrollTargetLayout()
             }
             .contentMargins(.horizontal, agents.count > 1 ? 14 : 2, for: .scrollContent)
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $scrolledID)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxHeight: 164)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8).onChanged { _ in
+                    onUserInteracted()
+                }
+            )
 
-            if agents.count > 1 {
+            if agents.count > 8 {
+                let activeIndex = agents.firstIndex(where: { $0.id == (scrolledID ?? agents.first?.id) }) ?? 0
+                let activeAgent = agents[activeIndex]
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(cardAccent(for: activeAgent))
+                        .frame(width: 6, height: 6)
+                    Text("\(activeIndex + 1) / \(agents.count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.08), in: Capsule())
+            } else if agents.count > 1 {
                 HStack(spacing: 6) {
                     ForEach(agents, id: \.id) { agent in
                         let isSelected = (scrolledID ?? agents.first?.id) == agent.id
@@ -1222,26 +1636,70 @@ private struct CoordinatorDriveModeSessionCarousel: View {
                 scrolledID = agents.first { $0.id == initialFocusID }?.id ?? agents.first?.id
             }
             if let active = agents.first(where: { $0.id == (scrolledID ?? agents.first?.id) }) {
-                onActiveAccentChanged(cardAccent(for: active))
+                onActiveAgentChanged(active.id, cardAccent(for: active))
             }
         }
         .onChange(of: scrolledID) { oldID, newID in
             guard let newID, newID != oldID,
                 let active = agents.first(where: { $0.id == newID })
             else { return }
-            let isUrgent = active.agent.status == .blocked || active.agent.status == .error
-            UIImpactFeedbackGenerator(style: isUrgent ? .medium : .soft).impactOccurred()
-            onActiveAccentChanged(cardAccent(for: active))
+            if !isProgrammaticScroll {
+                let isUrgent = active.agent.status == .blocked || active.agent.status == .error
+                UIImpactFeedbackGenerator(style: isUrgent ? .medium : .soft).impactOccurred()
+            }
+            onActiveAgentChanged(active.id, cardAccent(for: active))
         }
         .onChange(of: store.carouselCommand?.nonce) { _, _ in
             guard let command = store.carouselCommand,
                 let targetID = resolveCarouselTarget(for: command),
                 targetID != scrolledID
             else { return }
+            isProgrammaticScroll = true
             withAnimation(reduceMotion ? nil : .spring(response: 0.44, dampingFraction: 0.78)) {
                 scrolledID = targetID
             }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(500))
+                isProgrammaticScroll = false
+            }
         }
+        .task(id: "\(autoCycleEnabled)-\(cycleCandidates.count)-\(reduceMotion)") {
+            guard autoCycleEnabled, !reduceMotion, cycleCandidates.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4.5))
+                guard !Task.isCancelled else { return }
+                let pool = cycleCandidates
+                guard pool.count > 1 else { return }
+                let currentIdx = pool.firstIndex(where: { $0.id == scrolledID }) ?? -1
+                let nextID = pool[(currentIdx + 1) % pool.count].id
+                isProgrammaticScroll = true
+                withAnimation(.spring(response: 0.55, dampingFraction: 0.84)) {
+                    scrolledID = nextID
+                }
+                try? await Task.sleep(for: .milliseconds(600))
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    private func briefMePrompt(for agent: ConsoleAgent) -> String {
+        let title = agent.agent.displayName
+        var context: [String] = []
+        if let repo = agent.repositoryCheckout?.repoName, !repo.isEmpty {
+            context.append(repo)
+        }
+        if let workspace = agent.workspaceLabel, !workspace.isEmpty,
+            workspace != agent.repositoryCheckout?.repoName
+        {
+            context.append(workspace)
+        }
+        context.append(controller.hostName(for: agent.hostID))
+        if let sessionID = agent.agent.agentSession?.value, !sessionID.isEmpty {
+            context.append("session \(sessionID)")
+        } else if !agent.id.paneID.isEmpty {
+            context.append("pane \(agent.id.paneID)")
+        }
+        return "Brief me on \(title) (\(context.joined(separator: " · ")))"
     }
 
     private func resolveCarouselTarget(for command: CoordinatorCarouselCommand) -> ConsoleAgent.ID? {
@@ -1371,19 +1829,10 @@ private struct CoordinatorDriveModeSessionCard: View {
                 VStack(alignment: .leading, spacing: isCompactDensity ? 7 : 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            ZStack {
-                                if (isUrgent || agent.agent.status == .working) && !reduceMotion {
-                                    Circle()
-                                        .fill(cardAccent.opacity(0.45))
-                                        .frame(width: 14, height: 14)
-                                        .scaleEffect(animateBars ? 1.15 : 0.75)
-                                        .opacity(animateBars ? 0.15 : 0.75)
-                                        .animation(.easeInOut(duration: isUrgent ? 0.9 : 1.4).repeatForever(autoreverses: true), value: animateBars)
-                                }
-                                Circle()
-                                    .fill(cardAccent)
-                                    .frame(width: 8, height: 8)
-                            }
+                            AgentStatusAvatar(
+                                mark: AgentKindMark(kind: agent.agent.kind),
+                                status: agent.agent.status,
+                                diameter: 26)
                             Text(agent.agent.displayName)
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.white)
@@ -1396,13 +1845,18 @@ private struct CoordinatorDriveModeSessionCard: View {
                                 .foregroundStyle(.white.opacity(0.85))
                                 .fixedSize()
                             Spacer(minLength: 4)
-                            Text(statusLabel)
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(cardAccent.opacity(isUrgent ? 0.92 : 0.24), in: Capsule())
-                                .foregroundStyle(isUrgent ? .white : cardAccent)
-                                .fixedSize()
+                            if agent.agent.status.displayTitle != nil {
+                                AgentStatusBadge(status: agent.agent.status, isCompact: true)
+                                    .fixedSize()
+                            } else {
+                                Text(statusLabel)
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(cardAccent.opacity(isUrgent ? 0.92 : 0.24), in: Capsule())
+                                    .foregroundStyle(isUrgent ? .white : cardAccent)
+                                    .fixedSize()
+                            }
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.white.opacity(0.45))
@@ -1619,7 +2073,7 @@ private struct CoordinatorCardBorderSheen: View {
     var body: some View {
         let shouldSweep = !reduceMotion && isActive && (isUrgent || isWorking)
         if shouldSweep {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate
                 let degrees = (t * (isUrgent ? 72.0 : 54.0)).truncatingRemainder(dividingBy: 360.0)
                 let pulse = isUrgent ? (0.72 + 0.28 * sin(t * 2.8)) : 0.78
