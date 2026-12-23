@@ -1777,6 +1777,16 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (_selectedSurfaceId.value != surfaceId) return@launch
             if (path == null) {
+                remoteLogger.log(
+                    level = KevinRemoteLogger.LEVEL_WARN,
+                    category = "chat",
+                    message = "No transcript file discovered for pane",
+                    fields = mapOf(
+                        "surfaceId" to surfaceId,
+                        "agentSource" to (agent?.agentSource ?: "unknown"),
+                        "pid" to (agent?.foregroundPid?.toString() ?: "none"),
+                    ),
+                )
                 _chatState.value = ChatSessionState(
                     surfaceId = surfaceId,
                     pendingEchoes = pendingEchoesFor(surfaceId),
@@ -2057,6 +2067,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    remoteLogger.log(
+                        level = KevinRemoteLogger.LEVEL_ERROR,
+                        category = "cmux-send",
+                        message = "sendChatMessage failed: ${err.message}",
+                        fields = mapOf("surfaceId" to surfaceId),
+                    )
                     val remaining = updatePendingEchoes(surfaceId) { echoes ->
                         echoes.filterNot { it.id == echoId }
                     }
@@ -2291,7 +2307,61 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     fun sendTerminalText(surfaceId: String, text: String, paste: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { cmux?.sendInput(surfaceId, text, paste = paste) }
-                .onFailure { showToast(it.message ?: "Send failed") }
+                .onFailure {
+                    remoteLogger.log(
+                        level = KevinRemoteLogger.LEVEL_ERROR,
+                        category = "cmux-send",
+                        message = "sendTerminalText failed: ${it.message}",
+                        fields = mapOf("surfaceId" to surfaceId),
+                    )
+                    showToast(it.message ?: "Send failed")
+                }
+        }
+    }
+
+    /**
+     * Uploads an image picked or pasted in Live Terminal to `/tmp/kevin-uploads/` on the Mac
+     * and pastes its remote path directly into the cmux pane (upstream `9eb9bf7`).
+     */
+    fun uploadAndPasteImageToTerminal(surfaceId: String, fileName: String, bytes: ByteArray) {
+        if (bytes.isEmpty()) {
+            showToast("Selected image is empty")
+            return
+        }
+        if (bytes.size > 15 * 1024 * 1024) {
+            showToast("Image exceeds 15 MB limit")
+            return
+        }
+        if (!ssh.isConnected) {
+            showToast("Not connected to Mac host")
+            return
+        }
+        showToast("Uploading $fileName…")
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val remotePath = ssh.uploadFileBytes(fileName, bytes)
+                val cClient = cmux ?: error("cmux not connected")
+                val grid = runCatching { cClient.readLiveGrid(surfaceId) }.getOrNull()
+                val usePaste = grid?.hasBracketedPaste() == true
+                cClient.sendInput(surfaceId, "$remotePath ", paste = usePaste)
+                remotePath
+            }.onSuccess { remotePath ->
+                remoteLogger.log(
+                    level = KevinRemoteLogger.LEVEL_INFO,
+                    category = "terminal-paste",
+                    message = "Uploaded and pasted image to terminal",
+                    fields = mapOf("surfaceId" to surfaceId, "bytes" to bytes.size.toString()),
+                )
+                showToast("Pasted $remotePath")
+            }.onFailure { err ->
+                remoteLogger.log(
+                    level = KevinRemoteLogger.LEVEL_ERROR,
+                    category = "terminal-paste",
+                    message = "Terminal image paste failed: ${err.message}",
+                    fields = mapOf("surfaceId" to surfaceId),
+                )
+                showToast(err.message ?: "Failed to paste image into terminal")
+            }
         }
     }
 
@@ -3452,11 +3522,20 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("c=\$(find \"\$HOME/.codex/sessions\" -maxdepth 4 -name \"*${sid.replace("'", "")}*.jsonl\" 2>/dev/null | head -n 1); [ -n \"\$c\" ] && printf '%s\\n' \"\$c\" && exit 0")
                 }
 
-                // 2. Direct PID inspection (works for both agy and claude --session-id)
+                // 2. Direct PID inspection walking up parent PIDs (up to 6 hops) so MCP/tool child
+                // processes still resolve to their parent agy or claude session (upstream 3f9eb72).
                 if (pid > 0) {
-                    appendLine("resolve_agy_pid $pid && exit 0")
-                    appendLine("csid=\$(ps -p $pid -o args= 2>/dev/null | sed -nE 's/.*--session-id[= ]+([0-9a-fA-F-]{36}).*/\\1/p' | head -n 1)")
-                    appendLine("if [ -n \"\$csid\" ]; then for p in \"\$HOME/.claude/projects\"/*/\"\$csid\".jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done; fi")
+                    appendLine("cur_pid=$pid")
+                    appendLine("hop=0")
+                    appendLine("while [ \"\$hop\" -lt 6 ] && [ -n \"\$cur_pid\" ] && [ \"\$cur_pid\" -gt 1 ] 2>/dev/null; do")
+                    appendLine("  resolve_agy_pid \"\$cur_pid\" && exit 0")
+                    appendLine("  csid=\$(ps -p \"\$cur_pid\" -o args= 2>/dev/null | sed -nE 's/.*--session-id[= ]+([0-9a-fA-F-]{36}).*/\\1/p' | head -n 1)")
+                    appendLine("  if [ -n \"\$csid\" ]; then for p in \"\$HOME/.claude/projects\"/*/\"\$csid\".jsonl; do [ -f \"\$p\" ] && printf '%s\\n' \"\$p\" && exit 0; done; fi")
+                    appendLine("  next_pid=\$(ps -p \"\$cur_pid\" -o ppid= 2>/dev/null | tr -d ' ')")
+                    appendLine("  if [ -z \"\$next_pid\" ] || [ \"\$next_pid\" = \"\$cur_pid\" ] || [ \"\$next_pid\" -le 1 ] 2>/dev/null; then break; fi")
+                    appendLine("  cur_pid=\"\$next_pid\"")
+                    appendLine("  hop=\$((hop + 1))")
+                    appendLine("done")
                 }
 
                 // 3. Match running agy process by working directory -> exact conversation UUID

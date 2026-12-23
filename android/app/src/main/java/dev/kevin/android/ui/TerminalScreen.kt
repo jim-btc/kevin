@@ -1,6 +1,12 @@
 package dev.kevin.android.ui
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +63,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -80,7 +88,9 @@ import dev.kevin.android.terminal.TerminalLine
 import dev.kevin.android.terminal.TerminalSnapshot
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.DetailSurface
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 private data class QuickKey(val label: String, val cmuxKey: String, val rawBytes: ByteArray)
@@ -114,6 +124,7 @@ fun CmuxTerminalScreen(
     onSubmitLine: (String) -> Unit,
     onSendKey: (String) -> Unit,
     onScrollLines: (Int) -> Unit = {},
+    onAttachImage: ((fileName: String, bytes: ByteArray) -> Unit)? = null,
 ) {
     var fontSizeSp by remember { mutableFloatStateOf(11.5f) }
     var inputLine by remember { mutableStateOf("") }
@@ -346,7 +357,7 @@ fun CmuxTerminalScreen(
         // Quick-key bar
         QuickKeyStrip(onKey = { onSendKey(it.cmuxKey) })
 
-        // Command input bar
+        // Command input bar (supports direct image attach & Gboard clipboard image paste)
         TerminalInputBar(
             value = inputLine,
             onValueChange = { inputLine = it },
@@ -356,6 +367,7 @@ fun CmuxTerminalScreen(
                 inputLine = ""
                 onSubmitLine(line)
             },
+            onAttachImage = onAttachImage,
         )
     }
 }
@@ -614,13 +626,44 @@ private fun QuickKeyStrip(onKey: (QuickKey) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TerminalInputBar(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
     onSubmit: () -> Unit,
+    onAttachImage: ((fileName: String, bytes: ByteArray) -> Unit)? = null,
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri: Uri? ->
+        if (uri != null && onAttachImage != null) {
+            coroutineScope.launch {
+                val payload = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val resolver = context.contentResolver
+                        var name: String? = null
+                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0) name = c.getString(idx)
+                            }
+                        }
+                        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+                        val safeName = name?.takeIf { it.isNotBlank() } ?: "terminal-image-${System.currentTimeMillis()}.png"
+                        safeName to bytes
+                    }.getOrNull()
+                }
+                if (payload != null) {
+                    onAttachImage(payload.first, payload.second)
+                }
+            }
+        }
+    }
+
     Surface(
         color = KevinColors.Surface,
         modifier = Modifier.fillMaxWidth(),
@@ -632,6 +675,34 @@ private fun TerminalInputBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (onAttachImage != null) {
+                IconButton(
+                    onClick = {
+                        imagePickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = "Paste image path into terminal",
+                        tint = KevinColors.TextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            val fieldModifier = Modifier
+                .weight(1f)
+                .let { base ->
+                    if (onAttachImage != null) {
+                        base.receiveClipboardImages(context) { name, bytes ->
+                            onAttachImage(name, bytes)
+                        }
+                    } else {
+                        base
+                    }
+                }
             OutlinedTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -647,7 +718,7 @@ private fun TerminalInputBar(
                     unfocusedContainerColor = KevinColors.CodeBackground,
                 ),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f),
+                modifier = fieldModifier,
             )
             IconButton(onClick = onSubmit) {
                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = KevinColors.Accent)

@@ -296,6 +296,7 @@ fun KevinApp(
                             onSubmitLine = { line -> vm.submitTerminalLine(sid, line) },
                             onSendKey = { key -> vm.sendTerminalKey(sid, key) },
                             onScrollLines = { lines -> vm.scrollCmuxPane(sid, lines) },
+                            onAttachImage = { name, bytes -> vm.uploadAndPasteImageToTerminal(sid, name, bytes) },
                         )
 
                         DetailSurface.DIFFS -> DiffsScreen(
