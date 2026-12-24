@@ -493,6 +493,7 @@ struct AgentTerminalView: View {
         let read = console.sessionFileReader(for: agent.hostID)
         let summarize = console.sessionUsageSummarizer(for: agent.hostID)
         let resolveContextWindow = console.modelContextWindowResolver(for: agent.hostID)
+        var catchUpDelayMs: UInt64 = 100
         while !Task.isCancelled {
             await sessionUsage.refresh(
                 path: path,
@@ -504,9 +505,11 @@ struct AgentTerminalView: View {
             }
             do {
                 if sessionUsage.isCaughtUp {
+                    catchUpDelayMs = 100
                     try await Task.sleep(for: .seconds(Self.sessionUsageInterval))
                 } else {
-                    try await Task.sleep(for: .milliseconds(100))
+                    try await Task.sleep(for: .milliseconds(catchUpDelayMs))
+                    catchUpDelayMs = min(catchUpDelayMs * 2, UInt64(Self.sessionUsageInterval * 1000))
                 }
             } catch {
                 return
@@ -1292,7 +1295,7 @@ struct AgentTerminalView: View {
                         isDuoOuterDisplay: fitsAgentDetailToWindow))
             }
         }
-        .agentDetailNavigationChrome(
+        .agentDetailHiddenNavigationChrome(
             keyboardInset: keyboardInset,
             mountedWindow: mountedWindow,
             windowControlsHeight: $windowControlsHeight,
@@ -1305,18 +1308,7 @@ struct AgentTerminalView: View {
                 .chromeColorScheme(for: themeAppearance),
             controlPlacement: headerControlPlacement,
             palette: themePalette,
-            isHeaderExpanded: $isBackHeaderExpanded,
-            actions: backHeaderActions,
-            surfaceSwitch: chatSurfaceSwitch,
-            onBack: showsBackButton ? { dismiss() } : nil,
-            details: AgentDetailHeaderDetails.lines(title: AgentDetailHeaderTitle(agent), settings: nil),
-            attentionCount: console.attentionCount(excluding: agent.id),
-            usageSummary: headerUsageSummary,
-            onRefreshUsage: refreshHeaderUsage,
-            onNextPillMaxXChange: { maxX in
-                if nextPillMaxX != maxX { nextPillMaxX = maxX }
-            },
-            hidesTopDetailBar: true)
+            isHeaderExpanded: $isBackHeaderExpanded)
     }
 
     private var headerControlPlacement: AgentDetailHeaderControlPlacement {
@@ -1578,6 +1570,13 @@ struct AgentTerminalView: View {
                 .chromeColorScheme(for: themeAppearance),
             switcher: agentSwitcher,
             bottomBarProvider: { bottomBarModel },
+            statusTitle: AgentDetailHeaderTitle(agent),
+            statusOnOpenFiles: showFiles.map { openFiles in
+                {
+                    hideKeyboard()
+                    openFiles()
+                }
+            },
             bottomSafeAreaInset: (sceneWindow?.window ?? mountedWindow.window)?.safeAreaInsets.bottom ?? 0,
             windowHeight: (sceneWindow?.window ?? mountedWindow.window)?.bounds.height ?? 0,
             keyboardHandoff: keyboardHandoff,

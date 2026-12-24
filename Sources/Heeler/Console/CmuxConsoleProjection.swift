@@ -463,6 +463,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
             standingFailure = failure
             status = .reconnecting(attempt: 1, delay: ReconnectPolicy.default.initialDelay, failure: failure)
         case .inventory(let gen, let inventory) where generation == gen:
+            PerfHotCounters.recordCmuxInventory()
             staleRowsExpiry?.cancel()
             staleRowsExpiry = nil
             let previous = self.inventory
@@ -501,6 +502,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
             }, uniquingKeysWith: { first, _ in first })
             let nextWorkspaces = rows.workspaceRows { paths[$0] }
             let nextTerminals = rows.terminalRows(agents: agents, liveChange: { _ in nil })
+            let hadPendingAgents = !pendingLaunchedAgents.isEmpty
             let now = ContinuousClock.now
             for pane in Array(pendingLaunchedAgents.keys) {
                 guard var pending = pendingLaunchedAgents[pane] else { continue }
@@ -538,16 +540,30 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
                         backend: .cmux, hostUsername: host.username)
                 }
             }
-            terminalsByPane = rows.terminalRows(agents: agents, liveChange: { _ in nil })
+            let nextTerminalsByPane = hadPendingAgents
+                ? rows.terminalRows(agents: agents, liveChange: { _ in nil })
+                : nextTerminals
+            let droppedSurfaces = surfaces.keys.filter { nextTerminalsByPane[$0] == nil && !isPendingLaunch($0) }
+            let sidebarChanged = terminalsByPane != nextTerminalsByPane
+                || agentsByPane != agents
+                || workspaces != nextWorkspaces
+                || status != .connected
+                || !droppedSurfaces.isEmpty
+            terminalsByPane = nextTerminalsByPane
             agentsByPane = agents
-            updateSummaryCells(inventory)
+            let activityChanged = updateSummaryCells(inventory)
             updateClaudeRuns(inventory)
             updatePaneSessionRevisions(inventory, agents: agents)
             lastKnownAgentsByPane = agents
             workspaces = nextWorkspaces
-            for id in surfaces.keys.filter({ terminalsByPane[$0] == nil }) { drop(id, reason: TerminalProgramEnd.finished) }
-            sidebarRevision &+= 1
+            for id in droppedSurfaces { drop(id, reason: TerminalProgramEnd.finished) }
             status = .connected
+            if sidebarChanged {
+                sidebarRevision &+= 1
+            } else {
+                if activityChanged { onActivityChange() }
+                return
+            }
         case .grid(let frame) where generation == frame.generation:
             guard let surface = surfaces[frame.surfaceID] else { return }
             guard var grid = try? frame.decodeGrid(CmuxGrid.self) else {
@@ -699,7 +715,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
         if reason == .revoked {
             revoked.insert(surface.id)
             error = Self.disconnectedOnTheMac
-        } else if terminalsByPane[surface.id] == nil || surface.grid == nil {
+        } else if (terminalsByPane[surface.id] == nil && !isPendingLaunch(surface.id)) || surface.grid == nil {
             error = TerminalProgramEnd.finished
         } else if admitsReattach(surface.id) {
             error = TerminalProgramEnd.restarted
@@ -950,7 +966,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
     /// disconnect from the Mac.
     func openSurface(_ id: String, user: UUID, reopen: Bool = false, viewport: CmuxGrid.Size? = nil) async throws -> Surface {
         guard let transport, let generation, status == .connected else { throw CmuxFailure.notConnected }
-        guard terminalsByPane[id] != nil else { throw TerminalProgramEnd.finished }
+        guard terminalsByPane[id] != nil || isPendingLaunch(id) else { throw TerminalProgramEnd.finished }
         cancelChatLinger(for: id)
         let input = paneInputs[id] ?? CmuxPaneInput()
         paneInputs[id] = input
@@ -1345,6 +1361,11 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
         onChange()
     }
 
+    private func isPendingLaunch(_ id: String) -> Bool {
+        guard let pending = pendingLaunchedAgents[id] else { return false }
+        return ContinuousClock.now < pending.expiresAt && !pending.sawTerminalInInventory
+    }
+
     func registerPendingLaunchedAgent(_ agent: Agent, workspaceLabel: String) {
         pendingLaunchedAgents[agent.paneID] = PendingLaunchedAgent(
             agent: agent,
@@ -1371,7 +1392,7 @@ final class CmuxConsoleProjection: ConsoleHostProjection {
     func focusAgent(_ paneID: String) async throws {}
     func paneExists(_ paneID: String) async throws -> Bool {
         guard !isAwaitingSnapshot else { throw CmuxFailure.notConnected }
-        return terminalsByPane[paneID] != nil
+        return terminalsByPane[paneID] != nil || isPendingLaunch(paneID)
     }
 }
 

@@ -1974,6 +1974,45 @@ extension View {
             hidesTopDetailBar: hidesTopDetailBar))
     }
 
+    /// Lightweight chrome modifier when the top detail bar is hidden and
+    /// controls live in the bottom bar: avoids evaluating `actions`, `details`,
+    /// `attentionCount`, or `usageSummary` inside the detail view's `body`.
+    func agentDetailHiddenNavigationChrome(
+        keyboardInset: TerminalKeyboardInset,
+        mountedWindow: WindowReference,
+        windowControlsHeight: Binding<CGFloat>,
+        surfaceBackground: Color,
+        surfaceEdges: Edge.Set,
+        showsBackButton: Bool,
+        portraitCoverHeaderFrame: CGRect?,
+        toolbarColorScheme: ColorScheme? = nil,
+        controlPlacement: AgentDetailHeaderControlPlacement,
+        palette: TerminalThemePalette,
+        isHeaderExpanded: Binding<Bool>
+    ) -> some View {
+        modifier(AgentDetailNavigationChromeModifier(
+            keyboardInset: keyboardInset,
+            mountedWindow: mountedWindow,
+            windowControlsHeight: windowControlsHeight,
+            surfaceBackground: surfaceBackground,
+            surfaceEdges: surfaceEdges,
+            showsBackButton: showsBackButton,
+            portraitCoverHeaderFrame: portraitCoverHeaderFrame,
+            toolbarColorScheme: toolbarColorScheme,
+            controlPlacement: controlPlacement,
+            palette: palette,
+            isHeaderExpanded: isHeaderExpanded,
+            actions: [],
+            surfaceSwitch: nil,
+            onBack: nil,
+            details: [],
+            attentionCount: 0,
+            usageSummary: nil,
+            onRefreshUsage: nil,
+            onNextPillMaxXChange: nil,
+            hidesTopDetailBar: true))
+    }
+
     /// Puts the actions in their native toolbar. On a vertical bar the system
     /// supplies the overflow menu.
     ///
@@ -2901,7 +2940,7 @@ struct AgentBottomControlBar: View {
                 .frame(width: 12, height: 12)
                 .accessibilityHidden(true)
         } else if model.isQuietlyReconnecting {
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: reduceMotion)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 8.0, paused: reduceMotion)) { context in
                 let opacity = reduceMotion
                     ? 0.72
                     : 0.42 + 0.58 * (0.5 + 0.5 * sin(context.date.timeIntervalSinceReferenceDate * 4.2))

@@ -20,6 +20,7 @@ struct ConsoleView: View {
     @State var titleRename: AgentTitleRenameStore? = nil
     @SceneStorage("console.list-tab") var sceneListTab = ""
     @AppStorage(AgentListMessagePreference.key) var showsLastMessage = AgentListMessagePreference.defaultValue
+    @AppStorage(AgentListSwimlanePreference.key) var showsSwimlanes = AgentListSwimlanePreference.defaultValue
     @AppStorage("console.last-list-tab") var lastListTab: ConsoleTab = .agents
     @State var listTab: ConsoleTab? = nil
     @State var isSettingsTabSelected = false
@@ -72,9 +73,11 @@ struct ConsoleView: View {
     @State var tabRename: TabRenameRequest? = nil
     @State var movePaneRequest: MovePaneRequest? = nil
     @State var handOffRequest: HandOffRequest? = nil
+    @State var swimlaneSheetRequest: AgentSwimlaneSheetRequest? = nil
     @State var connectionDetailRequest: ConsoleConnectionDetailRequest? = nil
     @State var isShowingHostIssues = false
     @State var isShowingActionQueueTriage = false
+    @State var actionQueueTriageDetent: PresentationDetent = .large
     @State var isShowingSwarmsSheet = false
     @State var isShowingCoordinatorSheet = false
     @State var isShowingDirectDriveMode = false
@@ -115,6 +118,7 @@ struct ConsoleView: View {
     @State var compactPop = CompactPop()
     @State private var listPick: ConsoleListPick?
     @State var passTracker = ConsolePassTracker()
+    @State var hiddenAgentsListCache = HiddenAgentsListCache()
     @State var agentListRowWidth: CGFloat?
     @Environment(\.openWindow) var openWindow
     @Environment(\.supportsMultipleWindows) var supportsMultipleWindows
@@ -221,13 +225,19 @@ struct ConsoleView: View {
 
     private var tabs: some View {
         applyingConsoleSheets(to: tabViewContent)
-            .sheet(isPresented: $isShowingActionQueueTriage) {
+            .sheet(isPresented: $isShowingActionQueueTriage, onDismiss: {
+                actionQueueTriageDetent = .large
+            }) {
                 ActionQueueTriageSheet(
                     store: console.actionQueue,
                     hostFilter: hostFilter,
+                    terminal: terminal,
+                    fullMessageText: { console.latestAssistantMessageText(for: $0) },
                     onOpenChat: { openAgentInChat($0) },
                     onOpenTerminal: { openAgentInTerminal($0) },
                     onDismissItem: { dismissActionQueueItem($0) })
+                .presentationDetents([.large, .medium], selection: $actionQueueTriageDetent)
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $isShowingSwarmsSheet) {
                 SwarmsTabView(
@@ -375,15 +385,18 @@ struct ConsoleView: View {
             Tab(ConsoleTab.agents.title, systemImage: "sparkles", value: ConsoleTab.agents) {
                 splitView(for: usesSidebarNavigation ? shownListTab : .agents)
             }
-            Tab(
-                coordinator?.settings.displayName ?? ConsoleTab.coordinator.title,
-                systemImage: ConsoleTab.coordinator.symbol,
-                value: ConsoleTab.coordinator
-            ) {
+            Tab(value: ConsoleTab.coordinator) {
                 if let coordinator {
                     coordinatorTab(coordinator: coordinator)
                 } else {
                     Color.clear
+                }
+            } label: {
+                Label {
+                    Text(coordinator?.settings.displayName ?? ConsoleTab.coordinator.title)
+                } icon: {
+                    Image(uiImage: CoordinatorTabIcon.image(for: coordinator?.settings))
+                        .renderingMode(.original)
                 }
             }
             .badge(coordinatorBadgeCount)

@@ -207,4 +207,119 @@ extension Build84PerfTests {
         #expect(reads.withLock { $0 } == 1)
         #expect(store.item(for: agent.id)?.inlineChoices.contains { $0.role == .approve } == true)
     }
+
+    @Test func conversationChromeIgnoresStreamingRevisionAndEntryDeltas() {
+        var first = ChatConversationSnapshot()
+        first.phase = .following(path: "/tmp/session.jsonl")
+        first.revision = 1
+        first.transcript.model = "model-a"
+        first.transcript.permissionMode = "default"
+        first.transcript.effort = "high"
+        first.transcript.entries = [
+            ChatEntry(id: ChatEntryID("u1"), sourceOffset: 0, content: .user(ChatUserMessage(text: "hello")))
+        ]
+
+        var streamingNext = first
+        streamingNext.revision = 2
+        streamingNext.readOffset = 4096
+        streamingNext.transcript.entries.append(
+            ChatEntry(id: ChatEntryID("a1"), sourceOffset: 100, content: .assistant(ChatAssistantMessage(text: "streaming chunk 1"))))
+
+        // Streaming chunks leave ChatConversationChrome identical so
+        // AgentChatSurfaceView.body does not re-evaluate on every token.
+        #expect(ChatConversationChrome(first) == ChatConversationChrome(streamingNext))
+
+        // Changing chrome-visible metadata (model, readFailure, phase, cache)
+        // must produce a distinct ChatConversationChrome.
+        var modelChanged = streamingNext
+        modelChanged.transcript.model = "model-b"
+        #expect(ChatConversationChrome(streamingNext) != ChatConversationChrome(modelChanged))
+
+        var failed = streamingNext
+        failed.readFailure = .timedOut
+        #expect(ChatConversationChrome(streamingNext) != ChatConversationChrome(failed))
+    }
+
+    @Test func rowKeysTrackSwimlaneChangesPerRowOnly() {
+        let hostID = UUID()
+        let agentA = ConsoleAgent(
+            hostID: hostID, hostName: "Host",
+            agent: Agent(
+                terminalID: "t1", kind: "claude", title: "Alpha", status: .working,
+                workspaceID: "w1", tabID: "tab1", paneID: "p1", cwd: "/work", revision: 1),
+            workspaceLabel: "Work", repositoryCheckout: nil)
+        let agentB = ConsoleAgent(
+            hostID: hostID, hostName: "Host",
+            agent: Agent(
+                terminalID: "t2", kind: "claude", title: "Beta", status: .idle,
+                workspaceID: "w1", tabID: "tab2", paneID: "p2", cwd: "/work", revision: 1),
+            workspaceLabel: "Work", repositoryCheckout: nil)
+
+        var keyA1 = ConsoleAgentRowKey.makeForTesting(agentA)
+        var keyA2 = ConsoleAgentRowKey.makeForTesting(agentA)
+        let keyB1 = ConsoleAgentRowKey.makeForTesting(agentB)
+        let keyB2 = ConsoleAgentRowKey.makeForTesting(agentB)
+        #expect(keyA1 == keyA2)
+        #expect(keyB1 == keyB2)
+
+        let snapshotRunning = AgentSwimlaneSnapshot(
+            lanes: [
+                .init(
+                    id: "lane-1", title: "worker-1", label: "testing",
+                    symbol: "cpu", palette: .blue, state: .running,
+                    startedAt: nil, endedAt: nil, parentLaneID: nil)
+            ],
+            timelineStart: Date(timeIntervalSince1970: 1_800_000_000),
+            isSwarm: false)
+        let snapshotUpdatedLabel = AgentSwimlaneSnapshot(
+            lanes: [
+                .init(
+                    id: "lane-1", title: "worker-1", label: "building",
+                    symbol: "cpu", palette: .blue, state: .running,
+                    startedAt: nil, endedAt: nil, parentLaneID: nil)
+            ],
+            timelineStart: Date(timeIntervalSince1970: 1_800_000_000),
+            isSwarm: false)
+
+        keyA2.swimlaneBadge = AgentSwimlaneBadgeSummary(snapshot: snapshotRunning)
+        #expect(keyA1 != keyA2)
+        #expect(keyB1 == keyB2)
+        keyA1.swimlaneBadge = AgentSwimlaneBadgeSummary(snapshot: snapshotUpdatedLabel)
+        // Label-only activity changes must not invalidate the Agents list row key.
+        #expect(keyA1 == keyA2)
+    }
+
+    @Test func showsFinishedInStripLazyOverloadDefersTurnCheckToUnknownStatusOnly() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let work = ChatBackgroundWork(
+            transcript: ChatTranscript(
+                backgroundWork: [
+                    ChatBackgroundWorkItem(
+                        id: "bg-1", kind: .subagent, title: "Worker",
+                        state: .completed, launchOffset: 10, endOffset: 40,
+                        launchedAt: now.addingTimeInterval(-30))
+                ],
+                latestPromptOffset: 5),
+            progress: [:], isLive: true, now: now)
+        var evaluated = 0
+        #expect(work.showsFinishedInStrip(agentStatus: .working, isHostConnected: true) {
+            evaluated += 1
+            return false
+        })
+        #expect(!work.showsFinishedInStrip(agentStatus: .idle, isHostConnected: true) {
+            evaluated += 1
+            return true
+        })
+        #expect(!work.showsFinishedInStrip(agentStatus: .unknown, isHostConnected: false) {
+            evaluated += 1
+            return true
+        })
+        #expect(evaluated == 0)
+
+        #expect(work.showsFinishedInStrip(agentStatus: .unknown, isHostConnected: true) {
+            evaluated += 1
+            return true
+        })
+        #expect(evaluated == 1)
+    }
 }

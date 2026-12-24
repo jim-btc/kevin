@@ -3,17 +3,79 @@ import SwiftUI
 extension ConsoleView {
     @ViewBuilder
     var content: some View {
-        let _ = PerfTrace.count("ConsoleView.content")
+        agentsContent(isSidebarShown: true)
+    }
+
+    private func resolvedAgentsListSnapshot(isSidebarShown: Bool) -> HiddenAgentsListCache.Snapshot {
+        if !isSidebarShown, let cached = hiddenAgentsListCache.snapshot {
+            return cached
+        }
         let mode = listPresentation.mode
         let groupedSections = mode == .grouped ? hostSections : []
         let filtered = mode == .grouped ? [] : filteredAgents
         let visibleIssues = mode != .grouped && filtered.isEmpty ? visibleHostIssues : []
-        switch agentsSurface(
+        let surface = agentsSurface(
             mode: mode,
             filteredCount: filtered.count,
             visibleIssueCount: visibleIssues.count,
-            projectedSectionCount: groupedSections.count
-        ) {
+            projectedSectionCount: groupedSections.count)
+        let showsOfflineIssues = mode != .grouped && filtered.isEmpty && !visibleIssues.isEmpty
+        var flatKeys: [ConsoleAgentRowKey] = []
+        var groupedEntries: [HiddenAgentsListCache.GroupedSection] = []
+        var workspaceEntries: [HiddenAgentsListCache.WorkspaceCardEntry] = []
+
+        if case .rows = surface, !showsOfflineIssues {
+            let pass = rowBuilderPass
+            let saved = console.savedChatEntries
+            switch mode {
+            case .flat:
+                flatKeys = makeAgentRowKeys(
+                    for: filtered, pass: pass,
+                    qualifiers: agentTitleQualifiers, saved: saved)
+            case .grouped:
+                let hasExpandedAgents = groupedSections.contains { !$0.isCollapsed && !$0.agents.isEmpty }
+                let qualifiers = hasExpandedAgents ? agentTitleQualifiers : [:]
+                groupedEntries = groupedSections.map { section in
+                    let opensDetail = section.servers.count == 1 && connectionDetail(for: section.hostID) != nil
+                    let keys = (!section.isCollapsed && !opensDetail)
+                        ? makeAgentRowKeys(
+                            for: section.agents, pass: pass,
+                            qualifiers: qualifiers, saved: saved)
+                        : []
+                    return HiddenAgentsListCache.GroupedSection(
+                        section: section, opensDetail: opensDetail, keys: keys)
+                }
+            case .byWorkspace:
+                let qualifiers = agentTitleQualifiers
+                let selectedAgentID = notificationRouter.path.last
+                workspaceEntries = workspaceCards.map { card in
+                    let keys = makeWorkspaceRowKeys(
+                        for: card, pass: pass, selectedAgentID: selectedAgentID,
+                        qualifiers: qualifiers, saved: saved)
+                    return HiddenAgentsListCache.WorkspaceCardEntry(card: card, keys: keys)
+                }
+            }
+        }
+
+        let snapshot = HiddenAgentsListCache.Snapshot(
+            mode: mode,
+            surface: surface,
+            showsOfflineIssues: showsOfflineIssues,
+            visibleIssues: visibleIssues,
+            flatKeys: flatKeys,
+            groupedSections: groupedEntries,
+            workspaceCards: workspaceEntries)
+        hiddenAgentsListCache.snapshot = snapshot
+        return snapshot
+    }
+
+    @ViewBuilder
+    func agentsContent(isSidebarShown: Bool) -> some View {
+        let _ = PerfTrace.count("ConsoleView.content")
+        let snapshot = resolvedAgentsListSnapshot(isSidebarShown: isSidebarShown)
+        let mode = snapshot.mode
+        let visibleIssues = snapshot.visibleIssues
+        switch snapshot.surface {
         case .noHosts:
             noHostsView
         case .noAgents:
@@ -87,7 +149,7 @@ extension ConsoleView {
                 ContentUnavailableView.search(text: agentSearchText)
             }
         case .rows:
-            if mode != .grouped && filtered.isEmpty && !visibleIssues.isEmpty {
+            if snapshot.showsOfflineIssues {
                 ConsoleOfflineHostsEmptyView(
                     issues: visibleIssues,
                     onShowIssues: { isShowingHostIssues = true },
@@ -96,49 +158,51 @@ extension ConsoleView {
                     isRetrying: isRetryingAnyHost(in: visibleIssues))
             } else {
                 List(selection: selectedItem) {
-                    if let coordinator, coordinator.settings.isEnabled,
-                        agentSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    {
-                        Section {
-                            CoordinatorPinnedRow(
-                                controller: coordinator,
-                                onOpenChat: { openCoordinator(driveMode: false) },
-                                onOpenDriveMode: { openCoordinator(driveMode: true) }
-                            )
-                            .listRowInsets(
-                                mode == .byWorkspace
-                                    ? EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
-                                    : EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                            .selectionDisabled()
-                        }
-                    }
-                    let deckItems = actionQueueDeckItems
-                    if !deckItems.isEmpty {
-                        Section {
-                            ActionQueueDeckView(
-                                store: console.actionQueue,
-                                items: deckItems,
-                                onOpenTriage: { isShowingActionQueueTriage = true },
-                                onOpenAgent: { openAgentFromQueue($0) },
-                                onOpenChat: { openAgentInChat($0) },
-                                onOpenTerminal: { openAgentInTerminal($0) },
-                                onDismiss: { dismissActionQueueItem($0) }
-                            )
-                            .listRowInsets(
-                                mode == .byWorkspace
-                                    ? EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)
-                                    : EdgeInsets(top: 6, leading: 16, bottom: 8, trailing: 16))
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                            .selectionDisabled()
-                        }
-                    }
                     switch mode {
-                    case .flat: flatAgentListRows(filtered: filtered)
-                    case .grouped: groupedAgentListRows(sections: groupedSections)
-                    case .byWorkspace: workspaceAgentListRows
+                    case .flat:
+                        ForEach(snapshot.flatKeys, id: \.agent.id) { @Sendable key in
+                            KeyedContent(key: key) {
+                                agentRow(key)
+                            }
+                        }
+                    case .grouped:
+                        ForEach(snapshot.groupedSections) { @Sendable entry in
+                            MainActorContent {
+                                Section {
+                                    if !entry.keys.isEmpty {
+                                        ForEach(entry.keys, id: \.agent.id) { @Sendable key in
+                                            KeyedContent(key: key) {
+                                                agentRow(key)
+                                            }
+                                        }
+                                    }
+                                } header: {
+                                    ConsoleHostSectionHeaderView(
+                                        presentation: ConsoleHostSectionHeaderPresentation(
+                                            section: entry.section, opensConnectionDetail: entry.opensDetail)
+                                    ) {
+                                        if entry.opensDetail {
+                                            openHostIssue(entry.section.hostID)
+                                        } else {
+                                            toggleHostSection(entry.section.hostIDs)
+                                        }
+                                    }
+                                    .textCase(nil)
+                                }
+                            }
+                        }
+                    case .byWorkspace:
+                        ForEach(snapshot.workspaceCards) { @Sendable entry in
+                            MainActorContent {
+                                Section {
+                                    ForEach(entry.keys, id: \.placed.id) { @Sendable key in
+                                        KeyedContent(key: key) {
+                                            workspaceCardRow(key)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 .modifier(ConsoleAgentListStyle(showsCards: mode == .byWorkspace))
@@ -255,7 +319,9 @@ extension ConsoleView {
                 renamesTitle: renamesTitle,
                 offers: offers,
                 messageMember: listMessage(for: agent),
-                isUnread: console.unread.isUnread(agent.id))
+                isUnread: console.unread.isUnread(agent.id),
+                swimlaneBadge: (showsSwimlanes && savedEntry == nil)
+                    ? console.swimlane(for: agent.id).map(AgentSwimlaneBadgeSummary.init) : nil)
         }
     }
 
@@ -281,40 +347,6 @@ extension ConsoleView {
             presentation: presentation,
             offersHandOff: console.offersHandOff(for: agent),
             closeActionTitle: closeScope(for: agent).actionTitle)
-    }
-
-    @ViewBuilder
-    func flatAgentListRows(filtered: [ConsoleAgent]) -> some View {
-        let keys = makeAgentRowKeys(
-            for: filtered, pass: rowBuilderPass,
-            qualifiers: agentTitleQualifiers, saved: console.savedChatEntries)
-        ForEach(keys, id: \.agent.id) { @Sendable key in
-            KeyedContent(key: key) {
-                agentRow(key)
-            }
-        }
-    }
-
-    @ViewBuilder
-    var workspaceAgentListRows: some View {
-        let qualifiers = agentTitleQualifiers
-        let saved = console.savedChatEntries
-        let pass = rowBuilderPass
-        let selectedAgentID = notificationRouter.path.last
-        ForEach(workspaceCards) { @Sendable card in
-            MainActorContent {
-                let keys = makeWorkspaceRowKeys(
-                    for: card, pass: pass, selectedAgentID: selectedAgentID,
-                    qualifiers: qualifiers, saved: saved)
-                Section {
-                    ForEach(keys, id: \.placed.id) { @Sendable key in
-                        KeyedContent(key: key) {
-                            workspaceCardRow(key)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     func makeWorkspaceRowKeys(
@@ -473,7 +505,9 @@ extension ConsoleView {
                     offers: offers,
                     newAgentOrigin: origin,
                     messageMembers: listMessage(for: agent).map { [$0] } ?? [],
-                    isUnread: console.unread.isUnread(agent.id))
+                    isUnread: console.unread.isUnread(agent.id),
+                    swimlaneBadge: (showsSwimlanes && savedEntry == nil)
+                        ? console.swimlane(for: agent.id).map(AgentSwimlaneBadgeSummary.init) : nil)
             }
         }
     }
@@ -531,21 +565,27 @@ extension ConsoleView {
                 renamesTitle: key.renamesTitle,
                 offers: offers,
                 newAgentOrigin: key.newAgentOrigin,
+                swimlaneBadge: key.swimlaneBadge,
                 background: ConsoleWorkspaceCardRow(
                     placed: placed, indent: .icon,
                     top: standsAlone ? (placed.followsHeader ? 0 : 6) : 2, bottom: standsAlone ? 6 : 4,
                     isSelected: key.isSelected)
             ) {
-                cardAgentLabel(
-                    agent, of: section, standsAlone: standsAlone, in: card,
-                    layout: layout, isPinned: key.isPinned,
-                    qualifier: key.qualifier, saved: key.saved,
-                    headingTitle: key.resolvedCheckoutTitle,
-                    precomputedPresentation: key.agentPresentation,
-                    messageMember: key.messageMembers.first,
-                    isUnread: key.isUnread,
-                    readsChanges: true)
-                .modifier(reveal)
+                KeyedContent(key: key) {
+                    cardAgentLabel(
+                        agent, of: section, standsAlone: standsAlone, in: card,
+                        layout: layout, isPinned: key.isPinned,
+                        qualifier: key.qualifier, saved: key.saved,
+                        headingTitle: key.resolvedCheckoutTitle,
+                        precomputedPresentation: key.agentPresentation,
+                        messageMember: key.messageMembers.first,
+                        isUnread: key.isUnread,
+                        swimlaneBadge: key.swimlaneBadge,
+                        onOpenSwimlane: key.swimlaneBadge != nil ? { openSwimlaneSheet(for: agent) } : nil,
+                        readsChanges: true)
+                    .modifier(reveal)
+                }
+                .equatable()
             } preview: {
                 cardAgentLabel(
                     agent, of: section, standsAlone: standsAlone, in: card,
@@ -555,6 +595,8 @@ extension ConsoleView {
                     precomputedPresentation: key.agentPresentation,
                     messageMember: key.messageMembers.first,
                     isUnread: key.isUnread,
+                    swimlaneBadge: key.swimlaneBadge,
+                    onOpenSwimlane: nil,
                     readsChanges: false)
             }
         }
@@ -568,6 +610,8 @@ extension ConsoleView {
         precomputedPresentation: AgentCardPresentation? = nil,
         messageMember: AgentListMessageMember? = nil,
         isUnread: Bool = false,
+        swimlaneBadge: AgentSwimlaneBadgeSummary? = nil,
+        onOpenSwimlane: (() -> Void)? = nil,
         readsChanges: Bool
     ) -> some View {
         let showsHost = standsAlone && !card.isRepository
@@ -593,7 +637,9 @@ extension ConsoleView {
             lead: .card,
             precomputedPresentation: precomputedPresentation,
             messageMember: messageMember,
-            isUnread: isUnread)
+            isUnread: isUnread,
+            swimlaneBadge: swimlaneBadge,
+            onOpenSwimlane: onOpenSwimlane)
     }
 
     func checkoutTitle(_ section: ConsoleWorkspaceSection) -> ConsoleCheckoutTitle {
@@ -668,43 +714,6 @@ extension ConsoleView {
         return ConsoleFoldReveal(isLeaving: isLeaving, isRevealing: true, delay: Double(order) * 0.04)
     }
 
-    @ViewBuilder
-    func groupedAgentListRows(sections: [ConsoleHostSection]) -> some View {
-        let hasExpandedAgents = sections.contains { !$0.isCollapsed && !$0.agents.isEmpty }
-        let qualifiers = hasExpandedAgents ? agentTitleQualifiers : [:]
-        let saved = console.savedChatEntries
-        let pass = rowBuilderPass
-        ForEach(sections) { @Sendable section in
-            MainActorContent {
-                let opensDetail = section.servers.count == 1 && connectionDetail(for: section.hostID) != nil
-                Section {
-                    if !section.isCollapsed && !opensDetail {
-                        let keys = makeAgentRowKeys(
-                            for: section.agents, pass: pass,
-                            qualifiers: qualifiers, saved: saved)
-                        ForEach(keys, id: \.agent.id) { @Sendable key in
-                            KeyedContent(key: key) {
-                                agentRow(key)
-                            }
-                        }
-                    }
-                } header: {
-                    ConsoleHostSectionHeaderView(
-                        presentation: ConsoleHostSectionHeaderPresentation(
-                            section: section, opensConnectionDetail: opensDetail)
-                    ) {
-                        if opensDetail {
-                            openHostIssue(section.hostID)
-                        } else {
-                            toggleHostSection(section.hostIDs)
-                        }
-                    }
-                    .textCase(nil)
-                }
-            }
-        }
-    }
-
     func agentRow(_ key: ConsoleAgentRowKey) -> some View {
         let _ = PerfTrace.count("ConsoleView.agentRow")
         return agentLink(
@@ -715,18 +724,24 @@ extension ConsoleView {
             isShownInWindow: key.isShownInWindow,
             renamesTitle: key.renamesTitle,
             offers: key.offers,
+            swimlaneBadge: key.swimlaneBadge,
             background: ConsoleRowSelectionBackground(isSelected: key.isSelected)
         ) {
-            AgentCardView(
-                agent: key.agent,
-                layout: key.layout,
-                isPinned: key.isPinned,
-                changes: console.rowChanges.store(for: key.agent),
-                qualifier: key.qualifier,
-                saved: key.saved,
-                precomputedPresentation: key.display.presentation,
-                messageMember: key.messageMember,
-                isUnread: key.isUnread)
+            KeyedContent(key: key) {
+                AgentCardView(
+                    agent: key.agent,
+                    layout: key.layout,
+                    isPinned: key.isPinned,
+                    changes: console.rowChanges.store(for: key.agent),
+                    qualifier: key.qualifier,
+                    saved: key.saved,
+                    precomputedPresentation: key.display.presentation,
+                    messageMember: key.messageMember,
+                    isUnread: key.isUnread,
+                    swimlaneBadge: key.swimlaneBadge,
+                    onOpenSwimlane: key.swimlaneBadge != nil ? { openSwimlaneSheet(for: key.agent) } : nil)
+            }
+            .equatable()
         } preview: {
             AgentCardView(
                 agent: key.agent,
@@ -736,10 +751,17 @@ extension ConsoleView {
                 saved: key.saved,
                 precomputedPresentation: key.display.presentation,
                 messageMember: key.messageMember,
-                isUnread: key.isUnread)
+                isUnread: key.isUnread,
+                swimlaneBadge: key.swimlaneBadge)
         }
         .listRowSeparator(.hidden)
         .modifier(ListRowVerticalInsets(key.layout == .consoleDefault ? 2 : 4))
+    }
+
+    func openSwimlaneSheet(for agent: ConsoleAgent) {
+        guard let snapshot = console.swimlane(for: agent.id) else { return }
+        swimlaneSheetRequest = AgentSwimlaneSheetRequest(
+            agent: currentAgent(agent), fallbackSnapshot: snapshot)
     }
 
     func currentAgent(_ fallback: ConsoleAgent) -> ConsoleAgent {
@@ -750,6 +772,7 @@ extension ConsoleView {
         _ agent: ConsoleAgent, isSaved: Bool, isPinned: Bool, isUnread: Bool,
         isShownInWindow: Bool, renamesTitle: Bool, offers: ConsoleAgentRowOffers,
         newAgentOrigin: StartAgentStore.LaunchOrigin? = nil,
+        swimlaneBadge: AgentSwimlaneBadgeSummary? = nil,
         background: Background,
         @ViewBuilder label: () -> RowContent, @ViewBuilder preview: @escaping () -> Preview
     ) -> some View {
@@ -799,6 +822,17 @@ extension ConsoleView {
                         let freshOrigin = StartAgentStore.LaunchOrigin(beside: latest, in: console)
                         startAgentRequest = StartAgentRequest(origin: freshOrigin ?? newAgentOrigin)
                     }
+                }
+                if let swimlaneBadge, !isSaved {
+                    Button(
+                        swimlaneBadge.isSwarm
+                            ? String(localized: "View Swarm Swimlane")
+                            : String(localized: "View Subagent Swimlane"),
+                        systemImage: swimlaneBadge.symbol
+                    ) {
+                        openSwimlaneSheet(for: agent)
+                    }
+                    .accessibilityIdentifier("agents.row.context.swimlane")
                 }
                 if console.offersHandOff(for: agent) {
                     Button(HandOffCopy.action, systemImage: HandOffCopy.symbol) {
@@ -919,13 +953,6 @@ extension ConsoleView {
             projectedSectionCount: projectedSectionCount,
             searchQuery: agentSearchText,
             isStatusFiltered: listPresentation.hasAgentFilter)
-    }
-
-    var actionQueueDeckItems: [ActionQueueItem] {
-        guard agentSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            !listPresentation.hasAgentFilter
-        else { return [] }
-        return console.actionQueue.items(filteredByHostIDs: hostFilter)
     }
 
     var hostSections: [ConsoleHostSection] {

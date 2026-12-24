@@ -42,6 +42,10 @@ struct AgentCardView: View {
     /// Whether the Agent ended a turn since the user last opened it: a dot
     /// at the row's leading edge.
     var isUnread = false
+    /// Compact, zero-height-impact badge for agents with subagents or a swarm;
+    /// tapping opens the Swimlane sheet explicitly so the list never jumps.
+    var swimlaneBadge: AgentSwimlaneBadgeSummary? = nil
+    var onOpenSwimlane: (() -> Void)? = nil
 
     var cardColumn = CardIconWidth()
 
@@ -68,6 +72,7 @@ struct AgentCardView: View {
 
     var body: some View {
         let _ = PerfTrace.count("AgentCardView.body")
+        let _ = PerfHotCounters.recordCardBody()
         let presentation = presentation
         let lines = resolvedLines(for: presentation)
         // The ring says the status unless the row's capsule does.
@@ -83,7 +88,7 @@ struct AgentCardView: View {
                     HStack(alignment: .center, spacing: cardColumn.spacing) {
                         ConsoleWorkspaceCardIcon(systemName: heading.systemImage)
                         VStack(alignment: .leading, spacing: 3) {
-                            titleLine(presentation, trailing: lines.title)
+                            titleLine(presentation, trailing: lines.title, showsSwimlaneBadge: !lines.places(.statusBadge))
                             if let counts = heading.statusCounts {
                                 Text(verbatim: counts).font(.caption).foregroundStyle(.secondary)
                             }
@@ -102,14 +107,14 @@ struct AgentCardView: View {
                 HStack(alignment: .center, spacing: lead == .card ? cardColumn.spacing : Self.rowLeadSpacing) {
                     markView(side: leadSide, speaksStatus: speaksStatus)
                     VStack(alignment: .leading, spacing: 4) {
-                        titleLine(presentation, trailing: lines.title)
+                        titleLine(presentation, trailing: lines.title, showsSwimlaneBadge: !lines.places(.statusBadge))
                         detailLineViews(lines.details)
                         lastMessage
                     }
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
         .overlay(alignment: .leading) { unreadDot }
         // Terminal blank rows become bounded extra card spacing on a phone.
         .padding(.bottom, CGFloat(min(layout.rowGap, 3)) * 8)
@@ -154,7 +159,8 @@ struct AgentCardView: View {
     /// Row 1, or the heading in its place, with the pin, its right side,
     /// and a saved entry's badge after it.
     private func titleLine(
-        _ presentation: AgentCardPresentation, trailing: [AgentCardTrailing]
+        _ presentation: AgentCardPresentation, trailing: [AgentCardTrailing],
+        showsSwimlaneBadge: Bool = false
     ) -> some View {
         // Centered, not baseline-aligned: the status capsule is smaller
         // type with padding, so baseline alignment drops it below Row 1.
@@ -174,6 +180,10 @@ struct AgentCardView: View {
                     .accessibilityLabel("Pinned")
             }
             Spacer(minLength: 8)
+            if showsSwimlaneBadge, let swimlaneBadge {
+                AgentSwimlaneBadge(summary: swimlaneBadge, onOpen: onOpenSwimlane)
+                    .layoutPriority(1)
+            }
             if let messageMember { AgentListMemberTime(member: messageMember) }
             if !trailing.isEmpty { trailingView(trailing) }
             if saved != nil {
@@ -337,8 +347,13 @@ struct AgentCardView: View {
             hostText()
         case .statusBadge:
             // Whole at any text size; the line's text truncates instead.
-            AgentStatusBadge(status: agent.agent.status)
-                .fixedSize()
+            HStack(spacing: 4) {
+                if let swimlaneBadge {
+                    AgentSwimlaneBadge(summary: swimlaneBadge, onOpen: onOpenSwimlane)
+                }
+                AgentStatusBadge(status: agent.agent.status)
+                    .fixedSize()
+            }
         case .changes:
             if let totalsSource { ChangesRowTotals(source: totalsSource) }
         }
@@ -865,6 +880,11 @@ struct AgentStatusBadge: View {
 
 enum AgentListMessagePreference {
     static let key = "console.show-last-message"
+    static let defaultValue = true
+}
+
+enum AgentListSwimlanePreference {
+    static let key = "console.show-swimlanes"
     static let defaultValue = true
 }
 
