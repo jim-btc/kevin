@@ -129,6 +129,7 @@ fun KevinApp(
     val isSubmittingBugReport by vm.isSubmittingBugReport.collectAsStateWithLifecycle()
     val lastBugReportPath by vm.lastBugReportPath.collectAsStateWithLifecycle()
     val bugReportError by vm.bugReportError.collectAsStateWithLifecycle()
+    val showSwimlanes by vm.showSwimlanes.collectAsStateWithLifecycle()
 
     var showKevCoordinator by remember { mutableStateOf(false) }
     var showReportBugDialog by remember { mutableStateOf(false) }
@@ -461,6 +462,12 @@ fun KevinApp(
                             vm.setKevDriveMode(true)
                             showKevCoordinator = true
                         },
+                        swarms = swarms,
+                        showSwimlanes = showSwimlanes,
+                        onOpenSwarm = { brainDir ->
+                            currentTab = MainTab.SWARMS
+                            vm.selectSwarm(brainDir)
+                        },
                     )
 
                     MainTab.QUEUE -> QueueScreen(
@@ -530,6 +537,8 @@ fun KevinApp(
                             capturedBugScreenshot = captureViewScreenshotPng(rootView)
                             showReportBugDialog = true
                         },
+                        showSwimlanes = showSwimlanes,
+                        onToggleShowSwimlanes = { vm.setShowSwimlanes(it) },
                     )
                 }
             }

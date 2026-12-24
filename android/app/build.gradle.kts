@@ -13,8 +13,8 @@ android {
         applicationId = "dev.kevin.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "0.7.2"
+        versionCode = 36
+        versionName = "0.7.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

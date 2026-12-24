@@ -76,6 +76,7 @@ import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ConnectionState
 import dev.kevin.android.model.HostProfile
 import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.ssh.ProviderQuota
 import dev.kevin.android.ssh.RepoDiffstat
 import dev.kevin.android.ui.theme.KevinColors
@@ -114,6 +115,9 @@ fun AgentsScreen(
     onCloseAgent: (String, Boolean) -> Unit = { _, _ -> },
     onOpenKev: () -> Unit = {},
     onOpenKevDriveMode: () -> Unit = {},
+    swarms: List<SwarmRoomSnapshot> = emptyList(),
+    showSwimlanes: Boolean = true,
+    onOpenSwarm: (String) -> Unit = {},
 ) {
     val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
     var showQuotaDetails by remember { mutableStateOf(false) }
@@ -123,6 +127,7 @@ fun AgentsScreen(
     var wasCreating by remember { mutableStateOf(false) }
     var renamingAgent by remember { mutableStateOf<AgentItem?>(null) }
     var closingAgent by remember { mutableStateOf<AgentItem?>(null) }
+    var inspectingSwarm by remember { mutableStateOf<SwarmRoomSnapshot?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedFilterMode by rememberSaveable { mutableStateOf(AgentFilterMode.ALL) }
 
@@ -457,6 +462,17 @@ fun AgentsScreen(
             )
         }
 
+        // V7: Collapsible Subagent / Swarm Swimlanes card (upstream 953e451 / 3b6b203 / 5351836)
+        if (showSwimlanes && swarms.isNotEmpty()) {
+            item(key = "agents-swimlanes-card") {
+                AgentsSwimlaneCard(
+                    swarms = swarms,
+                    onInspectSwarm = { inspectingSwarm = it },
+                    onOpenFullSwarm = onOpenSwarm,
+                )
+            }
+        }
+
         // V4: Agent Search & Filter bar
         if (agents.isNotEmpty()) {
             item(key = "agent-search-filter-bar") {
@@ -642,6 +658,14 @@ fun AgentsScreen(
                 onCloseAgent(target.surfaceId, force)
                 closingAgent = null
             },
+        )
+    }
+
+    inspectingSwarm?.let { room ->
+        AgentSwimlaneSheetDialog(
+            room = room,
+            onOpenFullSwarm = { onOpenSwarm(room.brain) },
+            onDismiss = { inspectingSwarm = null },
         )
     }
 }

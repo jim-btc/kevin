@@ -17,9 +17,13 @@ object SkillsDiscoveryClient {
         SlashCommandItem("/review", "Review current code changes", "built-in"),
         SlashCommandItem("/plan", "Enter or outline a step-by-step plan", "built-in"),
         SlashCommandItem("/usage", "Show token and quota usage", "built-in"),
+        SlashCommandItem("/exit", "Exit this session", "built-in"),
     )
 
+    private val SWITCH_COMMAND = SlashCommandItem("/switch", "Switch to another session or agent", "built-in")
+
     private val AGY_EXTRA_COMMANDS = listOf(
+        SWITCH_COMMAND,
         SlashCommandItem("/goal", "Run thorough goal-driven workflow", "built-in"),
         SlashCommandItem("/grill-me", "Align on design decisions interactively", "built-in"),
         SlashCommandItem("/learn", "Persist setup or workflow preference", "built-in"),
@@ -28,10 +32,13 @@ object SkillsDiscoveryClient {
 
     fun builtInCommands(agentSource: String?): List<SlashCommandItem> {
         val src = agentSource?.trim()?.lowercase().orEmpty()
-        return if (src == "agy" || src == "antigravity" || src.startsWith("antigravity")) {
-            BASE_BUILT_IN_COMMANDS + AGY_EXTRA_COMMANDS
-        } else {
-            BASE_BUILT_IN_COMMANDS
+        return when {
+            src == "agy" || src == "antigravity" || src.startsWith("antigravity") ->
+                BASE_BUILT_IN_COMMANDS + AGY_EXTRA_COMMANDS
+            src == "omp" || src == "pi" ->
+                BASE_BUILT_IN_COMMANDS + SWITCH_COMMAND
+            else ->
+                BASE_BUILT_IN_COMMANDS
         }
     }
 

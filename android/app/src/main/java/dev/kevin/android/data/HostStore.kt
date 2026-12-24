@@ -99,6 +99,12 @@ class HostStore(context: Context) {
         prefs.edit().putBoolean(KEY_REMOTE_LOGS, enabled).apply()
     }
 
+    fun isShowSwimlanesEnabled(): Boolean = prefs.getBoolean(KEY_SHOW_SWIMLANES, true)
+
+    fun setShowSwimlanesEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_SWIMLANES, enabled).apply()
+    }
+
     fun getOrCreateFastEdgeDeviceKeyPair(): NoiseIK.KeyPair {
         val existingB64 = prefs.getString(KEY_FAST_EDGE_DEVICE_PRIV, null)
         if (!existingB64.isNullOrBlank()) {
@@ -241,6 +247,7 @@ class HostStore(context: Context) {
         private const val KEY_CUSTOM_TITLES = "custom_titles_v1"
         private const val KEY_PROMPT_SNIPPETS = "prompt_snippets_v1"
         private const val KEY_KEV_CONFIG = "kev_endpoint_config_v1"
+        private const val KEY_SHOW_SWIMLANES = "show_swimlanes_v1"
 
         val DEFAULT_SNIPPETS: List<PromptSnippet> = listOf(
             PromptSnippet(

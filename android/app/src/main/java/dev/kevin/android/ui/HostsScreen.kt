@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
@@ -98,6 +99,8 @@ fun HostsScreen(
     onToggleRemoteLogs: (Boolean) -> Unit = {},
     onFlushRemoteLogs: () -> Unit = {},
     onOpenReportBug: () -> Unit = {},
+    showSwimlanes: Boolean = true,
+    onToggleShowSwimlanes: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     var editingHost by remember { mutableStateOf<HostProfile?>(null) }
@@ -289,6 +292,45 @@ fun HostsScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = KevinColors.Surface),
+                    border = BorderStroke(1.dp, KevinColors.Border),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Hub,
+                            contentDescription = null,
+                            tint = if (showSwimlanes) KevinColors.Accent else KevinColors.TextSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Show Subagent Swimlanes",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = KevinColors.TextPrimary,
+                            )
+                            Text(
+                                text = "Display collapsible swarm & subagent lanes in Agents list",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KevinColors.TextSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = showSwimlanes,
+                            onCheckedChange = onToggleShowSwimlanes,
+                        )
                     }
                 }
             }

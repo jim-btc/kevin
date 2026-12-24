@@ -335,6 +335,12 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _bugReportError = MutableStateFlow<String?>(null)
     val bugReportError: StateFlow<String?> = _bugReportError
 
+    private val _showSwimlanes = MutableStateFlow(hostStore.isShowSwimlanesEnabled())
+    val showSwimlanes: StateFlow<Boolean> = _showSwimlanes
+
+    @Volatile
+    private var seenSelectedSurfaceId: String? = null
+
     @Volatile
     private var isRefreshingDiffstats: Boolean = false
     @Volatile
@@ -424,7 +430,38 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             agents.collect { list ->
                 checkWatchedKevTargetsForReportBack(list)
+                checkSelectedAgentStillAlive(list)
             }
+        }
+    }
+
+    fun setShowSwimlanes(enabled: Boolean) {
+        hostStore.setShowSwimlanesEnabled(enabled)
+        _showSwimlanes.value = enabled
+    }
+
+    /**
+     * Automatically returns to the Agents list if the currently open agent pane exits
+     * while connected (ported from upstream `STRML/kevin` commit `d42c3b8`).
+     */
+    private fun checkSelectedAgentStillAlive(list: List<AgentItem>) {
+        val sid = _selectedSurfaceId.value
+        if (sid == null) {
+            seenSelectedSurfaceId = null
+            return
+        }
+        val exists = list.any { it.surfaceId == sid }
+        if (exists) {
+            seenSelectedSurfaceId = sid
+            return
+        }
+        if (seenSelectedSurfaceId == sid &&
+            _connectionState.value is ConnectionState.Connected &&
+            !_isReconnecting.value
+        ) {
+            seenSelectedSurfaceId = null
+            closeAgentDetail()
+            showToast("Session exited — returned to Agents")
         }
     }
 
