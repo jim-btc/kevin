@@ -60,3 +60,66 @@ object AgentSearchFilter {
         }
     }
 }
+
+/**
+ * Holds row order steady while the user is scrolled mid-list in the Agents screen so background
+ * activity updates don't jump rows under their finger (ported from upstream 5e2642e / 0d33d3f /
+ * 2cecc25 / 7a4fa3e).
+ *
+ * - At the top of the list (`!isFrozen`), live order passes through and refreshes captured ranks.
+ * - While scrolled mid-list (`isFrozen`), existing rows stay in their captured slots, newly joined
+ *   rows append cleanly at the end without shuffling existing rows, and disappeared rows drop out.
+ * - Search/filter changes or explicit pin/unpin toggles on visible rows immediately refresh order;
+ *   unrelated pin prunes for disappeared agents do NOT break the freeze.
+ */
+data class FrozenAgentOrderState(
+    val ranks: Map<String, Int> = emptyMap(),
+    val pinnedVisibleIds: Set<String> = emptySet(),
+    val filterSignature: String = "",
+)
+
+object AgentOrderFreezer {
+    fun stabilize(
+        agents: List<AgentItem>,
+        isFrozen: Boolean,
+        pinnedSurfaceIds: Set<String>,
+        filterSignature: String,
+        previousState: FrozenAgentOrderState,
+    ): Pair<List<AgentItem>, FrozenAgentOrderState> {
+        val currentIds = agents.mapTo(HashSet(agents.size)) { it.surfaceId }
+        val visiblePins = pinnedSurfaceIds.filterTo(HashSet()) { it in currentIds }
+        val prevStillVisiblePins = previousState.pinnedVisibleIds.filterTo(HashSet()) { it in currentIds }
+
+        val pinChangedForVisible = previousState.ranks.isNotEmpty() && visiblePins != prevStillVisiblePins
+        val filterChanged = previousState.ranks.isNotEmpty() && filterSignature != previousState.filterSignature
+
+        if (!isFrozen || previousState.ranks.isEmpty() || pinChangedForVisible || filterChanged) {
+            val freshRanks = LinkedHashMap<String, Int>(agents.size)
+            agents.forEachIndexed { idx, agent ->
+                freshRanks[agent.surfaceId] = idx
+            }
+            return agents to FrozenAgentOrderState(
+                ranks = freshRanks,
+                pinnedVisibleIds = visiblePins,
+                filterSignature = filterSignature,
+            )
+        }
+
+        // Frozen: hold existing rows in their captured slots and append newly arrived rows cleanly.
+        val nextRanks = LinkedHashMap(previousState.ranks)
+        var nextRank = (nextRanks.values.maxOrNull() ?: -1) + 1
+        for (agent in agents) {
+            if (agent.surfaceId !in nextRanks) {
+                nextRanks[agent.surfaceId] = nextRank++
+            }
+        }
+        val stabilized = agents.sortedWith(
+            compareBy<AgentItem> { nextRanks[it.surfaceId] ?: Int.MAX_VALUE }
+        )
+        return stabilized to FrozenAgentOrderState(
+            ranks = nextRanks,
+            pinnedVisibleIds = visiblePins,
+            filterSignature = filterSignature,
+        )
+    }
+}

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,6 +54,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,10 +72,12 @@ import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.AgentFilterMode
 import dev.kevin.android.model.AgentItem
+import dev.kevin.android.model.AgentOrderFreezer
 import dev.kevin.android.model.AgentSearchFilter
 import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ConnectionState
+import dev.kevin.android.model.FrozenAgentOrderState
 import dev.kevin.android.model.HostProfile
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.model.SwarmRoomSnapshot
@@ -138,6 +142,14 @@ fun AgentsScreen(
         wasCreating = isCreatingAgent
     }
 
+    val listState = rememberLazyListState()
+    val isScrolledMidList by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0
+        }
+    }
+    val frozenOrderRef = remember { arrayOf(FrozenAgentOrderState()) }
+
     val filterCounts = remember(agents) { AgentSearchFilter.countByMode(agents) }
     val filterOptions = remember(filterCounts) {
         AgentFilterMode.entries.map { mode ->
@@ -148,8 +160,22 @@ fun AgentsScreen(
             )
         }
     }
-    val filteredAgents = remember(agents, searchQuery, selectedFilterMode, customTitles) {
+    val rawFilteredAgents = remember(agents, searchQuery, selectedFilterMode, customTitles) {
         AgentSearchFilter.filter(agents, searchQuery, selectedFilterMode, customTitles)
+    }
+    val filterSignature = remember(searchQuery, selectedFilterMode) {
+        "${selectedFilterMode.name}|${searchQuery.trim()}"
+    }
+    val filteredAgents = remember(rawFilteredAgents, isScrolledMidList, pinnedSurfaceIds, filterSignature) {
+        val (stabilized, nextState) = AgentOrderFreezer.stabilize(
+            agents = rawFilteredAgents,
+            isFrozen = isScrolledMidList,
+            pinnedSurfaceIds = pinnedSurfaceIds,
+            filterSignature = filterSignature,
+            previousState = frozenOrderRef[0],
+        )
+        frozenOrderRef[0] = nextState
+        stabilized
     }
     val filteredIds = remember(filteredAgents) {
         filteredAgents.mapTo(HashSet()) { it.surfaceId }
@@ -182,6 +208,7 @@ fun AgentsScreen(
             .background(KevinColors.Background),
     ) {
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

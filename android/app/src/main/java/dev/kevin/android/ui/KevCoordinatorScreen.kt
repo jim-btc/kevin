@@ -808,7 +808,9 @@ private fun KevStandardChatView(
                     OutlinedTextField(
                         value = draft,
                         onValueChange = onDraftChange,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(max = 132.dp),
                         placeholder = {
                             Text(
                                 text = "Ask Kev about your fleet…",
@@ -1144,45 +1146,53 @@ private fun KevStagedActionCard(
                 }
             }
 
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Target: ${staged.targetAgentName}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = ChatVisualPalette.TextPrimary,
-                )
-                if (staged.reason.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = staged.reason,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ChatVisualPalette.MutedInk,
+                        text = "Target: ${staged.targetAgentName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ChatVisualPalette.TextPrimary,
                     )
+                    if (staged.reason.isNotBlank()) {
+                        Text(
+                            text = staged.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ChatVisualPalette.MutedInk,
+                        )
+                    }
                 }
-            }
 
-            if (staged.payload.isNotBlank() || !staged.choiceKey.isNullOrBlank()) {
-                Surface(
-                    color = ChatVisualPalette.TerminalBlockBackground,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, ChatVisualPalette.TerminalBlockBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                if (staged.payload.isNotBlank() || !staged.choiceKey.isNullOrBlank()) {
+                    Surface(
+                        color = ChatVisualPalette.TerminalBlockBackground,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ChatVisualPalette.TerminalBlockBorder),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (!staged.choiceKey.isNullOrBlank()) {
-                            Text(
-                                text = "Choice: ${staged.choiceKey}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ChatVisualPalette.Emerald,
-                            )
-                        }
-                        if (staged.payload.isNotBlank()) {
-                            Text(
-                                text = staged.payload,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = ChatVisualPalette.TextPrimary,
-                            )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (!staged.choiceKey.isNullOrBlank()) {
+                                Text(
+                                    text = "Choice: ${staged.choiceKey}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ChatVisualPalette.Emerald,
+                                )
+                            }
+                            if (staged.payload.isNotBlank()) {
+                                Text(
+                                    text = staged.payload,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = ChatVisualPalette.TextPrimary,
+                                )
+                            }
                         }
                     }
                 }
@@ -1392,198 +1402,219 @@ private fun KevDriveModeView(
             Spacer(Modifier.height(12.dp))
         }
 
-        // Large readable reply card
-        Surface(
-            color = ChatVisualPalette.SurfaceElevated,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, ChatVisualPalette.DividerLine),
+        // Middle flexible content area so bottom Mic / Mute controls stay pinned on all screens
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                when {
-                    state.isThinking -> {
-                        Text(
-                            text = "Checking your Mac fleet…",
-                            style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp),
-                            color = ChatVisualPalette.Emerald,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                    !latestKevReply.isNullOrBlank() -> {
-                        Text(
-                            text = latestKevReply,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = 21.sp,
-                                lineHeight = 30.sp,
-                            ),
-                            color = ChatVisualPalette.TextPrimary,
-                            textAlign = TextAlign.Start,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    else -> {
-                        Text(
-                            text = "Tap the orb below and ask Kev what's running, what's blocked, or to stage a reply.",
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                fontSize = 20.sp,
-                                lineHeight = 28.sp,
-                            ),
-                            color = ChatVisualPalette.MutedInk,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Huge safety confirmation controls when an action is staged
-        state.stagedAction?.let { staged ->
-            Spacer(Modifier.height(14.dp))
-            val isDestructive = staged.kind == KevStagedActionKind.STOP_AGENT
+            // Large readable reply card
             Surface(
-                color = ChatVisualPalette.ApprovalCardBackground,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(
-                    2.dp,
-                    if (isDestructive) ChatVisualPalette.RosePillBorder else ChatVisualPalette.AmberPillBorder,
-                ),
-                modifier = Modifier.fillMaxWidth(),
+                color = ChatVisualPalette.SurfaceElevated,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, ChatVisualPalette.DividerLine),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = "${stagedActionLabel(staged.kind)} → ${staged.targetAgentName}",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = if (isDestructive) KevinColors.StatusError else ChatVisualPalette.AmberInk,
-                    )
-                    if (staged.payload.isNotBlank()) {
-                        Text(
-                            text = staged.payload,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = ChatVisualPalette.TextPrimary,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onCancelStaged,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 60.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.5.dp, ChatVisualPalette.ApprovalSecondaryBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = ChatVisualPalette.ApprovalSecondaryFill,
-                                contentColor = ChatVisualPalette.TextPrimary,
-                            ),
-                        ) {
+                    when {
+                        state.isThinking -> {
                             Text(
-                                text = "CANCEL",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                text = "Checking your Mac fleet…",
+                                style = MaterialTheme.typography.titleLarge.copy(fontSize = 22.sp),
+                                color = ChatVisualPalette.Emerald,
+                                textAlign = TextAlign.Center,
                             )
                         }
-                        Button(
-                            onClick = onConfirmStaged,
+                        !latestKevReply.isNullOrBlank() -> {
+                            Text(
+                                text = latestKevReply,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = 21.sp,
+                                    lineHeight = 30.sp,
+                                ),
+                                color = ChatVisualPalette.TextPrimary,
+                                textAlign = TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Tap the orb below and ask Kev what's running, what's blocked, or to stage a reply.",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 20.sp,
+                                    lineHeight = 28.sp,
+                                ),
+                                color = ChatVisualPalette.MutedInk,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Huge safety confirmation controls when an action is staged (bounded body so buttons stay visible)
+            state.stagedAction?.let { staged ->
+                val isDestructive = staged.kind == KevStagedActionKind.STOP_AGENT
+                Surface(
+                    color = ChatVisualPalette.ApprovalCardBackground,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(
+                        2.dp,
+                        if (isDestructive) ChatVisualPalette.RosePillBorder else ChatVisualPalette.AmberPillBorder,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(
                             modifier = Modifier
-                                .weight(1.3f)
-                                .heightIn(min = 60.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isDestructive) KevinColors.StatusError else ChatVisualPalette.Emerald,
-                                contentColor = if (isDestructive) Color.White else ChatVisualPalette.EmeraldOnAccent,
-                            ),
+                                .fillMaxWidth()
+                                .heightIn(max = 110.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "CONFIRM",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                text = "${stagedActionLabel(staged.kind)} → ${staged.targetAgentName}",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (isDestructive) KevinColors.StatusError else ChatVisualPalette.AmberInk,
                             )
+                            if (staged.payload.isNotBlank()) {
+                                Text(
+                                    text = staged.payload,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = ChatVisualPalette.TextPrimary,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onCancelStaged,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.5.dp, ChatVisualPalette.ApprovalSecondaryBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = ChatVisualPalette.ApprovalSecondaryFill,
+                                    contentColor = ChatVisualPalette.TextPrimary,
+                                ),
+                            ) {
+                                Text(
+                                    text = "CANCEL",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                )
+                            }
+                            Button(
+                                onClick = onConfirmStaged,
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .heightIn(min = 56.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isDestructive) KevinColors.StatusError else ChatVisualPalette.Emerald,
+                                    contentColor = if (isDestructive) Color.White else ChatVisualPalette.EmeraldOnAccent,
+                                ),
+                            ) {
+                                Text(
+                                    text = "CONFIRM",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
 
-        // Huge centered pulsing Mic / Barge-In orb
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.size(184.dp),
+        // Pinned bottom Drive Mode control dock (Mic orb + live status + Mute button)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Box(
-                modifier = Modifier
-                    .size(154.dp)
-                    .scale(haloScale)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                ChatVisualPalette.Emerald.copy(alpha = if (isSpeaking || isListening) 0.38f else 0.20f),
-                                Color.Transparent,
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(if (state.stagedAction != null) 144.dp else 184.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (state.stagedAction != null) 120.dp else 154.dp)
+                        .scale(haloScale)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    ChatVisualPalette.Emerald.copy(alpha = if (isSpeaking || isListening) 0.38f else 0.20f),
+                                    Color.Transparent,
+                                ),
                             ),
                         ),
-                    ),
-            )
-            Surface(
-                onClick = onMicTap,
-                enabled = !state.isThinking,
-                shape = CircleShape,
-                color = if (isListening) ChatVisualPalette.Emerald else ChatVisualPalette.EmeraldPillFill,
-                border = BorderStroke(2.5.dp, ChatVisualPalette.Emerald),
-                modifier = Modifier.size(134.dp),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = "Tap to speak to Kev",
-                        tint = if (isListening) ChatVisualPalette.EmeraldOnAccent else ChatVisualPalette.Emerald,
-                        modifier = Modifier.size(54.dp),
-                    )
+                )
+                Surface(
+                    onClick = onMicTap,
+                    enabled = !state.isThinking,
+                    shape = CircleShape,
+                    color = if (isListening) ChatVisualPalette.Emerald else ChatVisualPalette.EmeraldPillFill,
+                    border = BorderStroke(2.5.dp, ChatVisualPalette.Emerald),
+                    modifier = Modifier.size(if (state.stagedAction != null) 104.dp else 134.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Mic,
+                            contentDescription = "Tap to speak to Kev",
+                            tint = if (isListening) ChatVisualPalette.EmeraldOnAccent else ChatVisualPalette.Emerald,
+                            modifier = Modifier.size(if (state.stagedAction != null) 42.dp else 54.dp),
+                        )
+                    }
                 }
             }
-        }
 
-        Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
-        Text(
-            text = when {
-                isListening -> "Listening…"
-                isSpeaking -> "Speaking — tap orb to interrupt"
-                state.isThinking -> "Thinking…"
-                else -> "Tap orb to speak"
-            },
-            style = MaterialTheme.typography.titleSmall,
-            color = if (isSpeaking || isListening) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
-        )
+            Text(
+                text = when {
+                    isListening -> "Listening…"
+                    isSpeaking -> "Speaking — tap orb to interrupt"
+                    state.isThinking -> "Thinking…"
+                    else -> "Tap orb to speak"
+                },
+                style = MaterialTheme.typography.titleSmall,
+                color = if (isSpeaking || isListening) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
 
-        if (isSpeaking) {
-            Spacer(Modifier.height(10.dp))
-            TextButton(onClick = onStopSpeaking) {
-                Icon(
-                    imageVector = Icons.Rounded.Stop,
-                    contentDescription = null,
-                    tint = KevinColors.StatusError,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Mute Kev",
-                    color = KevinColors.StatusError,
-                )
+            if (isSpeaking) {
+                Spacer(Modifier.height(6.dp))
+                TextButton(onClick = onStopSpeaking) {
+                    Icon(
+                        imageVector = Icons.Rounded.Stop,
+                        contentDescription = null,
+                        tint = KevinColors.StatusError,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Mute Kev",
+                        color = KevinColors.StatusError,
+                    )
+                }
             }
         }
     }

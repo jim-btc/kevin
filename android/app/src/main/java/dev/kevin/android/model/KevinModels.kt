@@ -232,7 +232,15 @@ data class ActionQueueItem(
 
 data class DismissedBlockedEntry(
     val fingerprint: String? = null,
+    val fallbackSummary: String? = null,
     val dismissedAtMs: Long = 0L,
+    val dismissEpoch: Long = 0L,
+)
+
+data class PromptReconcileResult(
+    val prompts: Map<String, PromptSnapshot>,
+    val dismissed: Map<String, DismissedBlockedEntry>,
+    val accepted: Boolean,
 )
 
 /**
@@ -248,12 +256,104 @@ object ActionQueueEngine {
         status: AgentStatus,
         prompt: PromptSnapshot?,
         dismissedBlocked: Map<String, DismissedBlockedEntry>,
+        agentSummary: String? = null,
     ): Boolean {
         if (status != AgentStatus.BLOCKED) return false
         val entry = dismissedBlocked[surfaceId] ?: return false
         if (prompt == null) return true
-        if (entry.fingerprint == null) return true
+        if (entry.fingerprint == null) {
+            val savedSummary = entry.fallbackSummary?.trim().orEmpty()
+            val liveSummary = agentSummary?.trim().orEmpty()
+            return savedSummary.isEmpty() || liveSummary.isEmpty() || savedSummary == liveSummary
+        }
         return prompt.fingerprint == entry.fingerprint
+    }
+
+    /**
+     * Reconciles a live terminal prompt read against active dismissals and per-surface read epochs
+     * (ported from upstream ActionQueueStore 85b842b / 3622381 / ce00a38).
+     *
+     * Rules:
+     * - A live read that started before a dismissal (`readEpoch < existing.dismissEpoch`) is stale
+     *   and discarded so it can never resurrect a dismissed prompt.
+     * - Idle terminal reads automatically dismiss the stale blocked badge.
+     * - If the user dismissed before a prompt finished enriching (`existing.fingerprint == null`),
+     *   a post-dismissal read anchors that fingerprint unless the agent summary already moved on.
+     * - Only a post-dismissal read with a distinct prompt fingerprint clears the dismissal.
+     */
+    fun reconcileLivePromptRead(
+        surfaceId: String,
+        snap: PromptSnapshot,
+        readEpoch: Long,
+        prompts: Map<String, PromptSnapshot>,
+        dismissedBlocked: Map<String, DismissedBlockedEntry>,
+        agentSummary: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PromptReconcileResult {
+        val existing = dismissedBlocked[surfaceId]
+        if (existing != null && readEpoch < existing.dismissEpoch) {
+            return PromptReconcileResult(prompts, dismissedBlocked, accepted = false)
+        }
+        if (snap.isIdleTerminal) {
+            val nextDismissed = dismissedBlocked + (
+                surfaceId to DismissedBlockedEntry(
+                    fingerprint = snap.fingerprint,
+                    fallbackSummary = agentSummary,
+                    dismissedAtMs = nowMs,
+                    dismissEpoch = maxOf(readEpoch, existing?.dismissEpoch ?: 0L),
+                )
+            )
+            return PromptReconcileResult(
+                prompts = prompts - surfaceId,
+                dismissed = nextDismissed,
+                accepted = true,
+            )
+        }
+
+        if (existing != null) {
+            if (existing.fingerprint == null) {
+                val savedSummary = existing.fallbackSummary?.trim().orEmpty()
+                val liveSummary = agentSummary?.trim().orEmpty()
+                val summaryChanged = savedSummary.isNotEmpty() && liveSummary.isNotEmpty() && savedSummary != liveSummary
+                if (readEpoch > existing.dismissEpoch && summaryChanged) {
+                    return PromptReconcileResult(
+                        prompts = prompts + (surfaceId to snap),
+                        dismissed = dismissedBlocked - surfaceId,
+                        accepted = true,
+                    )
+                }
+                // Anchor the dismissed prompt's fingerprint so subsequent syncs stay dismissed.
+                val anchored = existing.copy(fingerprint = snap.fingerprint)
+                return PromptReconcileResult(
+                    prompts = prompts + (surfaceId to snap),
+                    dismissed = dismissedBlocked + (surfaceId to anchored),
+                    accepted = true,
+                )
+            }
+            if (snap.fingerprint == existing.fingerprint) {
+                return PromptReconcileResult(
+                    prompts = prompts + (surfaceId to snap),
+                    dismissed = dismissedBlocked,
+                    accepted = true,
+                )
+            }
+            // Different fingerprint: only replace & un-dismiss if this read began after dismissal.
+            return if (readEpoch > existing.dismissEpoch) {
+                PromptReconcileResult(
+                    prompts = prompts + (surfaceId to snap),
+                    dismissed = dismissedBlocked - surfaceId,
+                    accepted = true,
+                )
+            } else {
+                PromptReconcileResult(prompts, dismissedBlocked, accepted = false)
+            }
+        }
+
+        return PromptReconcileResult(
+            prompts = prompts + (surfaceId to snap),
+            dismissed = dismissedBlocked,
+            accepted = true,
+        )
     }
 
     fun pruneDismissedBlocked(
@@ -275,7 +375,7 @@ object ActionQueueEngine {
             val prompt = promptsBySurface[agent.surfaceId]
             val kind = when {
                 agent.status == AgentStatus.BLOCKED -> {
-                    if (isBlockedDismissed(agent.surfaceId, agent.status, prompt, dismissedBlocked)) {
+                    if (isBlockedDismissed(agent.surfaceId, agent.status, prompt, dismissedBlocked, agent.summary?.text)) {
                         null
                     } else {
                         ActionQueueKind.BLOCKED

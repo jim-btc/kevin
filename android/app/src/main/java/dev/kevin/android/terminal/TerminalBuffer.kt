@@ -126,28 +126,62 @@ class TerminalBuffer(
         val targetRows = newRows.coerceIn(4, 200)
         if (targetCols == cols && targetRows == rows) return
 
-        // When shrinking vertically (e.g. keyboard rising), push top overflow rows above the cursor
-        // into scrollback instead of chopping off the bottom lines where the active prompt lives.
-        if (!usingAltScreen && targetRows < rows && cursorRow >= targetRows) {
-            val overflow = cursorRow - (targetRows - 1)
-            for (r in 0 until overflow) {
-                scrollback.addLast(TerminalLine(mainGrid[r].toList()))
-                while (scrollback.size > maxScrollback) {
-                    scrollback.removeFirst()
+        // When shrinking vertically (e.g. keyboard rising or 1-row nudge), push top overflow rows
+        // above the lowest live content row into scrollback instead of chopping off active lines.
+        if (!usingAltScreen && targetRows < rows) {
+            val effectiveBottom = max(cursorRow, lastNonBlankRow(mainGrid))
+            if (effectiveBottom >= targetRows) {
+                val overflow = effectiveBottom - (targetRows - 1)
+                for (r in 0 until overflow) {
+                    scrollback.addLast(TerminalLine(mainGrid[r].toList()))
+                    while (scrollback.size > maxScrollback) {
+                        scrollback.removeFirst()
+                    }
+                }
+                val shifted = createGrid(targetRows, targetCols)
+                for (r in 0 until targetRows) {
+                    val srcRow = r + overflow
+                    if (srcRow < mainGrid.size) {
+                        val copyCols = min(mainGrid[srcRow].size, targetCols)
+                        for (c in 0 until copyCols) {
+                            shifted[r][c] = mainGrid[srcRow][c]
+                        }
+                    }
+                }
+                mainGrid = shifted
+                cursorRow = (cursorRow - overflow).coerceIn(0, targetRows - 1)
+            } else {
+                mainGrid = copyGrid(mainGrid, targetRows, targetCols)
+                cursorRow = cursorRow.coerceIn(0, targetRows - 1)
+            }
+        } else if (!usingAltScreen && targetRows > rows && scrollback.isNotEmpty()) {
+            // When growing vertically (e.g. keyboard dismissing or recovering from a 1-row nudge),
+            // pull recently pushed lines back out of scrollback so height transitions stay lossless.
+            val pulled = min(targetRows - rows, scrollback.size)
+            val restoredTop = ArrayList<TerminalLine>(pulled)
+            repeat(pulled) {
+                restoredTop.add(scrollback.removeLast())
+            }
+            restoredTop.reverse()
+            val grown = createGrid(targetRows, targetCols)
+            for (r in 0 until pulled) {
+                val lineCells = restoredTop[r].cells
+                val copyCols = min(lineCells.size, targetCols)
+                for (c in 0 until copyCols) {
+                    grown[r][c] = lineCells[c]
                 }
             }
-            val shifted = createGrid(targetRows, targetCols)
-            for (r in 0 until targetRows) {
-                val srcRow = r + overflow
-                if (srcRow < mainGrid.size) {
-                    val copyCols = min(mainGrid[srcRow].size, targetCols)
+            for (r in mainGrid.indices) {
+                val dstRow = r + pulled
+                if (dstRow < targetRows) {
+                    val copyCols = min(mainGrid[r].size, targetCols)
                     for (c in 0 until copyCols) {
-                        shifted[r][c] = mainGrid[srcRow][c]
+                        grown[dstRow][c] = mainGrid[r][c]
                     }
                 }
             }
-            mainGrid = shifted
-            cursorRow = (cursorRow - overflow).coerceIn(0, targetRows - 1)
+            mainGrid = grown
+            cursorRow = (cursorRow + pulled).coerceIn(0, targetRows - 1)
         } else {
             mainGrid = copyGrid(mainGrid, targetRows, targetCols)
             cursorRow = cursorRow.coerceIn(0, targetRows - 1)
@@ -160,6 +194,13 @@ class TerminalBuffer(
         scrollBottom = rows - 1
         cursorCol = cursorCol.coerceIn(0, cols - 1)
         pendingWrap = false
+    }
+
+    private fun lastNonBlankRow(grid: Array<Array<TerminalCell>>): Int {
+        for (r in grid.lastIndex downTo 0) {
+            if (grid[r].any { it.ch != ' ' }) return r
+        }
+        return -1
     }
 
     @Synchronized

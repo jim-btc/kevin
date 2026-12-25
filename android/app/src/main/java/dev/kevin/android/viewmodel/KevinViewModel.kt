@@ -173,6 +173,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _transcriptCache = MutableStateFlow<Map<String, CachedTranscriptPath>>(emptyMap())
     private val _pendingEchoesBySurface = MutableStateFlow<Map<String, List<PendingChatEcho>>>(emptyMap())
     private val flushAfterStopJobs = ConcurrentHashMap<String, Job>()
+    private val inFlightEnrichJobs = ConcurrentHashMap<String, Job>()
+    private val promptEpochCounter = java.util.concurrent.atomic.AtomicLong(0L)
     private val enrichSemaphore = Semaphore(MAX_CONCURRENT_ENRICHMENTS)
     private var prevBlockedSurfaceIds: Set<String> = emptySet()
 
@@ -961,6 +963,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         unixBridge = null
         ssh.disconnect()
         _promptsBySurface.value = emptyMap()
+        inFlightEnrichJobs.values.forEach { it.cancel() }
+        inFlightEnrichJobs.clear()
+        _enrichingSurfaces.value = emptySet()
         if (!preserveUiForSameHostReconnect) {
             _cmuxGrids.value = emptyMap()
             _rawCmuxAgents.value = emptyList()
@@ -1062,10 +1067,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                             .map { it.agent.surfaceId }
                         for (sid in blockedIds) {
                             launch {
+                                val readEpoch = promptEpochCounter.incrementAndGet()
                                 runCatching { cmux?.readLiveGrid(sid) }
                                     .getOrNull()
                                     ?.let { grid ->
-                                        applyParsedPrompt(sid, PromptParser.parse(grid))
+                                        applyParsedPrompt(sid, PromptParser.parse(grid), readEpoch)
                                     }
                             }
                         }
@@ -1592,10 +1598,15 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissBlockedPrompt(surfaceId: String) {
         val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
         val fingerprint = _promptsBySurface.value[surfaceId]?.fingerprint
+        val dismissEpoch = promptEpochCounter.incrementAndGet()
+        inFlightEnrichJobs.remove(surfaceId)?.cancel()
+        _enrichingSurfaces.update { it - surfaceId }
         _dismissedBlocked.update {
             it + (surfaceId to DismissedBlockedEntry(
                 fingerprint = fingerprint,
+                fallbackSummary = agent?.summary?.text,
                 dismissedAtMs = System.currentTimeMillis(),
+                dismissEpoch = dismissEpoch,
             ))
         }
         _promptsBySurface.update { it - surfaceId }
@@ -1666,26 +1677,23 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyParsedPrompt(surfaceId: String, snap: PromptSnapshot) {
-        if (snap.isIdleTerminal) {
-            _dismissedBlocked.update {
-                it + (surfaceId to DismissedBlockedEntry(
-                    fingerprint = snap.fingerprint,
-                    dismissedAtMs = System.currentTimeMillis(),
-                ))
-            }
-            _promptsBySurface.update { it - surfaceId }
-        } else {
-            _dismissedBlocked.update { current ->
-                val existing = current[surfaceId]
-                if (existing != null && existing.fingerprint != null && snap.fingerprint != existing.fingerprint) {
-                    current - surfaceId
-                } else {
-                    current
-                }
-            }
-            _promptsBySurface.update { it + (surfaceId to snap) }
-        }
+    private fun applyParsedPrompt(
+        surfaceId: String,
+        snap: PromptSnapshot,
+        readEpoch: Long = promptEpochCounter.incrementAndGet(),
+    ) {
+        val agentSummary = agents.value.firstOrNull { it.surfaceId == surfaceId }?.summary?.text
+        val result = ActionQueueEngine.reconcileLivePromptRead(
+            surfaceId = surfaceId,
+            snap = snap,
+            readEpoch = readEpoch,
+            prompts = _promptsBySurface.value,
+            dismissedBlocked = _dismissedBlocked.value,
+            agentSummary = agentSummary,
+        )
+        if (!result.accepted) return
+        _dismissedBlocked.value = result.dismissed
+        _promptsBySurface.value = result.prompts
     }
 
     fun markAllRead() {
@@ -1720,19 +1728,22 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         if (!acquired) return
-        viewModelScope.launch(Dispatchers.IO) {
+        val readEpoch = promptEpochCounter.incrementAndGet()
+        val job = viewModelScope.launch(Dispatchers.IO) {
             try {
                 enrichSemaphore.withPermit {
                     val grid = cClient.readLiveGrid(surfaceId)
                     if (grid != null) {
-                        applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                        applyParsedPrompt(surfaceId, PromptParser.parse(grid), readEpoch)
                     }
                 }
             } catch (_: Throwable) {
             } finally {
+                inFlightEnrichJobs.remove(surfaceId)
                 _enrichingSurfaces.update { it - surfaceId }
             }
         }
+        inFlightEnrichJobs[surfaceId] = job
     }
 
     fun submitPromptChoice(surfaceId: String, choice: PromptChoice) {
@@ -1741,6 +1752,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             val res = cmux?.submitVerifiedChoice(surfaceId, snapshot.fingerprint, choice.key)
                 ?: Result.failure(IllegalStateException("cmux not connected"))
             res.onSuccess {
+                promptEpochCounter.incrementAndGet()
+                inFlightEnrichJobs.remove(surfaceId)?.cancel()
                 showToast("Sent \"${choice.label}\"")
                 _promptsBySurface.update { it - surfaceId }
                 cmux?.refreshInventory()
@@ -1786,9 +1799,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
             // Fetch live grid in parallel so slow cmux frames never block transcript loading
             launch {
+                val readEpoch = promptEpochCounter.incrementAndGet()
                 runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
                     if (_selectedSurfaceId.value == surfaceId) {
-                        applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                        applyParsedPrompt(surfaceId, PromptParser.parse(grid), readEpoch)
                     }
                 }
             }
@@ -1920,9 +1934,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 runWithMinRefreshDuration {
                     launch {
+                        val readEpoch = promptEpochCounter.incrementAndGet()
                         runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
                             if (_selectedSurfaceId.value == surfaceId) {
-                                applyParsedPrompt(surfaceId, PromptParser.parse(grid))
+                                applyParsedPrompt(surfaceId, PromptParser.parse(grid), readEpoch)
                             }
                         }
                     }
