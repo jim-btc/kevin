@@ -1,4 +1,5 @@
 import Foundation
+import HeelerSSH
 import Synchronization
 import Testing
 
@@ -9,7 +10,9 @@ actor ScriptedCmuxChannel: WindowsTerminalExecChannel {
     private(set) var written: [Data] = []
     private(set) var isClosed = false
     private(set) var isClosing = false
+    private(set) var closeCount = 0
     private var holdsClose = false
+    private var leavesReadPendingOnClose = false
     private var closes: [CheckedContinuation<Void, Never>] = []
     private var failsWrites = false
     private var holdsWrites = false
@@ -20,6 +23,8 @@ actor ScriptedCmuxChannel: WindowsTerminalExecChannel {
     private var ended = false
     private var reader: CheckedContinuation<Data?, any Error>?
     private var silence: Task<Void, Never>?
+    private var closeReadError: (any Error)?
+    private var queuedReadError: (any Error)?
 
     func write(_ data: Data, timeout: Duration) async throws {
         timeouts.append(timeout)
@@ -56,6 +61,11 @@ actor ScriptedCmuxChannel: WindowsTerminalExecChannel {
 
     func read(maximumBytes: Int, timeout: Duration) async throws -> Data? {
         if !pending.isEmpty { return pending.removeFirst() }
+        if let queued = queuedReadError {
+            queuedReadError = nil
+            throw queued
+        }
+        if isClosed, let closeReadError { throw closeReadError }
         if ended || isClosed { return nil }
         return try await withCheckedThrowingContinuation { continuation in
             reader = continuation
@@ -63,6 +73,24 @@ actor ScriptedCmuxChannel: WindowsTerminalExecChannel {
                 guard (try? await Task.sleep(for: timeout)) != nil else { return }
                 expire()
             }
+        }
+    }
+
+    func leaveReadPendingOnClose() {
+        leavesReadPendingOnClose = true
+    }
+
+    func failReadsOnClose(with error: any Error) {
+        closeReadError = error
+    }
+
+    func failRead(with error: any Error) {
+        if let waiting = reader {
+            silence?.cancel()
+            reader = nil
+            waiting.resume(throwing: error)
+        } else {
+            queuedReadError = error
         }
     }
 
@@ -84,7 +112,19 @@ actor ScriptedCmuxChannel: WindowsTerminalExecChannel {
         isClosing = true
         if holdsClose { await withCheckedContinuation { closes.append($0) } }
         isClosed = true
-        deliver(nil)
+        closeCount += 1
+        if leavesReadPendingOnClose {
+            return
+        }
+        if let closeReadError {
+            if let waiting = reader {
+                silence?.cancel()
+                reader = nil
+                waiting.resume(throwing: closeReadError)
+            }
+        } else {
+            deliver(nil)
+        }
     }
 
     func holdClose() { holdsClose = true }
@@ -219,11 +259,12 @@ final class SteppedClock: Sendable {
         pingInterval: Duration = .seconds(60),
         silenceLimit: Duration = .seconds(30),
         replyLimit: Duration = .seconds(30),
-        clock: SteppedClock = SteppedClock()
+        clock: SteppedClock = SteppedClock(),
+        logSpool: AppLogSpool = .shared
     ) async throws -> Started {
         let session = CmuxHostLoopSession(
             exec: ScriptedCmuxExec([channel]), viewports: viewports, pingInterval: pingInterval,
-            silenceLimit: silenceLimit, replyLimit: replyLimit, now: { clock.now })
+            silenceLimit: silenceLimit, replyLimit: replyLimit, now: { clock.now }, logSpool: logSpool)
         return Started(session: session, channel: channel, events: try await session.events())
     }
 
@@ -1362,5 +1403,254 @@ final class SteppedClock: Sendable {
         _ = try await started.next()
         #expect(await started.session.currentLatency == nil)
         await started.session.stop()
+    }
+
+    enum StreamDropError: String, CaseIterable, Sendable {
+        case connectionInvalidated
+        case sshChannelFailed
+        case transportChannelFailed
+
+        var error: any Error {
+            switch self {
+            case .connectionInvalidated: SSHError.connectionInvalidated
+            case .sshChannelFailed: SSHError.channelFailed
+            case .transportChannelFailed: TransportError.channelFailed(detail: "channel closed")
+            }
+        }
+    }
+
+    private func makeLogSpool() -> (AppLogSpool, URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appending(path: "kevin-cmux-loop-logs-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return (AppLogSpool(directory: dir, sessionID: String(UUID().uuidString.prefix(8)).lowercased()), dir)
+    }
+
+    private func loggedEntries(from spool: AppLogSpool) async throws -> [AppLog.Entry] {
+        await spool.flushToDisk()
+        let data = await spool.recentTailData()
+        let lines = String(decoding: data, as: UTF8.self)
+            .split(separator: "\n")
+            .filter { !$0.isEmpty }
+        let decoder = JSONDecoder()
+        return try lines.map { try decoder.decode(AppLog.Entry.self, from: Data($0.utf8)) }
+    }
+
+    @Test(arguments: StreamDropError.allCases)
+    func intentionalStopSuppressesReadErrorAndErrorLog(drop: StreamDropError) async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let started = try await start(logSpool: spool)
+        try await connect(started)
+        try await drained(started.channel)
+        await started.channel.failReadsOnClose(with: drop.error)
+
+        await started.session.stop()
+
+        #expect(try await started.next() == nil)
+        #expect(try await loggedEntries(from: spool).isEmpty)
+    }
+
+    @Test(arguments: StreamDropError.allCases)
+    func intentionalReplacementViaEventsSuppressesReadErrorAndErrorLog(drop: StreamDropError) async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = ScriptedCmuxChannel()
+        let second = ScriptedCmuxChannel()
+        let session = CmuxHostLoopSession(exec: ScriptedCmuxExec([first, second]), logSpool: spool)
+
+        let earlier = Started(session: session, channel: first, events: try await session.events())
+        try await connect(earlier)
+        try await drained(first)
+        await first.failReadsOnClose(with: drop.error)
+
+        let later = Started(session: session, channel: second, events: try await session.events())
+        #expect(try await earlier.next() == nil)
+        #expect(await first.isClosed)
+        #expect(!(await second.isClosed))
+
+        try await connect(later)
+        #expect(try await loggedEntries(from: spool).isEmpty)
+
+        await session.stop()
+    }
+
+    @Test(arguments: [false, true])
+    func outboundLivenessExpiryStillLogsErrorAndPropagatesFailure(
+        closeThrowsInvalidated: Bool
+    ) async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let started = try await start(silenceLimit: .seconds(10), logSpool: spool)
+        try await connect(started)
+        try await drained(started.channel)
+        if closeThrowsInvalidated {
+            await started.channel.failReadsOnClose(with: SSHError.connectionInvalidated)
+        }
+
+        let session = started.session
+        let pending = Task { await failure { try await session.send(.createTerminal(workspaceID: nil)) } }
+        _ = try await written(1, to: started.channel)
+
+        var caught: (any Error)?
+        do {
+            while try await started.next() != nil {}
+        } catch {
+            caught = error
+        }
+        _ = await pending.value
+
+        if closeThrowsInvalidated {
+            #expect(caught as? SSHError == .connectionInvalidated)
+        } else {
+            #expect(caught as? TransportError == .timedOut)
+        }
+
+        let entries = try await loggedEntries(from: spool)
+        let errorEntry = try #require(entries.first {
+            $0.lvl == .error
+                && $0.cat == .cmux
+                && $0.msg == "cmux host loop stream ended with error"
+        })
+        #expect(errorEntry.fields?["outboundExpired"] == "true")
+        #expect(errorEntry.fields?["error"]?.isEmpty == false)
+    }
+
+    @Test(arguments: StreamDropError.allCases)
+    func unintentionalExternalDropPropagatesFailureAndLogsInfoDrop(drop: StreamDropError) async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let started = try await start(logSpool: spool)
+        try await connect(started)
+        try await drained(started.channel)
+
+        await started.channel.failRead(with: drop.error)
+
+        var caught: (any Error)?
+        do {
+            while try await started.next() != nil {}
+        } catch {
+            caught = error
+        }
+
+        switch drop {
+        case .connectionInvalidated:
+            #expect(caught as? SSHError == .connectionInvalidated)
+        case .sshChannelFailed:
+            #expect(caught as? SSHError == .channelFailed)
+        case .transportChannelFailed:
+            #expect(caught as? TransportError == .channelFailed(detail: "channel closed"))
+        }
+
+        let entries = try await loggedEntries(from: spool)
+        #expect(entries.count == 1)
+        let dropEntry = try #require(entries.first)
+        #expect(dropEntry.lvl == .info)
+        #expect(dropEntry.cat == .cmux)
+        #expect(dropEntry.msg == "cmux host loop stream dropped (suspension/channel closed)")
+        #expect(dropEntry.fields?["error"]?.isEmpty == false)
+    }
+
+    @Test func delayedReadCallbackAfterStopAndOwnerReleaseCompletesCleanlyWithoutErrorLog() async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let channel = ScriptedCmuxChannel()
+        await channel.leaveReadPendingOnClose()
+
+        var session: CmuxHostLoopSession? = CmuxHostLoopSession(
+            exec: ScriptedCmuxExec([channel]), logSpool: spool)
+        weak var weakSession = session
+
+        var iterator = try await #require(session).events().makeAsyncIterator()
+        await channel.emit(Self.connected)
+        #expect(try await iterator.next() == .connected(generation: 1, socket: "/s"))
+        try await drained(channel)
+
+        await session?.stop()
+        #expect(await channel.isClosed)
+        session = nil
+        try await eventually("session released") { weakSession == nil }
+
+        await channel.failRead(with: TransportError.sshUnreachable(detail: "Operation canceled"))
+        #expect(try await iterator.next() == nil)
+        #expect(try await loggedEntries(from: spool).isEmpty)
+    }
+
+    @Test func cancelledConsumerStopAndOwnerReleaseWithDelayedReadCallbackSuppressesErrorLog() async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let channel = ScriptedCmuxChannel()
+        await channel.leaveReadPendingOnClose()
+
+        var session: CmuxHostLoopSession? = CmuxHostLoopSession(
+            exec: ScriptedCmuxExec([channel]), logSpool: spool)
+        weak var weakSession = session
+
+        let events = try await #require(session).events()
+        let connectedSeen = Outcome()
+        let reading = Task {
+            for try await event in events {
+                if case .connected = event { connectedSeen.record("connected") }
+            }
+        }
+        defer { reading.cancel() }
+
+        await channel.emit(Self.connected)
+        try await eventually("consumer saw connected") { connectedSeen.value == "connected" }
+        try await drained(channel)
+
+        reading.cancel()
+        await session?.stop()
+        _ = await reading.result
+        try await eventually("stop and lease closed channel") { await channel.closeCount >= 2 }
+
+        session = nil
+        try await eventually("session released") { weakSession == nil }
+
+        let closesBeforeFail = await channel.closeCount
+        await channel.failRead(with: TransportError.sshUnreachable(detail: "Operation canceled"))
+        try await eventually("reader task finished after delayed callback") {
+            await channel.closeCount > closesBeforeFail
+        }
+
+        #expect(try await loggedEntries(from: spool).isEmpty)
+        _ = events
+    }
+
+    @Test(arguments: StreamDropError.allCases)
+    func cancellingReaderWithoutStopSuppressesReadErrorLog(drop: StreamDropError) async throws {
+        let (spool, dir) = makeLogSpool()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let channel = ScriptedCmuxChannel()
+        let session = CmuxHostLoopSession(exec: ScriptedCmuxExec([channel]), logSpool: spool)
+        let events = try await session.events()
+        let connectedSeen = Outcome()
+        let reading = Task {
+            for try await event in events {
+                if case .connected = event { connectedSeen.record("connected") }
+            }
+        }
+        defer { reading.cancel() }
+
+        await channel.emit(Self.connected)
+        try await eventually("consumer saw connected") { connectedSeen.value == "connected" }
+        try await drained(channel)
+        await channel.failReadsOnClose(with: drop.error)
+
+        reading.cancel()
+        _ = await reading.result
+        try await eventually("reader task finished after cancellation") {
+            await channel.closeCount >= 3
+        }
+
+        #expect(try await loggedEntries(from: spool).isEmpty)
+        _ = (session, events)
     }
 }
