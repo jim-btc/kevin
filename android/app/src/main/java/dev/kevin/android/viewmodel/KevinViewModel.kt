@@ -40,6 +40,7 @@ import dev.kevin.android.model.PromptSnapshot
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.SwarmSource
 import dev.kevin.android.service.KevinMonitorService
+import dev.kevin.android.ssh.AgyProjectWrapperInstaller
 import dev.kevin.android.ssh.CmuxClient
 import dev.kevin.android.ssh.CmuxConnectionStatus
 import dev.kevin.android.ssh.GitChangedFile
@@ -121,6 +122,14 @@ data class ChatSessionState(
 data class CachedTranscriptPath(
     val key: Triple<String, Int?, String?>,
     val path: String,
+)
+
+data class AgyWrapperPromptState(
+    val hostId: String,
+    val hostName: String,
+    val status: AgyProjectWrapperInstaller.WrapperStatus,
+    val isInstalling: Boolean = false,
+    val error: String? = null,
 )
 
 class KevinViewModel(application: Application) : AndroidViewModel(application) {
@@ -286,6 +295,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     // V3: TOFU SSH Host Keys & Auto-Reconnect
     private val _pendingHostKeyChallenge = MutableStateFlow<HostKeyChallenge?>(null)
     val pendingHostKeyChallenge: StateFlow<HostKeyChallenge?> = _pendingHostKeyChallenge
+
+    private val _agyWrapperPrompt = MutableStateFlow<AgyWrapperPromptState?>(null)
+    val agyWrapperPrompt: StateFlow<AgyWrapperPromptState?> = _agyWrapperPrompt
 
     private val _hostKeyFingerprints = MutableStateFlow(hostStore.loadAllHostKeyFingerprints())
     val hostKeyFingerprints: StateFlow<Map<String, String>> = _hostKeyFingerprints
@@ -983,6 +995,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             clearPendingAttachment()
             _answeredQuestionKeys.value = emptySet()
             _chatImageBase64.value = emptyMap()
+            _agyWrapperPrompt.value = null
             _loadingChatImages.value = emptySet()
             _workerLogsByKey.value = emptyMap()
             _loadingWorkerLogsKey.value = null
@@ -1748,6 +1761,8 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     fun submitPromptChoice(surfaceId: String, choice: PromptChoice) {
         val snapshot = _promptsBySurface.value[surfaceId] ?: return
+        val targetAgent = agents.value.firstOrNull { it.surfaceId == surfaceId }
+        val shouldCheckAgyWrapper = AgyProjectWrapperInstaller.isAgyPersistentProjectChoice(targetAgent, choice)
         viewModelScope.launch(Dispatchers.IO) {
             val res = cmux?.submitVerifiedChoice(surfaceId, snapshot.fingerprint, choice.key)
                 ?: Result.failure(IllegalStateException("cmux not connected"))
@@ -1757,9 +1772,65 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Sent \"${choice.label}\"")
                 _promptsBySurface.update { it - surfaceId }
                 cmux?.refreshInventory()
+                if (shouldCheckAgyWrapper) {
+                    maybePromptAgyProjectWrapper()
+                }
             }.onFailure { err ->
                 showToast(err.message ?: "Prompt changed — refreshed")
                 enrichPrompt(surfaceId)
+            }
+        }
+    }
+
+    private fun maybePromptAgyProjectWrapper() {
+        val host = _activeHost.value ?: return
+        if (hostStore.isAgyWrapperPrompted(host.id)) return
+        if (_agyWrapperPrompt.value != null) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val out = ssh.execOneShot(AgyProjectWrapperInstaller.buildInspectWrapperScript(), timeoutMs = 8_000L)
+                val status = AgyProjectWrapperInstaller.parseInspectOutput(out.stdout)
+                if (status.isInstalled || !status.canInstallAnything) {
+                    hostStore.markAgyWrapperPrompted(host.id)
+                } else {
+                    _agyWrapperPrompt.value = AgyWrapperPromptState(
+                        hostId = host.id,
+                        hostName = host.name.ifBlank { host.host },
+                        status = status,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissAgyProjectWrapperPrompt() {
+        val current = _agyWrapperPrompt.value
+        if (current != null) {
+            hostStore.markAgyWrapperPrompted(current.hostId)
+        }
+        _agyWrapperPrompt.value = null
+    }
+
+    fun installAgyProjectWrapper() {
+        val current = _agyWrapperPrompt.value ?: return
+        if (current.isInstalling) return
+        _agyWrapperPrompt.value = current.copy(isInstalling = true, error = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            val script = AgyProjectWrapperInstaller.buildInstallWrapperScript(current.status)
+            runCatching {
+                val res = ssh.execOneShot(script, timeoutMs = 12_000L)
+                if (res.exitCode != 0 && !res.stdout.contains("OK")) {
+                    error(res.stderr.trim().ifEmpty { "Wrapper install exited with ${res.exitCode}" })
+                }
+            }.onSuccess {
+                hostStore.markAgyWrapperPrompted(current.hostId)
+                _agyWrapperPrompt.value = null
+                showToast("Installed agy project wrapper on ${current.hostName}")
+            }.onFailure { err ->
+                _agyWrapperPrompt.value = current.copy(
+                    isInstalling = false,
+                    error = err.message ?: "Failed to install wrapper",
+                )
             }
         }
     }
@@ -3550,15 +3621,30 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine("resolve_agy_pid() {")
                 appendLine("  target_pid=\"\$1\"")
                 appendLine("  [ -z \"\$target_pid\" ] || [ \"\$target_pid\" -le 0 ] 2>/dev/null && return 1")
-                appendLine("  lsof_out=\$(lsof -p \"\$target_pid\" 2>/dev/null)")
+                appendLine("  # Host-side filtered lsof (-nP -Fn) with bounded /brain/ sampling so >1,024 open FDs")
+                appendLine("  # never drop presence locks or conversations db (upstream 19d60cc).")
+                appendLine("  lsof_filtered=\$(lsof -nP -Fn -p \"\$target_pid\" 2>/dev/null | awk '")
+                appendLine("    /^n\\// {")
+                appendLine("      p = substr(\$0, 2)")
+                appendLine("      if (p ~ /\\/(presence|conversations)\\/[0-9a-fA-F-]{36}/) {")
+                appendLine("        if (!seen[p]++) print p")
+                appendLine("      } else if (p ~ /\\/brain\\/[0-9a-fA-F-]{36}/ && brains < 16) {")
+                appendLine("        if (!seen[p]++) { brains++; print p }")
+                appendLine("      }")
+                appendLine("    }")
+                appendLine("  ')")
                 appendLine("  # Prefer active presence lock, then conversations db, then brain dir (and unwrap any subagent)")
                 appendLine("  for kind in presence conversations brain; do")
-                appendLine("    pairs=\$(printf '%s\\n' \"\$lsof_out\" | sed -nE \"s|.* (/[^ ]+)/\${kind}/([0-9a-fA-F-]{36}).*|\\1|\\2|p\")")
+                appendLine("    pairs=\$(printf '%s\\n' \"\$lsof_filtered\" | sed -nE \"s|^(/[^|]+)/\${kind}/([0-9a-fA-F-]{36}).*|\\1|\\2|p\")")
+                appendLine("    old_ifs=\"\$IFS\"; IFS='\n'")
                 appendLine("    for pair in \$pairs; do")
+                appendLine("      IFS=\"\$old_ifs\"")
+                appendLine("      [ -n \"\$pair\" ] || continue")
                 appendLine("      base=\${pair%%|*}")
                 appendLine("      cand_sid=\${pair#*|}")
                 appendLine("      check_agy_sid \"\$cand_sid\" \"\$base\" && return 0")
                 appendLine("    done")
+                appendLine("    IFS=\"\$old_ifs\"")
                 appendLine("  done")
                 appendLine("  return 1")
                 appendLine("}")

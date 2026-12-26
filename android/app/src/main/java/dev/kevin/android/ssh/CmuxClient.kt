@@ -502,7 +502,7 @@ class CmuxClient(
             }
             val res = sendCommand("attach") {
                 put("surface_id", surfaceId)
-                if (cols != null && rows != null) {
+                if (cols != null && rows != null && !isSliverViewport(cols, rows)) {
                     put("columns", cols.coerceIn(20, 300))
                     put("rows", rows.coerceIn(5, 120))
                     put("take", takeViewport)
@@ -514,6 +514,7 @@ class CmuxClient(
         }
 
     private suspend fun resizeViewportInternal(surfaceId: String, att: String, cols: Int, rows: Int, take: Boolean) {
+        if (isSliverViewport(cols, rows)) return
         sendCommand("viewport") {
             put("surface_id", surfaceId)
             put("attachment", att)
@@ -538,6 +539,7 @@ class CmuxClient(
     }
 
     suspend fun resizeViewport(surfaceId: String, cols: Int, rows: Int, take: Boolean = true) {
+        if (isSliverViewport(cols, rows)) return
         val att = attachments[surfaceId] ?: attach(surfaceId, cols, rows, take)
         resizeViewportInternal(surfaceId, att, cols, rows, take)
     }
@@ -1151,5 +1153,15 @@ class CmuxClient(
                 append("\n}\n")
             }
         }
+
+        const val MIN_VIEWPORT_COLS: Int = 10
+        const val MIN_VIEWPORT_ROWS: Int = 2
+
+        /**
+         * Guards transient sliver dimensions (`< 10x2`, e.g. `81x1` during layout or keyboard
+         * animations) from being sent to cmux (ported from upstream `STRML/kevin` commit `cc6b4b7`).
+         */
+        fun isSliverViewport(cols: Int, rows: Int): Boolean =
+            cols < MIN_VIEWPORT_COLS || rows < MIN_VIEWPORT_ROWS
     }
 }

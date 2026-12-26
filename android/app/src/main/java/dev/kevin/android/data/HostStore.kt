@@ -233,6 +233,23 @@ class HostStore(context: Context) {
         prefs.edit().putString(KEY_KEV_CONFIG, json.encodeToString(config)).apply()
     }
 
+    fun isAgyWrapperPrompted(hostId: String): Boolean {
+        val id = hostId.trim()
+        if (id.isEmpty()) return true
+        val raw = prefs.getString(KEY_AGY_WRAPPER_PROMPTED_HOSTS, null) ?: return false
+        val set = runCatching { json.decodeFromString<Set<String>>(raw) }.getOrDefault(emptySet())
+        return id in set
+    }
+
+    fun markAgyWrapperPrompted(hostId: String) {
+        val id = hostId.trim()
+        if (id.isEmpty()) return
+        val raw = prefs.getString(KEY_AGY_WRAPPER_PROMPTED_HOSTS, null)
+        val current = raw?.let { runCatching { json.decodeFromString<Set<String>>(it) }.getOrDefault(emptySet()) }
+            ?: emptySet()
+        prefs.edit().putString(KEY_AGY_WRAPPER_PROMPTED_HOSTS, json.encodeToString(current + id)).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "kevin_android_secure_prefs"
         private const val KEY_CLIENT_ID = "client_id"
@@ -248,6 +265,7 @@ class HostStore(context: Context) {
         private const val KEY_PROMPT_SNIPPETS = "prompt_snippets_v1"
         private const val KEY_KEV_CONFIG = "kev_endpoint_config_v1"
         private const val KEY_SHOW_SWIMLANES = "show_swimlanes_v1"
+        private const val KEY_AGY_WRAPPER_PROMPTED_HOSTS = "agy_wrapper_prompted_hosts_v1"
 
         val DEFAULT_SNIPPETS: List<PromptSnippet> = listOf(
             PromptSnippet(

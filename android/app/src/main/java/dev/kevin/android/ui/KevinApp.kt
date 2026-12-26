@@ -23,8 +23,11 @@ import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +39,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,7 +53,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
+import dev.kevin.android.viewmodel.AgyWrapperPromptState
 import dev.kevin.android.viewmodel.DetailSurface
 import dev.kevin.android.viewmodel.KevinViewModel
 
@@ -118,6 +124,7 @@ fun KevinApp(
     // V4 states
     val diffstatsByCwd by vm.diffstatsByCwd.collectAsStateWithLifecycle()
     val snippets by vm.snippets.collectAsStateWithLifecycle()
+    val agyWrapperPrompt by vm.agyWrapperPrompt.collectAsStateWithLifecycle()
     val snippetItems = remember(snippets) {
         snippets.map { PromptSnippetItem(id = it.id, title = it.title, body = it.body, category = it.category) }
     }
@@ -576,6 +583,95 @@ fun KevinApp(
             onDecision = { trusted -> vm.respondToHostKeyChallenge(trusted) },
         )
     }
+
+    if (pendingHostKeyChallenge == null && !showReportBugDialog) {
+        agyWrapperPrompt?.let { prompt ->
+            AgyProjectWrapperInstallDialog(
+                state = prompt,
+                onInstall = { vm.installAgyProjectWrapper() },
+                onDismiss = { vm.dismissAgyProjectWrapperPrompt() },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgyProjectWrapperInstallDialog(
+    state: AgyWrapperPromptState,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!state.isInstalling) onDismiss() },
+        containerColor = ChatVisualPalette.SurfaceElevated,
+        titleContentColor = ChatVisualPalette.TextPrimary,
+        textContentColor = ChatVisualPalette.MutedInk,
+        title = {
+            Text(
+                text = "Install Antigravity Project Wrapper?",
+                style = MaterialTheme.typography.titleMedium,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "So \"Always allow for project\" works automatically on ${state.hostName}, Kevin can install agy-project-flag and add a fenced wrapper to your shell config without touching custom agy definitions.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ChatVisualPalette.MutedInk,
+                )
+                if (state.status.plannedDisplayPaths.isNotEmpty()) {
+                    Text(
+                        text = "Files to update:\n" + state.status.plannedDisplayPaths.joinToString("\n") { "• $it" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatVisualPalette.TextPrimary,
+                    )
+                }
+                if (state.status.skippedCustomDisplayPaths.isNotEmpty()) {
+                    Text(
+                        text = "Custom agy definitions left untouched:\n" +
+                            state.status.skippedCustomDisplayPaths.joinToString("\n") { "• $it" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ChatVisualPalette.AmberInk,
+                    )
+                }
+                state.error?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = KevinColors.StatusError,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !state.isInstalling,
+            ) {
+                Text("Not Now", color = ChatVisualPalette.MutedInk)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onInstall,
+                enabled = !state.isInstalling,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ChatVisualPalette.Emerald,
+                    contentColor = ChatVisualPalette.EmeraldOnAccent,
+                ),
+            ) {
+                if (state.isInstalling) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = ChatVisualPalette.EmeraldOnAccent,
+                    )
+                } else {
+                    Text("Install Wrapper")
+                }
+            }
+        },
+    )
 }
 
 @Composable
