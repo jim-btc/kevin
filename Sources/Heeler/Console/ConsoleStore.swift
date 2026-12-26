@@ -78,6 +78,10 @@ final class ConsoleStore {
     private(set) var coreStatusExplanations: [ConsoleAgent.ID: HerdrCoreStatusExplanation] = [:]
     /// The harness configuration edits this device applied (ADR 0033).
     let harnessEdits: HarnessConfigEditStore
+    /// First-time prompt to install `agy-project-flag` + shell hook on a POSIX Host
+    /// after a user chooses "Always allow for <project>".
+    private(set) var pendingAgyWrapperPrompt: AgyProjectWrapperPrompt?
+    @ObservationIgnored private let agyWrapperPromptGate = AgyProjectWrapperPromptGate()
     private let hostHelperBundle: @Sendable () throws -> HostHelperBundle
     private(set) var hostConnectionGenerations: [Host.ID: UInt64] = [:]
     /// Hosts whose current connection has not produced its first snapshot.
@@ -478,6 +482,17 @@ final class ConsoleStore {
     @ObservationIgnored private var lastDepartedByHost: [Host.ID: [String: ConsoleAgent]] = [:]
     @ObservationIgnored private var lastObservedUnreadObservations: [ConsoleAgent.ID: UnreadAgentsStore.AgentObservation] = [:]
     @ObservationIgnored private var observedActivityAt: [ConsoleAgent.ID: Date] = [:]
+    @ObservationIgnored private var lastActionQueueReconnectingHostIDs: Set<Host.ID> = []
+    @ObservationIgnored private var lastActionQueueChatInputs: [ConsoleAgent.ID: ActionQueueChatInputSignature] = [:]
+    @ObservationIgnored private var hasSyncedActionQueueOnce = false
+
+    private struct ActionQueueChatInputSignature: Equatable {
+        let blockedCardFingerprint: DialogFingerprint?
+        let blockedGenericExcerpt: String?
+        let memberActivityAt: Int?
+        let memberMessageText: String?
+        let tailAssistantLine: String?
+    }
     @ObservationIgnored private var lastSwitcherSignature: SwitcherOrderSignature?
     @ObservationIgnored private var cachedSwitcherAgents: [ConsoleAgent] = []
     #if DEBUG
@@ -701,6 +716,9 @@ final class ConsoleStore {
                 guard let self else { throw TransportError.cancelled }
                 return try await self.saveAgyProjectPermissionRules(rules, context: context, on: agent.hostID)
             },
+            onAgyProjectRulesSaved: { [weak self] target, agent in
+                self?.scheduleAgyProjectWrapperPromptCheck(hostID: agent.hostID, target: target)
+            },
             hostLatency: { [weak self] hostID in
                 self?.hostLatencies[hostID]
             }
@@ -739,6 +757,49 @@ final class ConsoleStore {
             over: HostServicesAgyProjectFileAccess(services: services))
     }
 
+    func scheduleAgyProjectWrapperPromptCheck(hostID: Host.ID, target: AgyProjectConfigStore.Target) {
+        guard hostPlatforms[hostID] != .nativeWindows else { return }
+        guard agyWrapperPromptGate.shouldCheck(hostID: hostID) else { return }
+        let hostName = catalog.first(where: { $0.id == hostID })?.name ?? String(localized: "this Host")
+        let kernel = hostCoreKernels[hostID]
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let prompt = await self.agyWrapperPromptGate.evaluateAfterProjectAllow(
+                hostID: hostID,
+                hostName: hostName,
+                projectID: target.projectID
+            ) {
+                let services = try await self.harnessEditServices(on: hostID)
+                return try await AgyProjectWrapperInstaller.status(
+                    over: HostServicesAgyProjectWrapperAccess(services: services),
+                    kernel: kernel)
+            }
+            if let prompt, self.pendingAgyWrapperPrompt == nil {
+                self.pendingAgyWrapperPrompt = prompt
+            }
+        }
+    }
+
+    func dismissAgyWrapperPrompt(hostID: Host.ID) {
+        agyWrapperPromptGate.markPrompted(hostID: hostID)
+        if pendingAgyWrapperPrompt?.hostID == hostID {
+            pendingAgyWrapperPrompt = nil
+        }
+    }
+
+    func installAgyProjectWrapper(on hostID: Host.ID) async throws -> AgyProjectWrapperInstaller.InstallResult {
+        let services = try await harnessEditServices(on: hostID)
+        let result = try await AgyProjectWrapperInstaller.install(
+            over: HostServicesAgyProjectWrapperAccess(services: services),
+            kernel: hostCoreKernels[hostID])
+        if result.didConfigureShell {
+            agyWrapperPromptGate.markInstalled(hostID: hostID)
+        } else {
+            agyWrapperPromptGate.markPrompted(hostID: hostID)
+        }
+        return result
+    }
+
     private func currentReconnectingHostIDs() -> Set<Host.ID> {
         var ids: Set<Host.ID> = []
         for host in catalog {
@@ -754,10 +815,54 @@ final class ConsoleStore {
         return ids
     }
 
+    private func actionQueueChatInputs(for displayedLive: [ConsoleAgent]) -> [ConsoleAgent.ID: ActionQueueChatInputSignature] {
+        var result: [ConsoleAgent.ID: ActionQueueChatInputSignature] = [:]
+        result.reserveCapacity(displayedLive.count)
+        for row in displayedLive where row.agent.status != .working {
+            let blockedCardFingerprint = actionQueue.io.existingBlockedCard(row.id)?.dialog.fingerprint
+            let blockedGenericExcerpt = actionQueue.io.existingGenericExcerpt(row.id).map { excerpt in
+                (excerpt.displayLines ?? excerpt.rows.map(\.trimmedText)).joined(separator: "\n")
+            }
+            let member = listMessageMember(for: row)
+            let memberMessageText = member?.message?.displayText
+            var tailAssistantLine: String?
+            if (memberMessageText == nil || memberMessageText?.isEmpty == true),
+                row.agent.status == .done || row.agent.status == .error,
+                let chat = chatStores[row.id],
+                !chat.conversation.isFromCache
+            {
+                for entry in chat.conversation.transcript.entries.suffix(6).reversed() {
+                    if case .assistant(let msg) = entry.content {
+                        let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            let firstLine = trimmed
+                                .split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }
+                                .first(where: { !$0.isEmpty }) ?? trimmed
+                            tailAssistantLine = String(firstLine.prefix(180))
+                            break
+                        }
+                    }
+                }
+            }
+            result[row.id] = ActionQueueChatInputSignature(
+                blockedCardFingerprint: blockedCardFingerprint,
+                blockedGenericExcerpt: blockedGenericExcerpt,
+                memberActivityAt: member?.activityAt,
+                memberMessageText: memberMessageText,
+                tailAssistantLine: tailAssistantLine)
+        }
+        return result
+    }
+
     private func syncActionQueue(
         displayedLive: [ConsoleAgent],
-        reconnectingHostIDs: Set<Host.ID>
+        reconnectingHostIDs: Set<Host.ID>,
+        chatInputs: [ConsoleAgent.ID: ActionQueueChatInputSignature]? = nil
     ) {
+        hasSyncedActionQueueOnce = true
+        lastActionQueueReconnectingHostIDs = reconnectingHostIDs
+        lastActionQueueChatInputs = chatInputs ?? actionQueueChatInputs(for: displayedLive)
         var activityDates: [ConsoleAgent.ID: Date] = [:]
         var summaries: [ConsoleAgent.ID: String] = [:]
         for row in displayedLive where row.agent.status != .working {
@@ -875,6 +980,9 @@ final class ConsoleStore {
                 $0.key.hostID != id
             }
             terminalStatusUsage = terminalStatusUsage.filter {
+                $0.key.hostID != id
+            }
+            observedActivityAt = observedActivityAt.filter {
                 $0.key.hostID != id
             }
             sessionUsageStores = sessionUsageStores.filter {
@@ -1055,6 +1163,7 @@ final class ConsoleStore {
 
     func flushDrafts() {
         composerDrafts.flush()
+        unread.flushPendingPersist()
     }
 
     func handleMemoryWarning() {
@@ -1970,8 +2079,11 @@ final class ConsoleStore {
                 try await self.sendAgentKeys(keys, to: paneID, on: hostID, keepingTo: corePin)
             })
         composerSessions[agent.id] = session
-        requestHostPlatforms(Array(projections.values))
         return session
+    }
+
+    func ensureHostPlatformsRequested() {
+        requestHostPlatforms(Array(projections.values))
     }
 
     func sendBoundAntigravitySettingCommand(
@@ -2247,6 +2359,9 @@ final class ConsoleStore {
                 source.screen.saveAgyProjectPermissionRules = { [weak self] rules, context in
                     guard let self else { throw TransportError.cancelled }
                     return try await self.saveAgyProjectPermissionRules(rules, context: context, on: hostID)
+                }
+                source.screen.onAgyProjectRulesSaved = { [weak self] target in
+                    self?.scheduleAgyProjectWrapperPromptCheck(hostID: hostID, target: target)
                 }
             }
             source.onAgyConversationBound = { [weak self] root, rootID in
@@ -4562,6 +4677,19 @@ final class ConsoleStore {
         let liveAgents = Set(agents.map(\.id))
         let awaiting = hostsAwaitingSnapshot
         rowChanges.retain { liveAgents.contains($0) || awaiting.contains($0.hostID) }
+        if !terminalStatusUsage.isEmpty {
+            let filtered = terminalStatusUsage.filter {
+                liveAgents.contains($0.key) || awaiting.contains($0.key.hostID)
+            }
+            if filtered.count != terminalStatusUsage.count {
+                terminalStatusUsage = filtered
+            }
+        }
+        if !observedActivityAt.isEmpty {
+            observedActivityAt = observedActivityAt.filter {
+                liveAgents.contains($0.key) || awaiting.contains($0.key.hostID)
+            }
+        }
     }
 
     private func pruneComposerSessions(scopedHostIDs: Set<Host.ID>?) {
@@ -5385,26 +5513,44 @@ final class ConsoleStore {
             default: break
             }
         }
-        if unreadChanged {
-            let previousObservations = lastObservedUnreadObservations
-            let wallNow = Date()
-            for (id, observation) in nextObservations {
-                if observation.status == .working {
-                    observedActivityAt[id] = wallNow
-                } else if let previous = previousObservations[id], previous.status != observation.status {
-                    observedActivityAt[id] = wallNow
-                }
-            }
-            lastObservedUnreadObservations = nextObservations
-            let viewed = Set(agentViewers.values.map(\.agent))
-            unread.observe(observations: nextObservations, viewed: viewed)
-        }
+        let displayChanged = chatDisplayAgents != nextDisplay
+        let reconnectingChanged = reconnectingHostIDs != lastActionQueueReconnectingHostIDs
+        let nextActionQueueChatInputs = actionQueueChatInputs(for: displayedLive)
+        let chatInputsChanged = nextActionQueueChatInputs != lastActionQueueChatInputs
+        let unreadRevisionBefore = unread.revision
         let attention = liveAttention.union(
             attentionAgentIDs.filter { reconnectingHostIDs.contains($0.hostID) }
         )
-        for viewer in agentViewers.values { unread.acknowledgeObservedViewer(viewer.agent) }
-        syncActionQueue(displayedLive: displayedLive, reconnectingHostIDs: reconnectingHostIDs)
-        let displayChanged = chatDisplayAgents != nextDisplay
+        actionQueue.performWithCoalescedUnreadRebuild {
+            if unreadChanged {
+                let previousObservations = lastObservedUnreadObservations
+                let wallNow = Date()
+                for (id, observation) in nextObservations {
+                    if observation.status == .working {
+                        observedActivityAt[id] = wallNow
+                    } else if let previous = previousObservations[id], previous.status != observation.status {
+                        observedActivityAt[id] = wallNow
+                    }
+                }
+                lastObservedUnreadObservations = nextObservations
+                let viewed = Set(agentViewers.values.map(\.agent))
+                unread.observe(observations: nextObservations, viewed: viewed)
+            }
+            for viewer in agentViewers.values { unread.acknowledgeObservedViewer(viewer.agent) }
+            let unreadRevisionChanged = unread.revision != unreadRevisionBefore
+            if unreadChanged
+                || unreadRevisionChanged
+                || displayChanged
+                || reconnectingChanged
+                || chatInputsChanged
+                || !hasSyncedActionQueueOnce
+            {
+                syncActionQueue(
+                    displayedLive: displayedLive,
+                    reconnectingHostIDs: reconnectingHostIDs,
+                    chatInputs: nextActionQueueChatInputs)
+            }
+        }
         let switcherChanged = switcherAgents != line
         if displayChanged || switcherChanged || attentionAgentIDs != attention {
             nextChatDisplayPublication = now + .milliseconds(250)
@@ -6233,6 +6379,7 @@ final class ConsoleStore {
             chatPrefetchTasks[host.id] = Task { [weak self, weak projection] in
                 guard let self, let projection else { return }
                 var needsRetry = false
+                var maxRetryAttempt = 0
                 for (index, agent) in candidates.enumerated() {
                     guard !Task.isCancelled, isActive, projections[host.id] === projection,
                         projection.status == .connected, !projection.isAwaitingSnapshot,
@@ -6322,15 +6469,11 @@ final class ConsoleStore {
                     }
                     let retries = chatPrefetchRetries[agent.id].flatMap { $0.key == key ? $0.count : nil } ?? 0
                     if prefetched != true {
-                        if processBound {
-                            chatPrefetchRetries[agent.id] = (key, retries + 1)
-                            if retries < Self.processBoundPrefetchRetries {
-                                chatPrefetched[agent.id] = nil
-                                needsRetry = true
-                            }
-                        } else {
+                        chatPrefetchRetries[agent.id] = (key, retries + 1)
+                        if retries < Self.chatPrefetchMaxRetries {
                             chatPrefetched[agent.id] = nil
                             needsRetry = true
+                            maxRetryAttempt = max(maxRetryAttempt, retries + 1)
                         }
                     } else {
                         let tracksRetry = snapshot.readFailure != nil || Self.chatPrefetchWaits(on: snapshot.phase)
@@ -6338,11 +6481,15 @@ final class ConsoleStore {
                         if Self.chatPrefetchRetries(after: retries, snapshot: snapshot) {
                             chatPrefetched[agent.id] = nil
                             needsRetry = true
+                            maxRetryAttempt = max(maxRetryAttempt, retries + 1)
                         }
                     }
                     pruneHiddenChatStores(limit: maximumHiddenChatStores)
                 }
-                if needsRetry { try? await Task.sleep(for: chatPrefetchRetryDelay) }
+                if needsRetry {
+                    let backoffFactor = min(1 << max(0, maxRetryAttempt - 1), 4)
+                    try? await Task.sleep(for: chatPrefetchRetryDelay * backoffFactor)
+                }
                 guard !Task.isCancelled, projections[host.id] === projection else { return }
                 chatPrefetchTasks[host.id] = nil
                 reconcileChatPrefetches([projection])
@@ -6350,7 +6497,7 @@ final class ConsoleStore {
         }
     }
 
-    nonisolated static let processBoundPrefetchRetries = 3
+    nonisolated static let chatPrefetchMaxRetries = 3
 
     /// Orders background prefetch candidates so Action Queue backlog chats
     /// (blocked, error, done/unread) sync and warm their timelines first,
