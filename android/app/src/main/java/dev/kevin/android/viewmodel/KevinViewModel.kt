@@ -132,6 +132,15 @@ data class AgyWrapperPromptState(
     val error: String? = null,
 )
 
+data class ChatRemoteFileState(
+    val path: String,
+    val title: String,
+    val content: String? = null,
+    val isLoading: Boolean = false,
+    val error: String? = null,
+    val highlightLine: Int? = null,
+)
+
 class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val hostStore = HostStore(application)
     private val chatDiskCache = ChatTranscriptDiskCache.forContext(application)
@@ -278,6 +287,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _loadingChatImages = MutableStateFlow<Set<String>>(emptySet())
     val loadingChatImages: StateFlow<Set<String>> = _loadingChatImages
+
+    private val _chatRemoteFile = MutableStateFlow<ChatRemoteFileState?>(null)
+    val chatRemoteFile: StateFlow<ChatRemoteFileState?> = _chatRemoteFile
 
     // V3: Interactive Swarms
     private val _isSendingSwarmMessage = MutableStateFlow(false)
@@ -995,6 +1007,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             clearPendingAttachment()
             _answeredQuestionKeys.value = emptySet()
             _chatImageBase64.value = emptyMap()
+            _chatRemoteFile.value = null
             _agyWrapperPrompt.value = null
             _loadingChatImages.value = emptySet()
             _workerLogsByKey.value = emptyMap()
@@ -2379,7 +2392,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         ?.takeIf { it.isNotEmpty() }
                 }
 
-                // 2. Fallback to safe SSH base64 read for local file paths (capped at 5 MB)
+                // 2. Fallback to safe SSH base64 read for local file paths (capped at 12 MB)
                 val localPath = imageRef.localPath?.trim()?.takeIf { it.isNotEmpty() }
                 if (base64 == null && localPath != null && ssh.isConnected) {
                     val quoted = SshSessionManager.shellQuote(localPath)
@@ -2387,10 +2400,10 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         P=$quoted
                         [ -f "${'$'}P" ] || exit 1
                         SZ=${'$'}(wc -c < "${'$'}P" | tr -d ' ')
-                        [ "${'$'}SZ" -gt 0 ] && [ "${'$'}SZ" -le 5242880 ] || exit 2
+                        [ "${'$'}SZ" -gt 0 ] && [ "${'$'}SZ" -le 12582912 ] || exit 2
                         base64 < "${'$'}P" | tr -d '\n'
                     """.trimIndent()
-                    val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 10_000) }.getOrNull()
+                    val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 20_000) }.getOrNull()
                     if (res != null && res.exitCode == 0) {
                         base64 = res.stdout.trim().takeIf { it.isNotEmpty() }
                     }
@@ -2403,6 +2416,76 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 _loadingChatImages.update { it - key }
             }
         }
+    }
+
+    fun openChatRemoteFile(path: String, title: String? = null, highlightLine: Int? = null) {
+        val cleanPath = path.trim()
+        if (cleanPath.isEmpty()) return
+        val displayTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cleanPath.substringAfterLast('/').ifBlank { cleanPath }
+        _chatRemoteFile.value = ChatRemoteFileState(
+            path = cleanPath,
+            title = displayTitle,
+            isLoading = true,
+            highlightLine = highlightLine,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            if (!ssh.isConnected) {
+                _chatRemoteFile.value = ChatRemoteFileState(
+                    path = cleanPath,
+                    title = displayTitle,
+                    isLoading = false,
+                    error = "Not connected to Mac host.",
+                    highlightLine = highlightLine,
+                )
+                return@launch
+            }
+            val quoted = SshSessionManager.shellQuote(cleanPath)
+            val cmd = """
+                P=$quoted
+                [ -f "${'$'}P" ] || { printf 'MISSING\n' >&2; exit 1; }
+                SZ=${'$'}(wc -c < "${'$'}P" | tr -d ' ')
+                [ "${'$'}SZ" -le 524288 ] || { printf 'TOO_LARGE:%s\n' "${'$'}SZ" >&2; exit 2; }
+                cat "${'$'}P"
+            """.trimIndent()
+            val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 10_000) }
+            res.onSuccess { exec ->
+                if (exec.exitCode == 0) {
+                    _chatRemoteFile.value = ChatRemoteFileState(
+                        path = cleanPath,
+                        title = displayTitle,
+                        content = exec.stdout,
+                        isLoading = false,
+                        highlightLine = highlightLine,
+                    )
+                } else {
+                    val errText = when {
+                        exec.stderr.contains("MISSING") -> "File not found on Mac: $cleanPath"
+                        exec.stderr.contains("TOO_LARGE") -> "File is larger than 512 KB preview limit."
+                        else -> exec.stderr.trim().ifEmpty { "Could not read file (exit ${exec.exitCode})." }
+                    }
+                    _chatRemoteFile.value = ChatRemoteFileState(
+                        path = cleanPath,
+                        title = displayTitle,
+                        isLoading = false,
+                        error = errText,
+                        highlightLine = highlightLine,
+                    )
+                }
+            }.onFailure { err ->
+                _chatRemoteFile.value = ChatRemoteFileState(
+                    path = cleanPath,
+                    title = displayTitle,
+                    isLoading = false,
+                    error = err.message ?: "Failed to read file over SSH.",
+                    highlightLine = highlightLine,
+                )
+            }
+        }
+    }
+
+    fun closeChatRemoteFile() {
+        _chatRemoteFile.value = null
     }
 
     private suspend fun discoverTranscriptPath(agent: AgentItem?): String? {

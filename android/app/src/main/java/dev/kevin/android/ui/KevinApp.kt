@@ -110,6 +110,7 @@ fun KevinApp(
     val answeredQuestionKeys by vm.answeredQuestionKeys.collectAsStateWithLifecycle()
     val chatImageBase64 by vm.chatImageBase64.collectAsStateWithLifecycle()
     val loadingChatImages by vm.loadingChatImages.collectAsStateWithLifecycle()
+    val chatRemoteFile by vm.chatRemoteFile.collectAsStateWithLifecycle()
     val isSendingSwarmMessage by vm.isSendingSwarmMessage.collectAsStateWithLifecycle()
     val swarmSendError by vm.swarmSendError.collectAsStateWithLifecycle()
     val workerLogsByKey by vm.workerLogsByKey.collectAsStateWithLifecycle()
@@ -267,6 +268,7 @@ fun KevinApp(
                             answeredQuestionKeys = answeredQuestionKeys,
                             chatImageBase64 = chatImageBase64,
                             loadingChatImages = loadingChatImages,
+                            chatRemoteFile = chatRemoteFile,
                             activeSwarm = activeSwarm,
                             snippets = snippetItems,
                             onStopAgent = { vm.stopAgent(sid) },
@@ -277,6 +279,8 @@ fun KevinApp(
                             onClearAttachment = { vm.clearPendingAttachment() },
                             onAnswerInteractiveQuestion = { q, opt -> vm.answerInteractiveQuestion(sid, q, opt) },
                             onRequestLoadImage = { ref -> vm.loadChatImage(ref) },
+                            onOpenRemoteFile = { path, title, line -> vm.openChatRemoteFile(path, title, line) },
+                            onCloseRemoteFile = { vm.closeChatRemoteFile() },
                             onOpenSwarm = { brainDir ->
                                 vm.closeAgentDetail()
                                 currentTab = MainTab.SWARMS

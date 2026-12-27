@@ -34,12 +34,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -55,6 +58,8 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
@@ -79,6 +84,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,6 +105,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
@@ -112,9 +120,11 @@ import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.ToolActivityEntry
 import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
+import dev.kevin.android.viewmodel.ChatRemoteFileState
 import dev.kevin.android.viewmodel.ChatSessionState
 import dev.kevin.android.viewmodel.DetailSurface
 import dev.kevin.android.viewmodel.PendingChatEcho
+import java.net.URLDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -299,6 +309,7 @@ fun ChatScreen(
     answeredQuestionKeys: Set<String> = emptySet(),
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
+    chatRemoteFile: ChatRemoteFileState? = null,
     activeSwarm: SwarmRoomSnapshot? = null,
     snippets: List<PromptSnippetItem> = emptyList(),
     onStopAgent: () -> Unit = {},
@@ -309,6 +320,8 @@ fun ChatScreen(
     onClearAttachment: () -> Unit = {},
     onAnswerInteractiveQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
+    onOpenRemoteFile: (path: String, title: String?, highlightLine: Int?) -> Unit = { _, _, _ -> },
+    onCloseRemoteFile: () -> Unit = {},
     onOpenSwarm: (String) -> Unit = {},
     onSaveSnippet: (id: String?, title: String, body: String, category: String) -> Unit = { _, _, _, _ -> },
     onDeleteSnippet: (String) -> Unit = {},
@@ -537,6 +550,7 @@ fun ChatScreen(
                                         onAnswerQuestion = onAnswerInteractiveQuestion,
                                         onRequestLoadImage = onRequestLoadImage,
                                         onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
+                                        onOpenRemoteFile = onOpenRemoteFile,
                                     )
                                     is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
                                         group = item,
@@ -847,6 +861,18 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    chatRemoteFile?.let { fileState ->
+        ChatRemoteFileViewerDialog(
+            state = fileState,
+            chatImageBase64 = chatImageBase64,
+            loadingChatImages = loadingChatImages,
+            onRequestLoadImage = onRequestLoadImage,
+            onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
+            onOpenRemoteFile = onOpenRemoteFile,
+            onDismiss = onCloseRemoteFile,
+        )
     }
 
     galleryState?.let { (galleryImages, startIdx) ->
@@ -1245,8 +1271,31 @@ private fun AssistantOutputRow(
     onAnswerQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
+    onOpenRemoteFile: (path: String, title: String?, highlightLine: Int?) -> Unit = { _, _, _ -> },
 ) {
     val context = LocalContext.current
+    val linkedFileImages = remember(item.text) { extractFileImagesFromMarkdown(item.text) }
+    val allImages = remember(item.images, linkedFileImages) {
+        mergeUniqueChatImages(item.images, linkedFileImages)
+    }
+    val handleChatLink: (String) -> Unit = remember(context, allImages, onRequestLoadImage, onOpenGallery, onOpenRemoteFile) {
+        { url ->
+            val fileLink = parseFileUrl(url)
+            if (fileLink != null) {
+                if (fileLink.isImage) {
+                    val targetRef = ChatImageRef(localPath = fileLink.path, alt = fileLink.label)
+                    val galleryList = mergeUniqueChatImages(allImages, listOf(targetRef))
+                    val targetIdx = galleryList.indexOfFirst { it.localPath == fileLink.path }.coerceAtLeast(0)
+                    onRequestLoadImage(galleryList[targetIdx])
+                    onOpenGallery(galleryList, targetIdx)
+                } else {
+                    onOpenRemoteFile(fileLink.path, fileLink.label, fileLink.lineStart)
+                }
+            } else {
+                openUrlInBrowser(context, url)
+            }
+        }
+    }
     val fullCopyText = remember(item.text, item.questions) {
         buildList {
             if (item.text.isNotBlank()) add(item.text)
@@ -1269,7 +1318,7 @@ private fun AssistantOutputRow(
         if (item.text.isNotBlank()) {
             MarkdownBlocks(
                 text = item.text,
-                onOpenUrl = { url -> openUrlInBrowser(context, url) },
+                onOpenUrl = handleChatLink,
             )
         }
         if (item.interactiveQuestions.isEmpty()) {
@@ -1321,9 +1370,9 @@ private fun AssistantOutputRow(
                 onSelectOption = onAnswerQuestion,
             )
         }
-        if (item.images.isNotEmpty()) {
+        if (allImages.isNotEmpty()) {
             ChatImagesColumn(
-                images = item.images,
+                images = allImages,
                 chatImageBase64 = chatImageBase64,
                 loadingChatImages = loadingChatImages,
                 onRequestLoadImage = onRequestLoadImage,
@@ -1617,19 +1666,51 @@ private fun ChatImagesColumn(
     onRequestLoadImage: (ChatImageRef) -> Unit,
     onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        images.forEachIndexed { idx, ref ->
-            val key = ref.cacheKey()
-            InlineChatImageThumbnail(
-                imageRef = ref,
-                base64Data = chatImageBase64[key],
-                isLoading = key in loadingChatImages,
-                onRequestLoad = { onRequestLoadImage(ref) },
-                onOpenFullscreen = { onOpenGallery(images, idx) },
+    if (images.size <= 1) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            images.forEachIndexed { idx, ref ->
+                val key = ref.cacheKey()
+                InlineChatImageThumbnail(
+                    imageRef = ref,
+                    base64Data = chatImageBase64[key],
+                    isLoading = key in loadingChatImages,
+                    onRequestLoad = { onRequestLoadImage(ref) },
+                    onOpenFullscreen = { onOpenGallery(images, idx) },
+                )
+            }
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "${images.size} images · tap to zoom & swipe",
+                style = MaterialTheme.typography.labelSmall,
+                color = ChatVisualPalette.Emerald,
             )
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(images, key = { idx, ref -> "${ref.cacheKey()}-$idx" }) { idx, ref ->
+                    val key = ref.cacheKey()
+                    InlineChatImageThumbnail(
+                        imageRef = ref,
+                        base64Data = chatImageBase64[key],
+                        isLoading = key in loadingChatImages,
+                        onRequestLoad = { onRequestLoadImage(ref) },
+                        onOpenFullscreen = { onOpenGallery(images, idx) },
+                    )
+                }
+            }
         }
     }
 }
+
+internal data class ParsedFileLink(
+    val path: String,
+    val label: String,
+    val lineStart: Int? = null,
+    val lineEnd: Int? = null,
+    val isImage: Boolean,
+)
 
 private data class TextSegment(val content: String, val isCode: Boolean, val lang: String = "")
 
@@ -1663,11 +1744,115 @@ private fun parseFencedBlocks(input: String): List<TextSegment> {
     return segments
 }
 
-private val INLINE_MD_TOKEN = Regex(
-    """(`[^`\n]+`|(?<![!\\])\[[^\]\n]*\]\((?:<https?://[^\s\n<>"]+>|https?://[^\s\n)]+(?:\([^\s\n)]*\)[^\s\n)]*)*)\)|<https?://[^\s<>"]+>|https?://[^\s<>"]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""",
+private val IMAGE_FILE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic")
+private val FILE_LINE_ANCHOR_REGEX = Regex("""^L(\d+)(?:-L?(\d+))?$""", RegexOption.IGNORE_CASE)
+private val MD_IMAGE_OR_FILE_LINK_REGEX = Regex(
+    """(!?)\[([^\]\n]*)\]\(<?((?:file://[^\s\n<>")]+|/[^)\n]+\.(?:png|jpe?g|webp|gif|bmp|heic)(?:#[^)\s]+)?))>?\)|<(file://[^\s<>"]+)>|(file://[^\s<>"]+)""",
+    RegexOption.IGNORE_CASE,
 )
-private val MD_LINK_REGEX = Regex("""^\[([^\]\n]*)\]\(<?(https?://[^>]+)>?\)$""")
-private val BARE_URL_REGEX = Regex("""https?://[^\s<>"]+""")
+
+internal fun isImageFilePath(path: String): Boolean {
+    val clean = path.substringBefore('#').substringBefore('?')
+    val ext = clean.substringAfterLast('.', "").lowercase()
+    return ext in IMAGE_FILE_EXTENSIONS
+}
+
+internal fun parseFileUrl(rawUrl: String, explicitLabel: String? = null): ParsedFileLink? {
+    val trimmed = rawUrl.trim()
+    val rawBody = when {
+        trimmed.startsWith("file://", ignoreCase = true) -> {
+            val withoutScheme = trimmed.substring(7)
+            when {
+                withoutScheme.startsWith("/") -> withoutScheme
+                withoutScheme.startsWith("localhost/", ignoreCase = true) -> withoutScheme.substring(9)
+                else -> return null
+            }
+        }
+        trimmed.startsWith("/") -> trimmed
+        else -> return null
+    }
+
+    val hashIdx = rawBody.indexOf('#')
+    val pathPartRaw = if (hashIdx >= 0) rawBody.substring(0, hashIdx) else rawBody
+    val anchorPart = if (hashIdx >= 0) rawBody.substring(hashIdx + 1) else null
+
+    val decodedPath = runCatching {
+        URLDecoder.decode(pathPartRaw.replace("+", "%2B"), "UTF-8")
+    }.getOrDefault(pathPartRaw).trim()
+
+    if (!decodedPath.startsWith("/") || decodedPath.length < 2) return null
+
+    var lineStart: Int? = null
+    var lineEnd: Int? = null
+    if (!anchorPart.isNullOrBlank()) {
+        val anchorMatch = FILE_LINE_ANCHOR_REGEX.matchEntire(anchorPart.trim())
+        if (anchorMatch != null) {
+            lineStart = anchorMatch.groupValues[1].toIntOrNull()
+            lineEnd = anchorMatch.groupValues[2].toIntOrNull()
+        }
+    }
+
+    val fallbackName = decodedPath.substringAfterLast('/').ifBlank { decodedPath }
+    val label = explicitLabel?.trim()?.takeIf { it.isNotEmpty() } ?: fallbackName
+    return ParsedFileLink(
+        path = decodedPath,
+        label = label,
+        lineStart = lineStart,
+        lineEnd = lineEnd,
+        isImage = isImageFilePath(decodedPath),
+    )
+}
+
+internal fun extractFileImagesFromMarkdown(text: String): List<ChatImageRef> {
+    if (!text.contains("file://", ignoreCase = true) && !text.contains("![")) return emptyList()
+    val seen = LinkedHashSet<String>()
+    val result = mutableListOf<ChatImageRef>()
+    for (seg in parseFencedBlocks(text)) {
+        if (seg.isCode) continue
+        for (match in MD_IMAGE_OR_FILE_LINK_REGEX.findAll(seg.content)) {
+            val explicitLabel = match.groupValues[2].takeIf { it.isNotBlank() }
+            val rawTarget = match.groupValues[3].ifBlank {
+                match.groupValues[4].ifBlank { match.groupValues[5] }
+            }
+            if (rawTarget.isBlank()) continue
+            val (cleanTarget, _) = trimBareUrlTrailingPunct(rawTarget)
+            val parsed = parseFileUrl(cleanTarget, explicitLabel = explicitLabel) ?: continue
+            if (parsed.isImage && seen.add(parsed.path)) {
+                result.add(ChatImageRef(localPath = parsed.path, alt = parsed.label))
+            }
+        }
+    }
+    return result
+}
+
+internal fun mergeUniqueChatImages(
+    primary: List<ChatImageRef>,
+    extra: List<ChatImageRef>,
+): List<ChatImageRef> {
+    if (extra.isEmpty()) return primary
+    if (primary.isEmpty()) return extra
+    val seen = LinkedHashSet<String>()
+    val merged = ArrayList<ChatImageRef>(primary.size + extra.size)
+    for (img in primary) {
+        val key = img.cacheKey()
+        if (key.isEmpty() || seen.add(key)) merged.add(img)
+    }
+    for (img in extra) {
+        val key = img.cacheKey()
+        if (key.isEmpty() || seen.add(key)) merged.add(img)
+    }
+    return merged
+}
+
+private val INLINE_MD_TOKEN = Regex(
+    """(`[^`\n]+`|!?\[[^\]\n]*\]\((?:<(?:https?|file)://[^\s\n<>"]+>|(?:https?|file)://[^\s\n)]+(?:\([^\s\n)]*\)[^\s\n)]*)*)\)|!\[[^\]\n]*\]\(/[^)\n]+\.(?:png|jpe?g|webp|gif|bmp|heic)(?:#[^)\s]+)?\)|<(?:https?|file)://[^\s<>"]+>|(?:https?|file)://[^\s<>"]+|\*\*[^*\n]+\*\*|\*[^*\n]+\*)""",
+    RegexOption.IGNORE_CASE,
+)
+private val MD_LINK_REGEX = Regex(
+    """^(!?)\[([^\]\n]*)\]\(<?((?:https?|file)://[^>]+|/[^)>\n]+)>?\)$""",
+    RegexOption.IGNORE_CASE,
+)
+private val BARE_URL_REGEX = Regex("""(?:https?|file)://[^\s<>"]+""", RegexOption.IGNORE_CASE)
 private val CHAT_TRAILING_URL_PUNCT = setOf('.', ',', ';', ':', '!', '?', '\'', '"', '>', '`')
 
 /**
@@ -1971,18 +2156,26 @@ private fun AnnotatedString.Builder.appendInlineMarkdownTokens(
                     }
                 }
             }
-            token.startsWith("[") && token.endsWith(")") -> {
+            (token.startsWith("[") || token.startsWith("![")) && token.endsWith(")") -> {
                 val linkMatch = MD_LINK_REGEX.matchEntire(token)
                 if (linkMatch != null) {
-                    val label = linkMatch.groupValues[1].trim()
-                    val url = linkMatch.groupValues[2].trim()
+                    val isImageEmbed = linkMatch.groupValues[1] == "!"
+                    val rawLabel = linkMatch.groupValues[2].trim()
+                    val rawTarget = linkMatch.groupValues[3].trim()
+                    val url = if (rawTarget.startsWith("/")) "file://$rawTarget" else rawTarget
+                    val fallbackLabel = parseFileUrl(url)?.label ?: url
+                    val displayLabel = when {
+                        isImageEmbed -> "🖼 ${rawLabel.ifEmpty { fallbackLabel }}"
+                        rawLabel.isNotEmpty() -> rawLabel
+                        else -> fallbackLabel
+                    }
                     val effectiveLinkStyles = if (baseSpanStyle != null) {
                         TextLinkStyles(style = baseSpanStyle.merge(linkStyles.style))
                     } else {
                         linkStyles
                     }
                     withLink(makeUrlLinkAnnotation(url, effectiveLinkStyles, onOpenUrl)) {
-                        append(label.ifEmpty { url })
+                        append(displayLabel)
                     }
                 } else {
                     append(token)
@@ -1991,20 +2184,24 @@ private fun AnnotatedString.Builder.appendInlineMarkdownTokens(
             }
             token.startsWith("<") && token.endsWith(">") -> {
                 val url = token.substring(1, token.length - 1)
+                val displayLabel = parseFileUrl(url)?.label ?: url
                 withLink(makeUrlLinkAnnotation(url, linkStyles, onOpenUrl)) {
-                    append(url)
+                    append(displayLabel)
                 }
             }
-            token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+            token.startsWith("http://", ignoreCase = true) ||
+                token.startsWith("https://", ignoreCase = true) ||
+                token.startsWith("file://", ignoreCase = true) -> {
                 val (url, trailing) = trimBareUrlTrailingPunct(token)
-                if (url.length > "https://".length) {
+                if (url.length > "file://".length) {
                     val effectiveLinkStyles = if (baseSpanStyle != null) {
                         TextLinkStyles(style = baseSpanStyle.merge(linkStyles.style))
                     } else {
                         linkStyles
                     }
+                    val displayLabel = parseFileUrl(url)?.label ?: url
                     withLink(makeUrlLinkAnnotation(url, effectiveLinkStyles, onOpenUrl)) {
-                        append(url)
+                        append(displayLabel)
                     }
                     if (trailing.isNotEmpty()) {
                         val trailStart = length
@@ -2060,6 +2257,10 @@ private fun MarkdownBlocks(
     text: String,
     onOpenUrl: ((String) -> Unit)? = null,
 ) {
+    val latestOnOpenUrl by rememberUpdatedState(onOpenUrl)
+    val dispatchOpenUrl: (String) -> Unit = remember {
+        { url -> latestOnOpenUrl?.invoke(url) }
+    }
     val segments = remember(text) { parseFencedBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         segments.forEach { seg ->
@@ -2096,7 +2297,7 @@ private fun MarkdownBlocks(
                         val highlightedCode = remember(seg.content, seg.lang) {
                             linkifyAnnotatedString(
                                 base = SyntaxHighlighter.highlight(seg.content, seg.lang),
-                                onOpenUrl = onOpenUrl,
+                                onOpenUrl = dispatchOpenUrl,
                             )
                         }
                         SelectionContainer {
@@ -2125,7 +2326,7 @@ private fun MarkdownBlocks(
                             trimmed.startsWith("### ") -> SelectionContainer {
                                 Text(
                                     text = remember(trimmed) {
-                                        parseInlineMarkdown(trimmed.removePrefix("### "), onOpenUrl)
+                                        parseInlineMarkdown(trimmed.removePrefix("### "), dispatchOpenUrl)
                                     },
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = KevinColors.TextPrimary,
@@ -2135,7 +2336,7 @@ private fun MarkdownBlocks(
                             trimmed.startsWith("## ") -> SelectionContainer {
                                 Text(
                                     text = remember(trimmed) {
-                                        parseInlineMarkdown(trimmed.removePrefix("## "), onOpenUrl)
+                                        parseInlineMarkdown(trimmed.removePrefix("## "), dispatchOpenUrl)
                                     },
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = KevinColors.TextPrimary,
@@ -2145,7 +2346,7 @@ private fun MarkdownBlocks(
                             trimmed.startsWith("# ") -> SelectionContainer {
                                 Text(
                                     text = remember(trimmed) {
-                                        parseInlineMarkdown(trimmed.removePrefix("# "), onOpenUrl)
+                                        parseInlineMarkdown(trimmed.removePrefix("# "), dispatchOpenUrl)
                                     },
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = KevinColors.TextPrimary,
@@ -2160,7 +2361,7 @@ private fun MarkdownBlocks(
                                 SelectionContainer(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = remember(trimmed) {
-                                            parseInlineMarkdown(trimmed.drop(2), onOpenUrl)
+                                            parseInlineMarkdown(trimmed.drop(2), dispatchOpenUrl)
                                         },
                                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                                         color = KevinColors.TextPrimary,
@@ -2169,10 +2370,193 @@ private fun MarkdownBlocks(
                             }
                             else -> SelectionContainer {
                                 Text(
-                                    text = remember(rawLine) { parseInlineMarkdown(rawLine, onOpenUrl) },
+                                    text = remember(rawLine) { parseInlineMarkdown(rawLine, dispatchOpenUrl) },
                                     style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
                                     color = KevinColors.TextPrimary,
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatRemoteFileViewerDialog(
+    state: ChatRemoteFileState,
+    chatImageBase64: Map<String, String>,
+    loadingChatImages: Set<String>,
+    onRequestLoadImage: (ChatImageRef) -> Unit,
+    onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit,
+    onOpenRemoteFile: (path: String, title: String?, highlightLine: Int?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val isMarkdown = remember(state.path) {
+        val lower = state.path.lowercase()
+        lower.endsWith(".md") || lower.endsWith(".markdown")
+    }
+    val embeddedImages = remember(state.content, isMarkdown) {
+        if (isMarkdown && !state.content.isNullOrBlank()) {
+            extractFileImagesFromMarkdown(state.content)
+        } else {
+            emptyList()
+        }
+    }
+    val handleNestedLink: (String) -> Unit = remember(context, embeddedImages, onRequestLoadImage, onOpenGallery, onOpenRemoteFile) {
+        { url ->
+            val fileLink = parseFileUrl(url)
+            if (fileLink != null) {
+                if (fileLink.isImage) {
+                    val targetRef = ChatImageRef(localPath = fileLink.path, alt = fileLink.label)
+                    val galleryList = mergeUniqueChatImages(embeddedImages, listOf(targetRef))
+                    val targetIdx = galleryList.indexOfFirst { it.localPath == fileLink.path }.coerceAtLeast(0)
+                    onRequestLoadImage(galleryList[targetIdx])
+                    onOpenGallery(galleryList, targetIdx)
+                } else {
+                    onOpenRemoteFile(fileLink.path, fileLink.label, fileLink.lineStart)
+                }
+            } else {
+                openUrlInBrowser(context, url)
+            }
+        }
+    }
+    val shortPath = remember(state.path) {
+        state.path.replaceFirst(Regex("^/(Users|home)/[^/]+"), "~")
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .padding(horizontal = 12.dp, vertical = 16.dp),
+            color = ChatVisualPalette.SurfaceElevated,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Description,
+                        contentDescription = null,
+                        tint = ChatVisualPalette.Emerald,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = state.title,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = ChatVisualPalette.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (state.highlightLine != null) "$shortPath · L${state.highlightLine}" else shortPath,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ChatVisualPalette.MutedInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (!state.content.isNullOrBlank()) {
+                        CompactCopyChip(textToCopy = state.content, label = "Copy")
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close file preview",
+                            tint = ChatVisualPalette.MutedInk,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                HorizontalDivider(color = ChatVisualPalette.DividerLine)
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(ChatVisualPalette.Canvas),
+                ) {
+                    when {
+                        state.isLoading -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    color = ChatVisualPalette.Emerald,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                                Text(
+                                    text = "Reading from Mac…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ChatVisualPalette.MutedInk,
+                                )
+                            }
+                        }
+                        !state.error.isNullOrBlank() -> {
+                            Text(
+                                text = state.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KevinColors.StatusError,
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(20.dp),
+                            )
+                        }
+                        state.content != null -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                if (embeddedImages.isNotEmpty()) {
+                                    ChatImagesColumn(
+                                        images = embeddedImages,
+                                        chatImageBase64 = chatImageBase64,
+                                        loadingChatImages = loadingChatImages,
+                                        onRequestLoadImage = onRequestLoadImage,
+                                        onOpenGallery = onOpenGallery,
+                                    )
+                                }
+                                if (isMarkdown) {
+                                    MarkdownBlocks(
+                                        text = state.content,
+                                        onOpenUrl = handleNestedLink,
+                                    )
+                                } else {
+                                    val lang = state.path.substringAfterLast('.', "")
+                                    val highlighted = remember(state.content, lang) {
+                                        SyntaxHighlighter.highlight(state.content, lang)
+                                    }
+                                    SelectionContainer {
+                                        Text(
+                                            text = highlighted,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                lineHeight = 18.sp,
+                                            ),
+                                            color = ChatVisualPalette.TextPrimary,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
