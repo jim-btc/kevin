@@ -142,9 +142,10 @@ class V040PolishLogicTest {
             listOf("surf-4"),
             AgentSearchFilter.filter(agents, "deploy tmp", AgentFilterMode.ALL, customTitles).map { it.surfaceId },
         )
-        // Mode + query intersection
-        assertTrue(
-            AgentSearchFilter.filter(agents, "rate", AgentFilterMode.WORKING).isEmpty(),
+        // Search query searches across all agents regardless of active filter pill (upstream 4f89152)
+        assertEquals(
+            listOf("surf-2"),
+            AgentSearchFilter.filter(agents, "rate", AgentFilterMode.WORKING).map { it.surfaceId },
         )
     }
 

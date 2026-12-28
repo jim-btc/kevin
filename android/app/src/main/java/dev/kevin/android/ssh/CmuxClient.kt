@@ -664,14 +664,14 @@ class CmuxClient(
      * Sends a chat message cleanly via bracketed paste + Enter
      * (matching Kevin iOS `CmuxChatTyping`).
      *
-     * Retries transient disconnects BEFORE writing (`sendInput`) for up to ~3.5s
+     * Retries transient disconnects BEFORE writing (`sendInput`) for up to 6s
      * so sending right as the app wakes/reconnects succeeds without duplicating text
-     * (ported from upstream `STRML/kevin` commit `d6d44ba`).
+     * (ported from upstream `STRML/kevin` commits `d6d44ba` and `4f89152`).
      */
     suspend fun sendChatMessage(surfaceId: String, message: String) {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) return
-        val deadlineMs = System.currentTimeMillis() + 3_500L
+        val deadlineMs = System.currentTimeMillis() + CHAT_SEND_RECONNECT_WAIT_MS
         var grid: CmuxGrid? = null
         while (true) {
             val readResult = runCatching { readLiveGrid(surfaceId) }
@@ -1156,6 +1156,7 @@ class CmuxClient(
 
         const val MIN_VIEWPORT_COLS: Int = 10
         const val MIN_VIEWPORT_ROWS: Int = 2
+        const val CHAT_SEND_RECONNECT_WAIT_MS: Long = 6_000L
 
         /**
          * Guards transient sliver dimensions (`< 10x2`, e.g. `81x1` during layout or keyboard

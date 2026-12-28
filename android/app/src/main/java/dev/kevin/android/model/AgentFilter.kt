@@ -22,9 +22,12 @@ object AgentSearchFilter {
             ?.filter { it.isNotEmpty() }
             .orEmpty()
 
-        return agents.filter { agent ->
-            matchesMode(agent, mode) && (tokens.isEmpty() || matchesQuery(agent, tokens, customTitles))
+        // When a search query is active, search across ALL agents regardless of active
+        // status/unread filter pills (ported from upstream `STRML/kevin` commit `4f89152`).
+        if (tokens.isNotEmpty()) {
+            return agents.filter { agent -> matchesQuery(agent, tokens, customTitles) }
         }
+        return agents.filter { agent -> matchesMode(agent, mode) }
     }
 
     fun countByMode(agents: List<AgentItem>): Map<AgentFilterMode, Int> =
