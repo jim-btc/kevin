@@ -53,7 +53,7 @@ object BugReportBundler {
     const val REDACTED = KevinRemoteLogger.REDACTED
 
     private val REPORT_ID_REGEX = Regex(REPORT_ID_PATTERN)
-    private val ALLOWED_FILE_REGEX = Regex("^(report\\.json|screenshot\\.png)$")
+    private val ALLOWED_FILE_REGEX = Regex("^(report\\.json|screenshot\\.png|photo-[1-9][0-9]?\\.(?:png|jpg|jpeg|webp|gif))$")
 
     private val ID_TIMESTAMP_FORMATTER = DateTimeFormatter
         .ofPattern("yyyyMMdd-HHmmss")
@@ -196,18 +196,21 @@ object BugReportBundler {
     }
 
     /**
-     * Uploads `report.json` (and optional `screenshot.png`) to `~/.kevin/bug-reports/$reportId/`
-     * over the active SSH session and returns `"~/.kevin/bug-reports/$reportId"`.
+     * Uploads `report.json` (plus optional `screenshot.png` and additional attached photos)
+     * to `~/.kevin/bug-reports/$reportId/` over the active SSH session and returns
+     * `"~/.kevin/bug-reports/$reportId"`.
      */
     suspend fun uploadToHost(
         ssh: SshSessionManager,
         reportId: String,
         reportJson: String,
         screenshotPng: ByteArray?,
+        extraPhotos: List<Pair<String, ByteArray>> = emptyList(),
     ): String = uploadWithExec(
         reportId = reportId,
         reportJson = reportJson,
         screenshotPng = screenshotPng,
+        extraPhotos = extraPhotos,
     ) { command, stdinBytes ->
         ssh.execOneShot(command, timeoutMs = 30_000L, stdinBytes = stdinBytes)
     }
@@ -216,6 +219,7 @@ object BugReportBundler {
         reportId: String,
         reportJson: String,
         screenshotPng: ByteArray?,
+        extraPhotos: List<Pair<String, ByteArray>> = emptyList(),
         execStdin: suspend (command: String, stdinBytes: ByteArray) -> ExecResult,
     ): String {
         validateReportId(reportId)
@@ -242,6 +246,27 @@ object BugReportBundler {
             if (pngResult.exitCode != 0) {
                 val detail = pngResult.stderr.trim().ifBlank { pngResult.stdout.trim() }
                 error("Failed to upload $FILE_SCREENSHOT_PNG (exit ${pngResult.exitCode}): $detail")
+            }
+        }
+
+        extraPhotos.take(10).forEachIndexed { idx, (rawName, bytes) ->
+            if (bytes.isEmpty()) return@forEachIndexed
+            val ext = rawName.substringAfterLast('.', "png")
+                .lowercase()
+                .filter { it.isLetterOrDigit() }
+                .takeIf { it in setOf("png", "jpg", "jpeg", "webp", "gif") }
+                ?: "png"
+            val fileName = "photo-${idx + 1}.$ext"
+            val cmd = buildWriteFileCommand(
+                reportId = reportId,
+                fileName = fileName,
+                base64Decode = true,
+            )
+            val b64 = Base64.getEncoder().encode(bytes)
+            val res = execStdin(cmd, b64)
+            if (res.exitCode != 0) {
+                val detail = res.stderr.trim().ifBlank { res.stdout.trim() }
+                error("Failed to upload $fileName (exit ${res.exitCode}): $detail")
             }
         }
 

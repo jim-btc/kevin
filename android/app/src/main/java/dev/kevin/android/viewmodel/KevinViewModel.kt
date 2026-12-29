@@ -3503,7 +3503,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         _bugReportError.value = null
     }
 
-    fun submitBugReport(userNote: String, screenshotPng: ByteArray?) {
+    fun submitBugReport(
+        userNote: String,
+        screenshotPng: ByteArray?,
+        extraPhotos: List<Pair<String, ByteArray>> = emptyList(),
+    ) {
         if (_isSubmittingBugReport.value) return
         if (!ssh.isConnected) {
             _bugReportError.value = "Connect to your Mac over SSH first to upload a bug report."
@@ -3546,6 +3550,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     reportId = reportId,
                     reportJson = reportJson,
                     screenshotPng = screenshotPng,
+                    extraPhotos = extraPhotos,
                 )
                 remoteLogger.log(
                     level = KevinRemoteLogger.LEVEL_INFO,
@@ -3554,6 +3559,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     fields = mapOf(
                         "reportId" to reportId,
                         "hasScreenshot" to (screenshotPng != null && screenshotPng.isNotEmpty()).toString(),
+                        "extraPhotoCount" to extraPhotos.size.toString(),
                     ),
                 )
                 _lastBugReportPath.value = savedPath

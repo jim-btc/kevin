@@ -5,6 +5,9 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -15,6 +18,7 @@ import androidx.compose.foundation.content.TransferableContent
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -52,13 +57,16 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -72,6 +80,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
 private const val MAX_CLIPBOARD_IMAGE_BYTES = 20 * 1024 * 1024
@@ -88,11 +97,30 @@ fun ReportBugDialog(
     isSubmitting: Boolean,
     submittedPath: String?,
     error: String?,
-    onSubmit: (userNote: String, includeScreenshot: Boolean) -> Unit,
+    onSubmit: (userNote: String, includeScreenshot: Boolean, extraPhotos: List<Pair<String, ByteArray>>) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var userNote by remember { mutableStateOf("") }
     var includeScreenshot by remember { mutableStateOf(true) }
+    val extraPhotos = remember { mutableStateListOf<Pair<String, ByteArray>>() }
+    val multiPhotoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(maxItems = 5),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            coroutineScope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    uris.mapNotNull { uri -> readClipboardImagePayload(context, uri) }
+                }
+                for (pair in loaded) {
+                    if (extraPhotos.size < 10) {
+                        extraPhotos.add(pair)
+                    }
+                }
+            }
+        }
+    }
     val isCompleted = !submittedPath.isNullOrBlank()
     val displayHost = hostName?.trim()?.takeIf { it.isNotEmpty() } ?: "Connected Mac"
 
@@ -246,7 +274,13 @@ fun ReportBugDialog(
                         value = userNote,
                         onValueChange = { userNote = it },
                         enabled = !isSubmitting,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .receiveClipboardImages(context) { name, bytes ->
+                                if (extraPhotos.size < 10) {
+                                    extraPhotos.add(name to bytes)
+                                }
+                            },
                         label = {
                             Text(
                                 text = "What went wrong? (optional)",
@@ -342,6 +376,80 @@ fun ReportBugDialog(
                         }
                     }
 
+                    // Multi-photo attachment row (upstream ebb1f52 / 1b5b9be)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                multiPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            enabled = !isSubmitting && extraPhotos.size < 10,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ChatVisualPalette.ToolBorder),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AddPhotoAlternate,
+                                contentDescription = null,
+                                tint = ChatVisualPalette.Emerald,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (extraPhotos.isEmpty()) {
+                                    "Attach additional photos (or paste into note)"
+                                } else {
+                                    "Add more photos (${extraPhotos.size}/10)"
+                                },
+                                color = ChatVisualPalette.TextPrimary,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                        if (extraPhotos.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                extraPhotos.forEachIndexed { idx, (name, _) ->
+                                    Surface(
+                                        color = ChatVisualPalette.EmeraldPillFill,
+                                        shape = RoundedCornerShape(999.dp),
+                                        border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = name.take(18),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ChatVisualPalette.EmeraldPillInk,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            IconButton(
+                                                onClick = { extraPhotos.removeAt(idx) },
+                                                enabled = !isSubmitting,
+                                                modifier = Modifier.size(18.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Remove photo",
+                                                    tint = ChatVisualPalette.EmeraldPillInk,
+                                                    modifier = Modifier.size(12.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if (!error.isNullOrBlank()) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -389,7 +497,7 @@ fun ReportBugDialog(
                             Text("Cancel")
                         }
                         Button(
-                            onClick = { onSubmit(userNote.trim(), includeScreenshot) },
+                            onClick = { onSubmit(userNote.trim(), includeScreenshot, extraPhotos.toList()) },
                             enabled = !isSubmitting,
                             modifier = Modifier.weight(1.3f),
                             shape = RoundedCornerShape(12.dp),

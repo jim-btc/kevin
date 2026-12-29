@@ -37,6 +37,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -91,6 +94,7 @@ import dev.kevin.android.viewmodel.DetailSurface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.abs
 
 private data class QuickKey(val label: String, val cmuxKey: String, val rawBytes: ByteArray)
@@ -637,6 +641,27 @@ private fun TerminalInputBar(
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture(),
+    ) { saved ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (saved && file != null && file.exists() && onAttachImage != null) {
+            coroutineScope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching { file.readBytes() }.getOrNull()
+                        .also { runCatching { file.delete() } }
+                }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    onAttachImage("terminal-photo-${System.currentTimeMillis()}.jpg", bytes)
+                }
+            }
+        } else if (file != null) {
+            runCatching { file.delete() }
+        }
+    }
     val imagePickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
     ) { uri: Uri? ->
@@ -676,20 +701,62 @@ private fun TerminalInputBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (onAttachImage != null) {
-                IconButton(
-                    onClick = {
-                        imagePickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                Box {
+                    IconButton(
+                        onClick = { showAttachMenu = true },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = "Attach image or take photo",
+                            tint = KevinColors.TextSecondary,
+                            modifier = Modifier.size(20.dp),
                         )
-                    },
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Image,
-                        contentDescription = "Paste image path into terminal",
-                        tint = KevinColors.TextSecondary,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    }
+                    DropdownMenu(
+                        expanded = showAttachMenu,
+                        onDismissRequest = { showAttachMenu = false },
+                        containerColor = KevinColors.SurfaceElevated,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Choose Photo", color = KevinColors.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = KevinColors.Accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                imagePickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Take Photo", color = KevinColors.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoCamera,
+                                    contentDescription = null,
+                                    tint = KevinColors.Accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                runCatching {
+                                    val (file, uri) = createTempCameraPhoto(context)
+                                    pendingCameraFile = file
+                                    cameraLauncher.launch(uri)
+                                }.onFailure {
+                                    pendingCameraFile = null
+                                }
+                            },
+                        )
+                    }
                 }
             }
             val fieldModifier = Modifier

@@ -563,10 +563,11 @@ fun KevinApp(
             isSubmitting = isSubmittingBugReport,
             submittedPath = lastBugReportPath,
             error = bugReportError,
-            onSubmit = { note, includeScreenshot ->
+            onSubmit = { note, includeScreenshot, extraPhotos ->
                 vm.submitBugReport(
                     userNote = note,
                     screenshotPng = if (includeScreenshot) capturedBugScreenshot else null,
+                    extraPhotos = extraPhotos,
                 )
             },
             onDismiss = {

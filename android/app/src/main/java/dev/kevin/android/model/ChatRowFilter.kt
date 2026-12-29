@@ -58,8 +58,8 @@ sealed interface ChatTimelineItem {
         val seq: Int,
         val text: String,
         val images: List<ChatImageRef> = emptyList(),
+        override val stableKey: String = "user-$seq",
     ) : ChatTimelineItem {
-        override val stableKey: String = "user-$seq"
         override val lastSeq: Int = seq
     }
 
@@ -69,24 +69,24 @@ sealed interface ChatTimelineItem {
         val questions: List<String> = emptyList(),
         val interactiveQuestions: List<InteractiveQuestion> = emptyList(),
         val images: List<ChatImageRef> = emptyList(),
+        override val stableKey: String = "assistant-$seq",
     ) : ChatTimelineItem {
-        override val stableKey: String = "assistant-$seq"
         override val lastSeq: Int = seq
     }
 
     data class ErrorMessage(
         val seq: Int,
         val text: String,
+        override val stableKey: String = "error-$seq",
     ) : ChatTimelineItem {
-        override val stableKey: String = "error-$seq"
         override val lastSeq: Int = seq
     }
 
     data class ContextCompacted(
         val seq: Int,
         val detail: String? = null,
+        override val stableKey: String = "compact-$seq",
     ) : ChatTimelineItem {
-        override val stableKey: String = "compact-$seq"
         override val lastSeq: Int = seq
     }
 
@@ -98,8 +98,8 @@ sealed interface ChatTimelineItem {
         val firstSeq: Int,
         override val lastSeq: Int,
         val entries: List<ToolActivityEntry>,
+        override val stableKey: String = "tools-$firstSeq",
     ) : ChatTimelineItem {
-        override val stableKey: String = "tools-$firstSeq"
 
         val callEntries: List<ToolActivityEntry> get() = entries.filterNot { it.isResult }
         val resultCount: Int get() = entries.count { it.isResult }
@@ -500,7 +500,42 @@ object ChatRowFilter {
         }
 
         flushTools()
-        return timeline
+        return ensureUniqueStableKeys(timeline)
+    }
+
+    /**
+     * Guarantees every timeline row has a distinct Compose LazyColumn key even if a transcript
+     * source emits duplicate `seq` numbers (ported from upstream `STRML/kevin` commit `76e8354`).
+     */
+    internal fun ensureUniqueStableKeys(items: List<ChatTimelineItem>): List<ChatTimelineItem> {
+        if (items.size <= 1) return items
+        val counts = HashMap<String, Int>(items.size)
+        var anyCollision = false
+        for (item in items) {
+            val next = (counts[item.stableKey] ?: 0) + 1
+            counts[item.stableKey] = next
+            if (next > 1) anyCollision = true
+        }
+        if (!anyCollision) return items
+
+        val seen = HashMap<String, Int>(items.size)
+        return items.map { item ->
+            val base = item.stableKey
+            val occ = seen[base] ?: 0
+            seen[base] = occ + 1
+            if (occ == 0) {
+                item
+            } else {
+                val uniqueKey = "$base#$occ"
+                when (item) {
+                    is ChatTimelineItem.UserMessage -> item.copy(stableKey = uniqueKey)
+                    is ChatTimelineItem.AssistantMessage -> item.copy(stableKey = uniqueKey)
+                    is ChatTimelineItem.ErrorMessage -> item.copy(stableKey = uniqueKey)
+                    is ChatTimelineItem.ContextCompacted -> item.copy(stableKey = uniqueKey)
+                    is ChatTimelineItem.ToolGroup -> item.copy(stableKey = uniqueKey)
+                }
+            }
+        }
     }
 
     fun formatToolSummary(tool: ToolSummaryWire): String {
@@ -672,7 +707,12 @@ object ChatRowFilter {
         return results
     }
 
-    private fun extractToolImages(tool: ToolSummaryWire): List<ChatImageRef> {
+    private val ABSOLUTE_IMAGE_PATH_REGEX = Regex(
+        """(?:file://)?(/(?:Users|home|tmp|private|var|opt)[^\s"'`<>)\]]+\.(?:png|jpe?g|webp|gif|bmp|heic))""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun extractToolImages(tool: ToolSummaryWire): List<ChatImageRef> {
         val results = mutableListOf<ChatImageRef>()
         val seenBlobs = mutableSetOf<String>()
         val seenPaths = mutableSetOf<String>()
@@ -683,7 +723,13 @@ object ChatRowFilter {
             val kind = jsonObj.firstString("kind", "type")
             val isImageKind = kind.equals("image", ignoreCase = true)
             val blobId = jsonObj.firstString("blobId", "blob_id")
-            val filePath = jsonObj.firstString("filePath", "file_path", "Path", "TargetFile", "path")
+            // Prefer real filePath/mediaPath over placeholder projected://blob URIs (upstream ebb1f52)
+            val rawUri = jsonObj.firstString("uri", "mediaUri", "media_uri")
+                ?.takeUnless { it.startsWith("projected://", ignoreCase = true) }
+            val filePath = jsonObj.firstString(
+                "filePath", "file_path", "mediaPath", "media_path",
+                "imagePath", "image_path", "Path", "TargetFile", "path",
+            ) ?: rawUri
             val alt = jsonObj.firstString("alt", "description")
 
             val validPath = filePath?.let { normalizeFileUrl(it) }
@@ -718,6 +764,14 @@ object ChatRowFilter {
                         blobLength = tool.blob.length,
                     ),
                 )
+            }
+        }
+
+        // Also detect plain absolute image paths on read_file / view_file / image tool summaries (upstream ebb1f52)
+        for (match in ABSOLUTE_IMAGE_PATH_REGEX.findAll(trimmed)) {
+            val path = normalizeFileUrl(match.groupValues[1])
+            if (path.isNotBlank() && seenPaths.add(path)) {
+                results.add(ChatImageRef(localPath = path, alt = path.substringAfterLast('/')))
             }
         }
 

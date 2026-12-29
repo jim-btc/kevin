@@ -4,10 +4,13 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Base64
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
@@ -44,9 +47,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -54,6 +59,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -101,7 +107,19 @@ private const val IMAGE_MAX_ZOOM = 8f
 private const val IMAGE_DOUBLE_TAP_ZOOM = 3f
 
 /**
- * Interactive multi-choice card for `AskUserQuestion` and `ask_question` tool invocations.
+ * Creates a private cached JPEG target and FileProvider URI for Android's TakePicture camera flow
+ * (no runtime CAMERA permission required).
+ */
+internal fun createTempCameraPhoto(context: Context): Pair<File, Uri> {
+    val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+    val photoFile = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", photoFile)
+    return photoFile to uri
+}
+
+/**
+ * Interactive multi-choice card for `AskUserQuestion` and `ask_question` tool invocations,
+ * with a full-screen expandable drawer for long questions/options (upstream `dfaaf24`).
  */
 @Composable
 fun AskUserQuestionCard(
@@ -113,6 +131,7 @@ fun AskUserQuestionCard(
 ) {
     if (questions.isEmpty()) return
     val haptic = LocalHapticFeedback.current
+    var expandedQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -133,34 +152,54 @@ fun AskUserQuestionCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .height(14.dp)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(if (isLatest) ChatVisualPalette.Emerald else ChatVisualPalette.AmberInk),
-                        )
-                        Text(
-                            text = (question.header ?: "QUESTION").uppercase(),
-                            style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
-                            color = if (isLatest) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.AmberInk,
-                        )
-                        if (question.multiSelect) {
-                            Surface(
-                                color = ChatVisualPalette.ApprovalSecondaryFill,
-                                shape = RoundedCornerShape(4.dp),
-                                border = BorderStroke(1.dp, ChatVisualPalette.ApprovalSecondaryBorder),
-                            ) {
-                                Text(
-                                    text = "MULTI",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                    color = ChatVisualPalette.MutedInk,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(if (isLatest) ChatVisualPalette.Emerald else ChatVisualPalette.AmberInk),
+                            )
+                            Text(
+                                text = (question.header ?: "QUESTION").uppercase(),
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                color = if (isLatest) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.AmberInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (question.multiSelect) {
+                                Surface(
+                                    color = ChatVisualPalette.ApprovalSecondaryFill,
+                                    shape = RoundedCornerShape(4.dp),
+                                    border = BorderStroke(1.dp, ChatVisualPalette.ApprovalSecondaryBorder),
+                                ) {
+                                    Text(
+                                        text = "MULTI",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = ChatVisualPalette.MutedInk,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
                             }
+                        }
+                        IconButton(
+                            onClick = { expandedQuestion = question },
+                            modifier = Modifier.size(26.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInFull,
+                                contentDescription = "Expand question full screen",
+                                tint = ChatVisualPalette.MutedInk,
+                                modifier = Modifier.size(15.dp),
+                            )
                         }
                     }
 
@@ -277,6 +316,164 @@ fun AskUserQuestionCard(
                                             }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    expandedQuestion?.let { question ->
+        FullScreenQuestionDrawerDialog(
+            question = question,
+            isLatest = isLatest,
+            answeredLabels = answeredLabels,
+            onSelectOption = { opt ->
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onSelectOption(question, opt)
+                if (!question.multiSelect) {
+                    expandedQuestion = null
+                }
+            },
+            onDismiss = { expandedQuestion = null },
+        )
+    }
+}
+
+@Composable
+private fun FullScreenQuestionDrawerDialog(
+    question: InteractiveQuestion,
+    isLatest: Boolean,
+    answeredLabels: Set<String>,
+    onSelectOption: (InteractiveQuestionOption) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .padding(horizontal = 12.dp, vertical = 16.dp),
+            color = ChatVisualPalette.SurfaceElevated,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(16.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(ChatVisualPalette.Emerald),
+                        )
+                        Text(
+                            text = (question.header ?: "QUESTION").uppercase(),
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.6.sp,
+                            ),
+                            color = ChatVisualPalette.EmeraldPillInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = ChatVisualPalette.MutedInk,
+                        )
+                    }
+                }
+                HorizontalDivider(color = ChatVisualPalette.DividerLine)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = question.prompt,
+                            style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
+                            color = ChatVisualPalette.TextPrimary,
+                        )
+                    }
+
+                    question.options.forEach { option ->
+                        val isAnswered = option.label in answeredLabels ||
+                            "${option.index}. ${option.label}" in answeredLabels
+                        Surface(
+                            color = if (isAnswered) ChatVisualPalette.EmeraldPillFill else ChatVisualPalette.Canvas,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isAnswered) ChatVisualPalette.Emerald else ChatVisualPalette.ApprovalSecondaryBorder,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = isLatest) { onSelectOption(option) },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = "${option.index}.",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = ChatVisualPalette.Emerald,
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = ChatVisualPalette.TextPrimary,
+                                    )
+                                    if (!option.description.isNullOrBlank()) {
+                                        Text(
+                                            text = option.description,
+                                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                                            color = ChatVisualPalette.MutedInk,
+                                        )
+                                    }
+                                }
+                                if (isAnswered) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = ChatVisualPalette.Emerald,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                 }
                             }
                         }

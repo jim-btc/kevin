@@ -6,6 +6,10 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.speech.RecognizerIntent
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -63,8 +67,11 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -105,8 +112,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import java.io.ByteArrayInputStream
+import java.io.File
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
@@ -345,6 +355,27 @@ fun ChatScreen(
         chatState.pendingEchoes.size
     var galleryState by remember { mutableStateOf<Pair<List<ChatImageRef>, Int>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture(),
+    ) { saved ->
+        val file = pendingCameraFile
+        pendingCameraFile = null
+        if (saved && file != null && file.exists()) {
+            coroutineScope.launch {
+                val bytes = withContext(Dispatchers.IO) {
+                    runCatching { file.readBytes() }.getOrNull()
+                        .also { runCatching { file.delete() } }
+                }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    onUploadAttachment("photo-${System.currentTimeMillis()}.jpg", bytes)
+                }
+            }
+        } else if (file != null) {
+            runCatching { file.delete() }
+        }
+    }
 
     val latestInteractiveKey = remember(timelineItems) {
         timelineItems.lastOrNull {
@@ -724,21 +755,64 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                IconButton(
-                    enabled = !isUploadingAttachment && !chatState.isSending,
-                    onClick = {
-                        imagePickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                Box {
+                    IconButton(
+                        enabled = !isUploadingAttachment && !chatState.isSending,
+                        onClick = { showAttachMenu = true },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = "Attach image or take photo",
+                            tint = if (pendingAttachmentRemotePath != null) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
+                            modifier = Modifier.size(20.dp),
                         )
-                    },
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Image,
-                        contentDescription = "Attach image",
-                        tint = if (pendingAttachmentRemotePath != null) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    }
+                    DropdownMenu(
+                        expanded = showAttachMenu,
+                        onDismissRequest = { showAttachMenu = false },
+                        containerColor = ChatVisualPalette.SurfaceElevated,
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Choose Photo", color = ChatVisualPalette.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = ChatVisualPalette.Emerald,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                imagePickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Take Photo", color = ChatVisualPalette.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoCamera,
+                                    contentDescription = null,
+                                    tint = ChatVisualPalette.Emerald,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showAttachMenu = false
+                                runCatching {
+                                    val (file, uri) = createTempCameraPhoto(context)
+                                    pendingCameraFile = file
+                                    cameraLauncher.launch(uri)
+                                }.onFailure {
+                                    pendingCameraFile = null
+                                    onShowMessage("Camera unavailable on this device")
+                                }
+                            },
+                        )
+                    }
                 }
                 IconButton(
                     enabled = !chatState.isSending,
@@ -2383,6 +2457,31 @@ private fun MarkdownBlocks(
     }
 }
 
+internal fun isHtmlFilePath(path: String): Boolean {
+    val clean = path.substringBefore('#').substringBefore('?').lowercase()
+    return clean.endsWith(".html") || clean.endsWith(".htm")
+}
+
+/**
+ * Prepares a Host HTML file for dark-mode rendering inside a sandboxed WebView without clobbering
+ * pages that already specify their own background or `color-scheme` (upstream `1b5b9be`).
+ */
+internal fun prepareSandboxedHtmlForDarkMode(rawHtml: String): String {
+    val lowered = rawHtml.lowercase()
+    val hasExplicitStyling = lowered.contains("background-color") ||
+        lowered.contains("background:") ||
+        lowered.contains("color-scheme")
+    if (hasExplicitStyling) return rawHtml
+    val darkFallbackCss =
+        "<style>:root{color-scheme:dark;}html,body{background:#0D0D0F;color:#F0F6FC;font-family:-apple-system,system-ui,sans-serif;padding:12px;margin:0;line-height:1.5;}a{color:#10B981;}pre,code{background:#161619;border-radius:6px;padding:2px 5px;}</style>"
+    val headClose = lowered.indexOf("</head>")
+    return if (headClose >= 0) {
+        rawHtml.substring(0, headClose) + darkFallbackCss + rawHtml.substring(headClose)
+    } else {
+        darkFallbackCss + rawHtml
+    }
+}
+
 @Composable
 private fun ChatRemoteFileViewerDialog(
     state: ChatRemoteFileState,
@@ -2398,6 +2497,8 @@ private fun ChatRemoteFileViewerDialog(
         val lower = state.path.lowercase()
         lower.endsWith(".md") || lower.endsWith(".markdown")
     }
+    val isHtml = remember(state.path) { isHtmlFilePath(state.path) }
+    var showHtmlSource by remember(state.path) { mutableStateOf(false) }
     val embeddedImages = remember(state.content, isMarkdown) {
         if (isMarkdown && !state.content.isNullOrBlank()) {
             extractFileImagesFromMarkdown(state.content)
@@ -2470,6 +2571,21 @@ private fun ChatRemoteFileViewerDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (isHtml && !state.content.isNullOrBlank()) {
+                        Surface(
+                            onClick = { showHtmlSource = !showHtmlSource },
+                            color = ChatVisualPalette.EmeraldPillFill,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+                        ) {
+                            Text(
+                                text = if (showHtmlSource) "Rendered" else "Source",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = ChatVisualPalette.Emerald,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                     if (!state.content.isNullOrBlank()) {
                         CompactCopyChip(textToCopy = state.content, label = "Copy")
                     }
@@ -2517,6 +2633,51 @@ private fun ChatRemoteFileViewerDialog(
                                 modifier = Modifier
                                     .align(Alignment.Center)
                                     .padding(20.dp),
+                            )
+                        }
+                        state.content != null && isHtml && !showHtmlSource -> {
+                            val preparedHtml = remember(state.content) {
+                                prepareSandboxedHtmlForDarkMode(state.content)
+                            }
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                factory = { ctx ->
+                                    WebView(ctx).apply {
+                                        setBackgroundColor(android.graphics.Color.parseColor("#0D0D0F"))
+                                        settings.javaScriptEnabled = false
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
+                                        settings.domStorageEnabled = false
+                                        settings.builtInZoomControls = true
+                                        settings.displayZoomControls = false
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldInterceptRequest(
+                                                view: WebView?,
+                                                request: WebResourceRequest?,
+                                            ): WebResourceResponse? {
+                                                val scheme = request?.url?.scheme?.lowercase()
+                                                if (scheme == "http" || scheme == "https") {
+                                                    return WebResourceResponse(
+                                                        "text/plain",
+                                                        "utf-8",
+                                                        204,
+                                                        "Blocked",
+                                                        emptyMap(),
+                                                        ByteArrayInputStream(ByteArray(0)),
+                                                    )
+                                                }
+                                                return super.shouldInterceptRequest(view, request)
+                                            }
+                                        }
+                                        loadDataWithBaseURL(null, preparedHtml, "text/html", "UTF-8", null)
+                                    }
+                                },
+                                update = { webView ->
+                                    if (webView.tag != preparedHtml) {
+                                        webView.tag = preparedHtml
+                                        webView.loadDataWithBaseURL(null, preparedHtml, "text/html", "UTF-8", null)
+                                    }
+                                },
                             )
                         }
                         state.content != null -> {
