@@ -328,6 +328,7 @@ final class ConsoleStore {
     /// Reads made only because a widget's figures went stale, per Host.
     @ObservationIgnored private var widgetUsageRefreshes: [Host.ID: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var catalog: [Host] = []
+    @ObservationIgnored private var catalogByID: [Host.ID: Host] = [:]
     @ObservationIgnored private let terminalBudget: TerminalRetentionBudget
     let terminalConnections: TerminalConnectionPool
     let agentTerminals: AgentTerminalCache
@@ -594,7 +595,7 @@ final class ConsoleStore {
         self.hostHelperBundle = hostHelperBundle
         self.chatCache = chatCache
         self.hostFileCache = hostFileCache
-        cachedChats = ConsoleChatCache(cache: chatCache)
+        cachedChats = ConsoleChatCache(cache: chatCache, writeDebounce: .seconds(5))
         self.usageWidgets = usageWidgets
         self.usageSettings = usageSettings
         gitHub = GitHubStore(settings: gitHubSettings, cache: gitHubCache)
@@ -916,6 +917,7 @@ final class ConsoleStore {
         let catalogChanged = catalog != hosts
         catalog = hosts
         if catalogChanged {
+            catalogByID = Dictionary(hosts.map { ($0.id, $0) }) { first, _ in first }
             hostListStateRevision &+= 1
         }
         updateSwarmTab()
@@ -2176,6 +2178,23 @@ final class ConsoleStore {
         return ClaudePermissionMode.Launch(pid: pid, facts: process)
     }
 
+    /// Pending `cmux-next` `feed.list` question or permission dialog for this pane, if any.
+    func pendingCmuxFeedDialog(for agent: ConsoleAgent) -> CmuxFeedDialog? {
+        guard let cmux = projections[agent.hostID] as? CmuxConsoleProjection else { return nil }
+        return cmux.pendingFeedDialog(for: agent.agent.paneID)
+    }
+
+    /// Sends a `feed.question.reply` or `feed.permission.reply` for a `cmux-next` dialog.
+    func replyToCmuxFeedDialog(
+        _ dialog: CmuxFeedDialog, on hostID: Host.ID, selections: [String]?, mode: String?
+    ) async throws {
+        guard let cmux = projections[hostID] as? CmuxConsoleProjection else {
+            throw CmuxFailure.notConnected
+        }
+        let kind = dialog.isQuestion ? "question" : "permission"
+        try await cmux.sendFeedReply(requestID: dialog.requestID, kind: kind, selections: selections, mode: mode)
+    }
+
     /// The Agent's Chat (ADR 0024), made on first use and kept while the
     /// Agent and its Host entry last. Nil when the Host is not in the
     /// catalog or the program has no transcript adapter.
@@ -2199,9 +2218,12 @@ final class ConsoleStore {
             touchChatStore(agent.id)
             return existing
         }
-        guard let hostProjection = projections[agent.hostID], let adapter = chatAdapter(program) else {
+        guard let hostProjection = projections[agent.hostID], let defaultAdapter = chatAdapter(program) else {
             return nil
         }
+        let cmuxProjection = hostProjection as? CmuxConsoleProjection
+        let acpmuxConnection = cmuxProjection?.acpmuxChatConnection(for: agent.agent.paneID)
+        let adapter = acpmuxConnection != nil ? ChatTranscriptAdapter.acpmux : defaultAdapter
         let host = hostProjection.host
         let processBound = hostProjection.usesProcessBoundChat ? hostProjection : nil
         let resolvedCoreScope = processBound.flatMap {
@@ -2212,6 +2234,9 @@ final class ConsoleStore {
         let hostID = agent.hostID
         let paneID = agent.agent.paneID
         var files = chatHostFiles(for: hostID, agentID: agent.id)
+        if let acpmuxConnection {
+            files.acpmux = acpmuxConnection
+        }
         if program == .amp {
             guard hostProjection is any AmpChatProjection else { return nil }
             let readOnly = capabilities.readOnlyChatPrograms.contains(.amp)
@@ -2339,6 +2364,10 @@ final class ConsoleStore {
             source.picks = nil
             source.sessionEvidence = { try await amp.evidence() }
         }
+        if files.acpmux != nil {
+            source.screen = .unavailable
+            source.picks = nil
+        }
         if !capabilities.readOnlyChatPrograms.contains(program),
            !(program == .agy && capabilities.requiresBoundAntigravity),
            files.amp?.isReadOnly != true
@@ -2413,6 +2442,9 @@ final class ConsoleStore {
         }
         source.onWillPerformVisibleRead = { [weak self] in
             self?.preemptBackgroundPrefetchForVisibleChat(agent.id)
+        }
+        source.onDidFinishVisibleRead = { [weak self] in
+            self?.notifyForegroundChatLoadStateChanged(on: hostID)
         }
         source.yieldToVisibleChat = { [weak self] in
             await self?.yieldToForegroundChatLoad(on: hostID)
@@ -3100,9 +3132,7 @@ final class ConsoleStore {
                 }
                 return loading
             },
-            pollsWhileLoading: {
-                !chatStores.contains { $0.key.hostID == hostID && $0.value.isPerformingForegroundInitialLoad }
-            },
+            pollsWhileLoading: { false },
             changed: { [weak self] in self?.notifyForegroundChatLoadStateChanged(on: hostID) })
         if !stillLoading || !isActive {
             resumeAllForegroundChatLoadWaiters(on: hostID)
@@ -4867,7 +4897,7 @@ final class ConsoleStore {
     /// A core, tmux or Rex Host follows no plugin, and starts from
     /// `rowLayoutWithoutPlugin`.
     func rowLayout(for hostID: Host.ID) -> AgentRowLayout {
-        let kind = catalog.first { $0.id == hostID }?.serverKind
+        let kind = catalogByID[hostID]?.serverKind
         return rowLayouts.resolvedLayout(
             for: hostID, pluginSnapshot: effectiveSidebarSnapshot(for: hostID),
             followsPlugin: kind == nil || kind == .herdrTUI, withoutPlugin: .withoutPlugin(on: kind))
@@ -4876,7 +4906,7 @@ final class ConsoleStore {
     /// Where the rows of a Host that follows no plugin start until it saves
     /// its own, which Agent List Fields starts editing from too.
     func rowLayoutWithoutPlugin(for hostID: Host.ID) -> AgentRowLayout {
-        .withoutPlugin(on: catalog.first { $0.id == hostID }?.serverKind)
+        .withoutPlugin(on: catalogByID[hostID]?.serverKind)
     }
 
     /// The fields this Host's Live Activity carries. Label fields are only for
@@ -6257,7 +6287,7 @@ final class ConsoleStore {
         if let program = ChatProgram(rawValue: agent.agent.kind), !capabilities.offersChat(for: program) {
             return nil
         }
-        let host = catalog.first(where: { $0.id == agent.hostID })
+        let host = catalogByID[agent.hostID]
         let kind = host?.serverKind
         let platform =
             kind == .rex && host?.rexSocket?.isWindowsPipe == true
@@ -8120,6 +8150,22 @@ extension ConsoleStore {
         session: AgentComposerSession? = nil
     ) -> BugReportRequest {
         let screenshot = BugReportScreenshot.captureKeyWindowPNG()
+        let appState = BugReportBuilder.captureState(
+            activeAgent: activeAgent,
+            console: self,
+            hosts: hosts,
+            session: session)
+        return BugReportRequest(activeAgent: activeAgent, screenshotPNG: screenshot, appState: appState)
+    }
+
+    /// Waits for the `+` menu dismissal animation to finish before capturing
+    /// the screenshot and live app state so the menu never occludes the shot.
+    func captureBugReportRequest(
+        activeAgent: ConsoleAgent?,
+        hosts: [Host],
+        session: AgentComposerSession? = nil
+    ) async -> BugReportRequest {
+        let screenshot = await BugReportScreenshot.captureKeyWindowAfterMenuDismissalPNG()
         let appState = BugReportBuilder.captureState(
             activeAgent: activeAgent,
             console: self,

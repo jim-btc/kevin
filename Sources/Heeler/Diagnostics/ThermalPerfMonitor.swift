@@ -10,6 +10,7 @@ enum PerfHotCounters {
         var rebuilds = 0
         var rebuildsSkipped = 0
         var cardBodies = 0
+        var rowBuilders = 0
         var cmuxInv = 0
     }
 
@@ -18,6 +19,7 @@ enum PerfHotCounters {
     static func recordRebuild() { lock.withLock { $0.rebuilds &+= 1 } }
     static func recordRebuildSkipped() { lock.withLock { $0.rebuildsSkipped &+= 1 } }
     static func recordCardBody() { lock.withLock { $0.cardBodies &+= 1 } }
+    static func recordRowBuilder() { lock.withLock { $0.rowBuilders &+= 1 } }
     static func recordCmuxInventory() { lock.withLock { $0.cmuxInv &+= 1 } }
 
     static func take() -> Snapshot {
@@ -46,6 +48,7 @@ final class ThermalPerfMonitor {
     private var lastCPUTime: TimeInterval = 0
     private var lastMainCPUTime: TimeInterval = 0
     private var lastBaselineLogTime: TimeInterval = 0
+    private var lastThreadSampleTime: TimeInterval = 0
     private var lastCounterResetTime: TimeInterval = 0
     private var lastThreadCPUTimes: [mach_port_t: TimeInterval] = [:]
     private var isStarted = false
@@ -61,6 +64,7 @@ final class ThermalPerfMonitor {
         isStarted = true
         let now = ProcessInfo.processInfo.systemUptime
         lastSampleTime = now
+        lastThreadSampleTime = now
         lastCPUTime = Self.totalCPUTimeSeconds()
         lastMainCPUTime = Self.threadCPUTimeSeconds(mainThreadPort)
         lastBaselineLogTime = now
@@ -103,6 +107,7 @@ final class ThermalPerfMonitor {
         if active {
             let now = ProcessInfo.processInfo.systemUptime
             lastSampleTime = now
+            lastThreadSampleTime = now
             lastCounterResetTime = now
             _ = PerfHotCounters.take()
             lastCPUTime = Self.totalCPUTimeSeconds()
@@ -130,7 +135,6 @@ final class ThermalPerfMonitor {
         lastCPUTime = cpuNow
         lastMainCPUTime = mainNow
 
-        let threadStats = Self.snapshotThreads(previous: &lastThreadCPUTimes, dt: dt, mainThreadPort: mainThreadPort)
         let thermal = ProcessInfo.processInfo.thermalState
         let shouldLog = force
             || thermal != .nominal
@@ -138,6 +142,9 @@ final class ThermalPerfMonitor {
             || (now - lastBaselineLogTime) >= Self.baselineLogInterval
         guard shouldLog else { return }
         lastBaselineLogTime = now
+        let threadDt = max(0.001, now - lastThreadSampleTime)
+        lastThreadSampleTime = now
+        let threadStats = Self.snapshotThreads(previous: &lastThreadCPUTimes, dt: threadDt, mainThreadPort: mainThreadPort)
 
         let counters = PerfHotCounters.take()
         let counterWindowSec = max(0.1, now - lastCounterResetTime)
@@ -154,6 +161,7 @@ final class ThermalPerfMonitor {
             "rebuilds": "\(counters.rebuilds)",
             "rebSkip": "\(counters.rebuildsSkipped)",
             "cardBodies": "\(counters.cardBodies)",
+            "rowBuilders": "\(counters.rowBuilders)",
             "cmuxInv": "\(counters.cmuxInv)",
             "winSec": String(format: "%.0f", counterWindowSec),
             "loadAddr": loadAddr,

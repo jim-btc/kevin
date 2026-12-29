@@ -1090,6 +1090,7 @@ struct AgentChatSurfaceView: View {
             },
             offersFiles: showFiles != nil,
             thumbnails: chat?.thumbnails,
+            htmlPreviews: chat?.htmlPreviews,
             openHostLink: { [portPreview] link in
                 guard let portPreview, portPreview.accepts(link) else { return false }
                 // With the keyboard down, as Files opens.
@@ -1257,6 +1258,7 @@ struct AgentChatSurfaceView: View {
     private var composerChromeKey: ComposerChromeKey {
         let showsBlocked = showsBlockedCard
         let blockedAllowance: CGFloat = showsBlocked ? blockedCardMaxHeight : 0
+        let blockedFullAllowance: CGFloat = showsBlocked ? blockedCardFullMaxHeight : 0
         return ComposerChromeKey(
             agent: agent,
             program: program,
@@ -1281,6 +1283,7 @@ struct AgentChatSurfaceView: View {
             codexChoicesCount: codexModelCatalog.choices.count,
             showsBlockedCard: showsBlocked,
             blockedAllowance: blockedAllowance,
+            blockedFullAllowance: blockedFullAllowance,
             keyboardPresentation: composerKeyboardPresentation,
             focusRequest: chat?.blocked.composerFocusRequest ?? 0,
             keyboardDismissRequest: composerKeyboardDismissRequest,
@@ -2203,6 +2206,17 @@ struct AgentChatSurfaceView: View {
         return min(cap, max(120, desired)).rounded()
     }
 
+    /// Full-screen drawer height budget for multiple-choice questions and
+    /// user-expanded blocked cards, reaching up to just under the top safe area
+    /// while keeping the bottom bar and any active background-work strip clear.
+    private var blockedCardFullMaxHeight: CGFloat {
+        let bottomBarEstimate: CGFloat = 64
+        let keyboardInsetHeight = composerKeyboardLayout.contentInset
+        let available = max(0, surfaceHeight - keyboardInsetHeight - topInset - bottomBarEstimate - backgroundWorkHeight)
+        let minTopReserve: CGFloat = keyboardInsetHeight > 0 ? 4 : 8
+        return max(blockedCardMaxHeight, (available - minTopReserve).rounded())
+    }
+
     /// A Blocked Agent's dialog, answered in the Composer's place, or a sign
     /// that Chat is reading it (`showsBlockedCard`).
     private var blockedCard: BlockedCardView? {
@@ -2212,6 +2226,7 @@ struct AgentChatSurfaceView: View {
             // Leaves the conversation room above, keyboard up or not;
             // the Background Work line comes out of the card's share.
             maxHeight: blockedCardMaxHeight,
+            fullMaxHeight: blockedCardFullMaxHeight,
             openTerminal: { showAgentTerminal() })
     }
 
@@ -2222,6 +2237,11 @@ struct AgentChatSurfaceView: View {
     /// zero with the last row.
     private var backgroundWorkStrip: some View {
         VStack(spacing: 0) {
+            if let feedDialog = console.pendingCmuxFeedDialog(for: agent), blockedCard == nil {
+                CmuxFeedDialogCardView(dialog: feedDialog) { selections, mode in
+                    try await console.replyToCmuxFeedDialog(feedDialog, on: agent.hostID, selections: selections, mode: mode)
+                }
+            }
             if let chat, presentation == .timeline {
                 if let notice = chat.blocked.headsUp {
                     ClaudeHeadsUpNotice(shown: notice, store: chat.blocked)
@@ -2284,6 +2304,16 @@ struct AgentChatSurfaceView: View {
         return AgentComposerActions(
             canBegin: session.staging.canBegin,
             attachLinkCount: 0,
+            takePhoto: offers.attachments && program != .amp && CameraAccess.isAvailable
+                ? {
+                    Task { @MainActor in
+                        switch await CameraAccess.request() {
+                        case .authorized: sharedModals.isTakingPhoto = true
+                        case .denied: sharedModals.isShowingCameraAccessAlert = true
+                        case .unavailable: break
+                        }
+                    }
+                } : nil,
             addImage: offers.attachments && program != .amp ? { sharedModals.isSelectingPhoto = true } : nil,
             pasteImage: offers.attachments && program != .amp
                 ? { session.pasteClipboard() } : nil,
@@ -2319,8 +2349,10 @@ struct AgentChatSurfaceView: View {
                 : nil,
             removesSavedChat: removesSavedChat,
             reportBug: {
-                sharedModals.bugReportRequest = console.makeBugReportRequest(
-                    activeAgent: agent, hosts: hosts, session: session)
+                Task { @MainActor in
+                    sharedModals.bugReportRequest = await console.captureBugReportRequest(
+                        activeAgent: agent, hosts: hosts, session: session)
+                }
             },
             talkToAgent: talkToAgent == nil ? nil : { [id = agent.id] in talkToAgent?(id) })
     }
@@ -2893,6 +2925,7 @@ private struct ComposerChromeKey: Equatable, Sendable {
     var codexChoicesCount: Int
     var showsBlockedCard: Bool
     var blockedAllowance: CGFloat
+    var blockedFullAllowance: CGFloat
     var keyboardPresentation: AgentComposerKeyboardPresentation
     var focusRequest: Int
     var keyboardDismissRequest: Int

@@ -55,6 +55,9 @@ struct AgentChatSource: Sendable {
     /// Notifies listeners when a visible Chat begins a network poll/open step so
     /// in-flight background prefetches yield SFTP immediately.
     var onWillPerformVisibleRead: (@MainActor @Sendable () -> Void)? = nil
+    /// Notifies listeners when a visible Chat finishes a network poll/open step
+    /// so waiters wake immediately without a polling timer.
+    var onDidFinishVisibleRead: (@MainActor @Sendable () -> Void)? = nil
     /// Yields hidden background-work loops while a foreground Chat is reading.
     var yieldToVisibleChat: (@MainActor @Sendable () async -> Void)? = nil
     /// Whether any Chat on this Host is currently visible on screen.
@@ -599,6 +602,8 @@ final class AgentChatStore {
     var stopScreenIO: BlockedScreenIO { source.stopScreen ?? source.screen }
     /// The pictures image rows show, read over the same Host connection.
     @ObservationIgnored let thumbnails: ChatImageThumbnails
+    /// Inline HTML page previews for `.html`/`.htm` files linked in assistant replies.
+    @ObservationIgnored let htmlPreviews: ChatHTMLPreviews
     @ObservationIgnored private let timing: Timing
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private(set) var agent: Agent
@@ -892,6 +897,7 @@ final class AgentChatStore {
         }
         self.keptFiles = keptFiles
         thumbnails = ChatImageThumbnails(source: .init(files: source.files, kept: keptFiles))
+        htmlPreviews = ChatHTMLPreviews(source: .init(resolve: { $0 }, files: source.files))
         self.timing = timing
         self.now = now
         let resolution: ConversationReference.Resolution = source.sessionEvidence != nil
@@ -899,6 +905,10 @@ final class AgentChatStore {
         self.resolution = resolution
         conversation = ChatConversationSnapshot()
         blocked = BlockedCardStore(program: program, io: source.screen)
+        htmlPreviews.setResolver { [weak self] path in
+            guard let self else { throw ChatImagePreviewError.unavailable }
+            return try await self.resolveHostPath(path)
+        }
         blocked.onAutoTrusted = { [weak self] in
             guard let self else { return }
             self.sessionEvidenceMayHaveChanged()
@@ -1390,6 +1400,7 @@ final class AgentChatStore {
     /// connected are read once it is.
     func hostConnectionChanged(_ isConnected: Bool) {
         thumbnails.hostConnectionChanged(isConnected)
+        htmlPreviews.hostConnectionChanged(isConnected)
         blocked.cmuxConnectionChanged(isConnected)
         guard isConnected != isHostConnected else { return }
         isHostConnected = isConnected
@@ -1772,6 +1783,7 @@ final class AgentChatStore {
             if runningVisible {
                 isPerformingVisibleStep = false
                 if !Task.isCancelled { completedVisibleSteps &+= 1 }
+                source.onDidFinishVisibleRead?()
             }
             if isRetrying, retries == retryRequests, !Task.isCancelled { isRetrying = false }
             if stepReadTheHost, !Task.isCancelled { noteReadOutcome() }

@@ -52,11 +52,14 @@ struct CoordinatorChatView<TabMenu: View>: View {
     @State private var draftClearGeneration = 0
     @State private var pendingAttachments: [CoordinatorAttachment] = []
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var isShowingCamera = false
+    @State private var isShowingCameraAccessAlert = false
     @State private var isShowingPhotoPicker = false
     @State private var isShowingFileImporter = false
     @State private var attachmentError: String?
     @State private var isShowingSettings = false
     @State private var isShowingHandOffSheet = false
+    @State private var bugReportRequest: BugReportRequest?
     @State private var hasAppliedInitialDriveMode = false
     @State private var pendingOpenAgent: (id: ConsoleAgent.ID, surface: AgentDetailSurface?)?
     @State private var timelineAdapter = CoordinatorTimelineAdapter()
@@ -236,6 +239,13 @@ struct CoordinatorChatView<TabMenu: View>: View {
                             Label("Coordinator Settings", systemImage: "gearshape")
                         }
 
+                        Button {
+                            reportBug()
+                        } label: {
+                            Label("Report Bug", systemImage: "ladybug")
+                        }
+                        .accessibilityIdentifier("coordinator.reportBug")
+
                         Divider()
 
                         Button(role: .destructive) {
@@ -310,6 +320,11 @@ struct CoordinatorChatView<TabMenu: View>: View {
                     onOpenAgent(agentID, .chat)
                 })
         }
+        .modifier(
+            BugReportSheetPresenter(request: $bugReportRequest, console: console, hosts: controller.hosts) { id in
+                if !isEmbeddedInTab { dismiss() }
+                onOpenAgent(id, .chat)
+            })
         .fullScreenCover(
             isPresented: Binding(
                 get: { controller.isDriveModeRequested },
@@ -327,6 +342,30 @@ struct CoordinatorChatView<TabMenu: View>: View {
                 scope: agentScope,
                 onClearScope: { scopedAgentID = nil },
                 onExit: { controller.isDriveModeRequested = false })
+        }
+        .background {
+            Color.clear
+                .fullScreenCover(isPresented: $isShowingCamera) {
+                    CameraPhotoPicker(
+                        onCapture: { image in
+                            isShowingCamera = false
+                            if let attachment = Self.makeImageAttachment(from: image, filename: "camera-photo.jpg") {
+                                pendingAttachments.append(attachment)
+                            } else {
+                                attachmentError = "Couldn't read captured photo."
+                            }
+                        },
+                        onCancel: {
+                            isShowingCamera = false
+                        })
+                    .ignoresSafeArea()
+                }
+        }
+        .alert("Camera Access Needed", isPresented: $isShowingCameraAccessAlert) {
+            Button("Open Settings") { CameraAccess.openSettings() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow camera access in Settings to take and attach photos.")
         }
         .photosPicker(
             isPresented: $isShowingPhotoPicker,
@@ -521,14 +560,32 @@ struct CoordinatorChatView<TabMenu: View>: View {
                 attachmentError: $attachmentError,
                 clearGeneration: draftClearGeneration,
                 onMicTap: { Task { await handleMicButtonTap(store: store) } },
+                onTakePhoto: CameraAccess.isAvailable
+                    ? {
+                        Task { @MainActor in
+                            switch await CameraAccess.request() {
+                            case .authorized: isShowingCamera = true
+                            case .denied: isShowingCameraAccessAlert = true
+                            case .unavailable: break
+                            }
+                        }
+                    } : nil,
                 onShowPhotoPicker: { isShowingPhotoPicker = true },
                 onPasteImage: { pasteClipboardImage() },
                 onShowFileImporter: { isShowingFileImporter = true },
                 onShowDriveMode: { controller.isDriveModeRequested = true },
+                onReportBug: { reportBug() },
                 onClearChat: { clearChat(store: store) },
                 onSubmit: { text in submitDraft(text, store: store) })
         }
         .background(ChatVisualStyle.canvas)
+    }
+
+    private func reportBug() {
+        Task { @MainActor in
+            bugReportRequest = await console.captureBugReportRequest(
+                activeAgent: nil, hosts: controller.hosts, session: nil)
+        }
     }
 
     private var emptyPromptView: some View {
@@ -1019,21 +1076,31 @@ struct CoordinatorChatView<TabMenu: View>: View {
     }
 
     private func pasteClipboardImage() {
-        let selection = ClipboardImageSelection.current()
-        switch selection.content {
-        case .image(let data):
-            if let image = UIImage(data: data),
-                let attachment = Self.makeImageAttachment(from: image, filename: "pasted-image.jpg")
-            {
-                pendingAttachments.append(attachment)
-                attachmentError = nil
-            } else {
+        let selections = ClipboardImageSelection.currentAll()
+        if selections.count == 1, case .noImage = selections[0].content {
+            attachmentError = String(localized: "No image is on the clipboard.")
+            return
+        }
+        attachmentError = nil
+        Task { @MainActor in
+            var added = 0
+            for (index, selection) in selections.enumerated() {
+                do {
+                    let data = try await selection.loadData()
+                    let filename = selections.count == 1 ? "pasted-image.jpg" : "pasted-image-\(index + 1).jpg"
+                    if let image = UIImage(data: data),
+                        let attachment = Self.makeImageAttachment(from: image, filename: filename)
+                    {
+                        pendingAttachments.append(attachment)
+                        added += 1
+                    }
+                } catch {
+                    continue
+                }
+            }
+            if added == 0 {
                 attachmentError = String(localized: "Couldn't read the pasted image.")
             }
-        case .noImage:
-            attachmentError = String(localized: "No image is on the clipboard.")
-        case .unreadable:
-            attachmentError = String(localized: "Couldn't read the image from the clipboard.")
         }
     }
 
@@ -1819,10 +1886,12 @@ private struct CoordinatorComposerBar: View {
     @Binding var attachmentError: String?
     let clearGeneration: Int
     let onMicTap: () -> Void
+    let onTakePhoto: (() -> Void)?
     let onShowPhotoPicker: () -> Void
     let onPasteImage: () -> Void
     let onShowFileImporter: () -> Void
     let onShowDriveMode: () -> Void
+    let onReportBug: () -> Void
     let onClearChat: () -> Void
     let onSubmit: (String) -> Void
 
@@ -1892,6 +1961,9 @@ private struct CoordinatorComposerBar: View {
                 .accessibilityIdentifier("coordinator.voiceOrb")
 
                 Menu {
+                    if let onTakePhoto {
+                        Button("Take Photo", systemImage: "camera", action: onTakePhoto)
+                    }
                     Button("Add Photo", systemImage: "photo.on.rectangle", action: onShowPhotoPicker)
                     Button("Paste Image", systemImage: "doc.on.clipboard", action: onPasteImage)
                     Button("Add File", systemImage: "doc", action: onShowFileImporter)
@@ -1909,6 +1981,7 @@ private struct CoordinatorComposerBar: View {
                         }
                     }
                     Button("Drive Mode", systemImage: "car.fill", action: onShowDriveMode)
+                    Button("Report Bug", systemImage: "ladybug", action: onReportBug)
                     if hasConversationContent {
                         Divider()
                         Button("New Conversation", systemImage: "square.and.pencil", action: onClearChat)
