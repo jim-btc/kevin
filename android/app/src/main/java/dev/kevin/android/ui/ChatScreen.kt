@@ -347,6 +347,11 @@ fun ChatScreen(
     var lastAutoScrolledSeq by remember(chatState.surfaceId) { mutableStateOf(-1) }
     var lastAutoScrolledEchoCount by remember(chatState.surfaceId) { mutableStateOf(0) }
     val newestSeq = timelineItems.lastOrNull()?.lastSeq ?: -1
+    val latestRowSignature = remember(chatState.rows) {
+        val last = chatState.rows.lastOrNull()
+        if (last == null) "" else "${last.seq}:${last.text.length}:${last.tools.size}:${last.images.size}"
+    }
+    var lastAutoScrolledSignature by remember(chatState.surfaceId) { mutableStateOf("") }
     val isAgentWorking = agent?.status == AgentStatus.WORKING
     var wasAgentWorking by remember(chatState.surfaceId) { mutableStateOf(false) }
     val bottomAnchorIndex = (if (chatState.hasMoreOlder) 1 else 0) +
@@ -424,6 +429,7 @@ fun ChatScreen(
         chatState.surfaceId,
         chatState.isLoading,
         newestSeq,
+        latestRowSignature,
         chatState.pendingEchoes.size,
         isAgentWorking,
         bottomAnchorIndex,
@@ -434,6 +440,7 @@ fun ChatScreen(
         ) {
             initialScrollSettled = false
             lastAutoScrolledSeq = -1
+            lastAutoScrolledSignature = ""
             lastAutoScrolledEchoCount = 0
             wasAgentWorking = false
             return@LaunchedEffect
@@ -442,6 +449,7 @@ fun ChatScreen(
         lastAutoScrolledEchoCount = chatState.pendingEchoes.size
         val startedWorking = isAgentWorking && !wasAgentWorking
         wasAgentWorking = isAgentWorking
+        val latestRowGrew = latestRowSignature.isNotEmpty() && latestRowSignature != lastAutoScrolledSignature
         if (!initialScrollSettled) {
             listState.scrollToItem(bottomAnchorIndex)
             kotlinx.coroutines.yield()
@@ -449,11 +457,14 @@ fun ChatScreen(
                 listState.scrollToItem(bottomAnchorIndex)
             }
             lastAutoScrolledSeq = newestSeq
+            lastAutoScrolledSignature = latestRowSignature
             initialScrollSettled = true
         } else if (newestSeq > lastAutoScrolledSeq || echoAdded) {
             lastAutoScrolledSeq = maxOf(lastAutoScrolledSeq, newestSeq)
+            lastAutoScrolledSignature = latestRowSignature
             listState.animateScrollToItem(bottomAnchorIndex)
-        } else if (startedWorking) {
+        } else if (latestRowGrew || startedWorking) {
+            lastAutoScrolledSignature = latestRowSignature
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             if (lastVisible >= bottomAnchorIndex - 3) {
                 listState.animateScrollToItem(bottomAnchorIndex)

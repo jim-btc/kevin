@@ -161,6 +161,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private var connectJob: Job? = null
     private var reconnectLoopJob: Job? = null
     private var chatLoadJob: Job? = null
+    private var chatRefreshJob: Job? = null
     private var diffLoadJob: Job? = null
     private var skillsLoadJob: Job? = null
     private val fallbackTerminalBuffer = TerminalBuffer(initialCols = 80, initialRows = 28)
@@ -593,12 +594,32 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 maybeTriggerAutoReconnect("app resumed (cmux down)", immediate = true)
                 return@launch
             }
+            if (kevindDown) {
+                val kClient = kevind
+                if (kClient == null) {
+                    ssh.disconnect()
+                    maybeTriggerAutoReconnect("app resumed (kevind missing)", immediate = true)
+                    return@launch
+                }
+                kClient.reconnectNow()
+                val recovered = withTimeoutOrNull(2_500L) {
+                    kClient.connected.first { it }
+                } == true
+                if (!recovered) {
+                    ssh.disconnect()
+                    maybeTriggerAutoReconnect("app resumed (kevind bridge stale)", immediate = true)
+                    return@launch
+                }
+            }
             runCatching { cmux?.refreshInventory() }
-            restoreActiveDetailAfterResumeOrReconnect(preferRefresh = true)
+            restoreActiveDetailAfterResumeOrReconnect(preferRefresh = true, isResume = true)
         }
     }
 
-    private fun restoreActiveDetailAfterResumeOrReconnect(preferRefresh: Boolean) {
+    private fun restoreActiveDetailAfterResumeOrReconnect(
+        preferRefresh: Boolean,
+        isResume: Boolean = false,
+    ) {
         val sid = _selectedSurfaceId.value ?: return
         when (_detailSurface.value) {
             DetailSurface.CHAT -> {
@@ -608,7 +629,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     cur.rows.isNotEmpty() &&
                     cur.error == null
                 if (canSoftRefresh) {
-                    refreshChat(sid)
+                    refreshChat(sid, isResume = isResume)
                 } else {
                     openChatForSurface(sid)
                 }
@@ -804,12 +825,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 kClient.chatUpdates.collect { update ->
                     val cur = _chatState.value
                     if (cur.transcriptPath == update.path) {
-                        val mergedRows = if (update.reset) {
-                            update.rows
-                        } else {
-                            val existingSeqs = cur.rows.map { it.seq }.toHashSet()
-                            cur.rows + update.rows.filterNot { it.seq in existingSeqs }
-                        }
+                        val mergedRows = mergeChatTranscriptRows(cur.rows, update.rows, update.reset)
                         val sid = cur.surfaceId
                         val remainingEchoes = if (sid.isNotBlank()) {
                             updatePendingEchoes(sid) { echoes -> reconcilePendingEchoes(echoes, mergedRows) }
@@ -2003,20 +2019,25 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshChat(surfaceId: String) {
+    fun refreshChat(surfaceId: String, isResume: Boolean = false) {
         val cur = _chatState.value
-        if (cur.isRefreshing) return
-        viewModelScope.launch(Dispatchers.IO) {
+        // For manual pull-to-refresh while already refreshing, avoid double-firing;
+        // on app resume, cancel any stale/stuck refresh so we always fetch the latest turn.
+        if (!isResume && cur.isRefreshing && chatRefreshJob?.isActive == true) return
+        chatRefreshJob?.cancel()
+        chatRefreshJob = viewModelScope.launch(Dispatchers.IO) {
             if (!ssh.isAlive()) {
                 val host = _activeHost.value
                 if (host != null && !manualDisconnect) {
-                    maybeTriggerAutoReconnect("manual chat refresh", immediate = true)
+                    maybeTriggerAutoReconnect("chat refresh (ssh down)", immediate = true)
                     return@launch
                 }
             }
-            _chatState.value = cur.copy(isRefreshing = true)
+            if (!isResume) {
+                _chatState.value = _chatState.value.copy(isRefreshing = true)
+            }
             try {
-                runWithMinRefreshDuration {
+                suspend fun runRefresh() {
                     launch {
                         val readEpoch = promptEpochCounter.incrementAndGet()
                         runCatching { cmux?.readLiveGrid(surfaceId) }?.getOrNull()?.let { grid ->
@@ -2026,24 +2047,29 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
+                    if (_selectedSurfaceId.value != surfaceId) return
                     val agent = agents.value.firstOrNull { it.surfaceId == surfaceId }
                     val prevPath = cur.transcriptPath?.takeIf { cur.surfaceId == surfaceId && it.isNotBlank() }
-                    // Manual refresh always re-discovers the transcript path so a session switch
-                    // or an earlier agy subagent SessionStart hijack heals immediately.
-                    val discoveredPath = discoverTranscriptPath(agent)
-                    val path = discoveredPath
-                        ?: agent?.transcriptPath
-                        ?: prevPath
-                        ?: _transcriptCache.value[surfaceId]?.path
+                    // On app resume, reuse the known transcript path immediately for instant sync
+                    // (avoiding an 8s SSH discovery stall); manual pull-to-refresh always re-discovers
+                    // so session switches or earlier agy subagent hijacks heal immediately.
+                    val path = if (isResume && prevPath != null) {
+                        prevPath
+                    } else {
+                        val discoveredPath = discoverTranscriptPath(agent)
+                        discoveredPath
+                            ?: agent?.transcriptPath
+                            ?: prevPath
+                            ?: _transcriptCache.value[surfaceId]?.path
+                    }
 
-                    if (_selectedSurfaceId.value != surfaceId) return@runWithMinRefreshDuration
+                    if (_selectedSurfaceId.value != surfaceId) return
                     if (path == null) {
                         _chatState.value = _chatState.value.copy(
                             surfaceId = surfaceId,
                             error = "No structured transcript file found for this pane yet. Switch to Terminal for live output.",
                         )
-                        return@runWithMinRefreshDuration
+                        return
                     }
                     if (agent != null) {
                         val key = transcriptCacheKey(agent)
@@ -2051,13 +2077,24 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     val kClient = kevind
-                    if (kClient == null || !kClient.connected.value) {
+                    if (kClient == null) {
                         _chatState.value = _chatState.value.copy(
                             surfaceId = surfaceId,
                             transcriptPath = path,
                             error = "kevind host helper is not running on this Mac. Run Kevin's Host Helper or use Terminal.",
                         )
-                        return@runWithMinRefreshDuration
+                        return
+                    }
+                    if (!kClient.connected.value) {
+                        kClient.reconnectNow()
+                        val waited = withTimeoutOrNull(4_500L) { kClient.connected.first { it } } == true
+                        if (!waited) {
+                            if (!manualDisconnect && _activeHost.value != null) {
+                                ssh.disconnect()
+                                maybeTriggerAutoReconnect("kevind disconnected during chat refresh", immediate = true)
+                            }
+                            return
+                        }
                     }
 
                     val pathChanged = prevPath != null && prevPath != path
@@ -2065,7 +2102,27 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         runCatching { kClient.unsubscribeChat(prevPath) }
                     }
                     val limit = if (pathChanged) 200 else maxOf(200, _chatState.value.rows.size)
-                    runCatching { kClient.subscribeChat(path, limit = limit) }
+                    val subscribeTimeoutMs = if (isResume) 4_500L else 10_000L
+                    var tailResult = runCatching {
+                        kClient.subscribeChat(path, limit = limit, timeoutMs = subscribeTimeoutMs)
+                    }
+                    // If the WebSocket was half-open/zombie after app backgrounding, force a fresh
+                    // kevind WebSocket reconnect and retry subscribeChat once automatically.
+                    if (tailResult.isFailure && _selectedSurfaceId.value == surfaceId) {
+                        kClient.forceReconnect()
+                        val reconnected = withTimeoutOrNull(4_500L) { kClient.connected.first { it } } == true
+                        if (reconnected) {
+                            tailResult = runCatching {
+                                kClient.subscribeChat(path, limit = limit, timeoutMs = 8_000L)
+                            }
+                        } else if (!manualDisconnect && _activeHost.value != null) {
+                            ssh.disconnect()
+                            maybeTriggerAutoReconnect("kevind bridge hung on chat resume", immediate = true)
+                            return
+                        }
+                    }
+
+                    tailResult
                         .onSuccess { tail ->
                             val activeHostId = _activeHost.value?.id.orEmpty()
                             if (activeHostId.isNotBlank()) {
@@ -2084,13 +2141,46 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                                 hasMoreOlder = oldestSeq > 0,
                                 error = null,
                             )
+                            // On resume, if the agent is still working or has queued echoes, run one
+                            // quiet follow-up tail sync 1.5s later in case the final turn was mid-flush.
+                            if (isResume && (remainingEchoes.isNotEmpty() || agent?.status == AgentStatus.WORKING)) {
+                                launch {
+                                    delay(1_500L)
+                                    if (_selectedSurfaceId.value == surfaceId && kClient.connected.value) {
+                                        runCatching {
+                                            kClient.subscribeChat(path, limit = maxOf(200, _chatState.value.rows.size), timeoutMs = 5_000L)
+                                        }.onSuccess { followTail ->
+                                            if (_selectedSurfaceId.value == surfaceId && _chatState.value.transcriptPath == path) {
+                                                val followEchoes = updatePendingEchoes(surfaceId) { echoes ->
+                                                    reconcilePendingEchoes(echoes, followTail.rows)
+                                                }
+                                                val followOldest = followTail.rows.firstOrNull()?.seq ?: 0
+                                                _chatState.value = _chatState.value.copy(
+                                                    rows = followTail.rows,
+                                                    pendingEchoes = followEchoes,
+                                                    hasMoreOlder = followOldest > 0,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         .onFailure { err ->
-                            showToast(err.message ?: "Failed to refresh transcript")
+                            if (!isResume) {
+                                showToast(err.message ?: "Failed to refresh transcript")
+                            }
                         }
                 }
+                if (isResume) {
+                    runRefresh()
+                } else {
+                    runWithMinRefreshDuration { runRefresh() }
+                }
             } finally {
-                _chatState.value = _chatState.value.copy(isRefreshing = false)
+                if (!isResume) {
+                    _chatState.value = _chatState.value.copy(isRefreshing = false)
+                }
             }
         }
     }
@@ -3574,6 +3664,29 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         private const val DIFFSTAT_THROTTLE_MS = 20_000L
+
+        /**
+         * Merges incoming `kevind` chat delta rows into the current transcript list by upserting
+         * rows with matching `seq` (so in-place updates to the latest turn are never dropped)
+         * and keeping rows ordered by `seq`.
+         */
+        internal fun mergeChatTranscriptRows(
+            existing: List<ProjectedTranscriptRow>,
+            incoming: List<ProjectedTranscriptRow>,
+            reset: Boolean,
+        ): List<ProjectedTranscriptRow> {
+            if (reset) return incoming
+            if (incoming.isEmpty()) return existing
+            if (existing.isEmpty()) return incoming
+            val bySeq = LinkedHashMap<Int, ProjectedTranscriptRow>(existing.size + incoming.size)
+            for (row in existing) {
+                bySeq[row.seq] = row
+            }
+            for (row in incoming) {
+                bySeq[row.seq] = row
+            }
+            return bySeq.values.sortedBy { it.seq }
+        }
         private const val DIFFSTAT_WARM_INTERVAL_MS = 25_000L
         private const val MAX_CONCURRENT_ENRICHMENTS = 6
 

@@ -100,6 +100,36 @@ class KevindClient(
         connectOnce()
     }
 
+    /**
+     * Immediately attempts to reconnect if currently disconnected (cancelling any backoff delay).
+     */
+    fun reconnectNow() {
+        if (closed || _connected.value) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempt.set(0)
+        connectOnce()
+    }
+
+    /**
+     * Tears down a potentially half-open/zombie WebSocket after app resume or RPC timeout
+     * and opens a fresh connection immediately.
+     */
+    fun forceReconnect() {
+        if (closed) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempt.set(0)
+        _connected.value = false
+        val oldWs = webSocket
+        webSocket = null
+        val err = IllegalStateException("kevind WebSocket reset for reconnect")
+        pending.values.forEach { it.completeExceptionally(err) }
+        pending.clear()
+        runCatching { oldWs?.cancel() }
+        connectOnce()
+    }
+
     private fun connectOnce() {
         if (closed) return
         val req = Request.Builder()
@@ -257,7 +287,7 @@ class KevindClient(
         applyUnreadSnapshot(data)
     }
 
-    suspend fun subscribeChat(path: String, limit: Int = 60): ProjectedTailResponse {
+    suspend fun subscribeChat(path: String, limit: Int = 60, timeoutMs: Long = 10_000L): ProjectedTailResponse {
         val data = rpc(
             "chat",
             "subscribe",
@@ -265,6 +295,7 @@ class KevindClient(
                 put("path", path)
                 put("limit", limit)
             },
+            timeoutMs = timeoutMs,
         )
         return json.decodeFromJsonElement(data)
     }
