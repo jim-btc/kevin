@@ -58,6 +58,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
@@ -483,6 +484,17 @@ fun ChatScreen(
         }
     }
 
+    val stickyUserPrompt by remember(timelineItems, chatState.hasMoreOlder) {
+        derivedStateOf {
+            findStickyUserPrompt(
+                timelineItems = timelineItems,
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleScrollOffset = listState.firstVisibleItemScrollOffset,
+                hasLoadOlderHeader = chatState.hasMoreOlder,
+            )
+        }
+    }
+
     // Smoothly prefetch earlier turns as the user approaches the top of the scrollback (only after initial bottom scroll settles)
     val nearTop by remember(chatState.surfaceId) {
         derivedStateOf { listState.firstVisibleItemIndex <= 3 }
@@ -627,6 +639,61 @@ fun ChatScreen(
 
                             item(key = "bottom-anchor") {
                                 Spacer(modifier = Modifier.height(2.dp))
+                            }
+                        }
+
+                        // Sticky active user prompt pill pinned to top while scrolling long replies (upstream 698274b)
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = stickyUserPrompt != null,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            stickyUserPrompt?.let { pinned ->
+                                Surface(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            listState.animateScrollToItem(pinned.listIndex)
+                                        }
+                                    },
+                                    color = ChatVisualPalette.SurfaceElevated.copy(alpha = 0.94f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, ChatVisualPalette.UserBubbleBorder),
+                                    tonalElevation = 4.dp,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(3.dp)
+                                                .height(14.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(ChatVisualPalette.Emerald),
+                                        )
+                                        Text(
+                                            text = pinned.text,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = ChatVisualPalette.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Default.ArrowUpward,
+                                            contentDescription = "Jump to prompt",
+                                            tint = ChatVisualPalette.MutedInk,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1522,15 +1589,62 @@ private fun ContextCompactedRow(item: ChatTimelineItem.ContextCompacted) {
             )
         }
         if (!item.detail.isNullOrBlank()) {
+            var expanded by remember(item.stableKey) { mutableStateOf(false) }
             Text(
                 text = item.detail,
                 style = MaterialTheme.typography.bodySmall,
                 color = ChatVisualPalette.DimInk,
-                maxLines = 2,
+                maxLines = if (expanded) Int.MAX_VALUE else 3,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }
     }
+}
+
+internal data class StickyUserPrompt(
+    val listIndex: Int,
+    val text: String,
+)
+
+/**
+ * Finds the active [ChatTimelineItem.UserMessage] governing the current viewport scroll position
+ * once that user bubble has scrolled past the top edge (ported from upstream `STRML/kevin` commit `698274b`).
+ */
+internal fun findStickyUserPrompt(
+    timelineItems: List<ChatTimelineItem>,
+    firstVisibleItemIndex: Int,
+    firstVisibleScrollOffset: Int,
+    hasLoadOlderHeader: Boolean,
+): StickyUserPrompt? {
+    if (timelineItems.isEmpty()) return null
+    val headerOffset = if (hasLoadOlderHeader) 1 else 0
+    val currentTimelineIdx = (firstVisibleItemIndex - headerOffset).coerceAtMost(timelineItems.lastIndex)
+    if (currentTimelineIdx < 0) return null
+
+    var userIdx = -1
+    for (i in currentTimelineIdx downTo 0) {
+        if (timelineItems[i] is ChatTimelineItem.UserMessage) {
+            userIdx = i
+            break
+        }
+    }
+    if (userIdx < 0) return null
+    // Don't duplicate the prompt bubble while it is still sitting cleanly at the top of the screen
+    if (userIdx == currentTimelineIdx && firstVisibleScrollOffset <= 40) return null
+    val userMsg = timelineItems[userIdx] as ChatTimelineItem.UserMessage
+    val summary = userMsg.text
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .ifEmpty { if (userMsg.images.isNotEmpty()) "[Image attachment]" else return null }
+    return StickyUserPrompt(
+        listIndex = userIdx + headerOffset,
+        text = summary,
+    )
 }
 
 @Composable

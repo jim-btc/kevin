@@ -303,6 +303,48 @@ object ChatRowFilter {
         return true
     }
 
+    private const val CLAUDE_COMPACTION_PREAMBLE =
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation."
+
+    /**
+     * Strips Claude Code's fixed compaction preamble, any leading `<system-reminder>...</system-reminder>`
+     * blocks (handling CRLF and inline trailing text), the `Summary:` label, and the first section
+     * heading so the preview opens directly on what the conversation was about
+     * (ported from upstream `STRML/kevin` commits `7f091e3` & `03142ab`).
+     */
+    internal fun extractClaudeCompactionPreview(summary: String): String {
+        val raw = summary.trimStart()
+        if (!raw.startsWith(CLAUDE_COMPACTION_PREAMBLE)) return raw
+        var body = raw.removePrefix(CLAUDE_COMPACTION_PREAMBLE)
+        while (true) {
+            val trimmed = body.trimStart()
+            if (!trimmed.startsWith("<system-reminder>", ignoreCase = true)) break
+            val closeIdx = trimmed.indexOf("</system-reminder>", startIndex = "<system-reminder>".length, ignoreCase = true)
+            if (closeIdx < 0) break
+            body = trimmed.substring(closeIdx + "</system-reminder>".length)
+        }
+        val lines = body.replace("\r\n", "\n").split("\n").toMutableList()
+        fun dropLeading(predicate: (String) -> Boolean) {
+            while (lines.isNotEmpty() && predicate(lines.first().trim())) {
+                lines.removeAt(0)
+            }
+        }
+        dropLeading { it.isEmpty() }
+        dropLeading { it.equals("Summary:", ignoreCase = true) }
+        dropLeading { it.isEmpty() }
+        // Drop optional first numbered/markdown heading (e.g. "1. Primary Request and Intent:")
+        if (lines.isNotEmpty()) {
+            val first = lines.first().trim()
+            val isHeading = first.startsWith("#") ||
+                Regex("""^\d+\.\s+[A-Z][^:]{2,60}:?$""").matches(first)
+            if (isHeading && lines.size > 1) {
+                lines.removeAt(0)
+                dropLeading { it.isEmpty() }
+            }
+        }
+        return lines.joinToString("\n").trim().ifBlank { raw }
+    }
+
     fun isCompactionRow(row: ProjectedTranscriptRow): Boolean {
         val typeLower = row.type.trim().lowercase()
         if (typeLower == "compacted" || typeLower == "context_compacted" || typeLower == "compact_boundary") {
@@ -429,9 +471,26 @@ object ChatRowFilter {
                 }
             }
 
-            // 3. Human user turn
+            // 3. Human user turn (detect Claude Code indexed compaction summaries — upstream 7f091e3 / 03142ab)
             val isUser = row.role.equals("user", ignoreCase = true) || row.type.equals("USER_INPUT", ignoreCase = true)
             if (isUser) {
+                val rawTrimmed = row.text.trimStart()
+                if (rawTrimmed.startsWith(CLAUDE_COMPACTION_PREAMBLE)) {
+                    val lastItem = timeline.lastOrNull()
+                    val reachedBoundaryOrStart = lastItem is ChatTimelineItem.ContextCompacted ||
+                        timeline.none { it is ChatTimelineItem.UserMessage || it is ChatTimelineItem.AssistantMessage }
+                    if (reachedBoundaryOrStart) {
+                        flushTools()
+                        val preview = extractClaudeCompactionPreview(rawTrimmed)
+                        val latestAfterFlush = timeline.lastOrNull()
+                        if (latestAfterFlush is ChatTimelineItem.ContextCompacted) {
+                            timeline[timeline.lastIndex] = latestAfterFlush.copy(detail = preview)
+                        } else {
+                            timeline.add(ChatTimelineItem.ContextCompacted(row.seq, preview))
+                        }
+                        continue
+                    }
+                }
                 flushTools()
                 val userImages = extractRowImages(row, cleanText)
                 if (cleanText.isNotBlank() || userImages.isNotEmpty()) {
