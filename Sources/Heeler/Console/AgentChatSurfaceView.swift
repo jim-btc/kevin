@@ -56,6 +56,7 @@ struct AgentChatSurfaceView: View {
     @State private var surfaceHeight: CGFloat = 0
     @State private var collapseRequest = 0
     @State private var jumpToLatestRequest = 0
+    @State private var scrollToRowRequest = ChatScrollToRowRequest()
     /// Whether this Chat has offered the Workspace terminals drawer
     /// (`edgeHandleReserve`).
     @State private var hasOfferedWorkspaceDrawer = false
@@ -129,6 +130,7 @@ struct AgentChatSurfaceView: View {
     @Environment(\.detailTopChromeInset) private var topChromeInset
     @Environment(\.detailBarRow) private var barRow
     @Environment(\.portraitCoverHeaderFrame) private var portraitCoverHeaderFrame
+    @Environment(\.duoTopCameraSideFrame) private var duoTopCameraSideFrame
     @Environment(\.isDuoInnerPortrait) private var isDuoInnerPortrait
     @State private var nextPillMaxX: CGFloat? = nil
     @State private var typingPromptPause = TypingPromptPause()
@@ -567,6 +569,17 @@ struct AgentChatSurfaceView: View {
                     isDuoInnerPortrait: isDuoInnerPortrait,
                     isDuoOuterDisplay: fitsAgentDetailToWindow))
         }
+        .overlay(alignment: .top) {
+            ChatStickyUserMessageOverlay(
+                controls: floatingControls,
+                timeline: activeTimeline,
+                showsTimeline: presentation == .timeline && !hidesConversation && checkAgain == nil,
+                placement: stickyHeaderPlacement,
+                onTap: { rowID in
+                    scrollToRowRequest = ChatScrollToRowRequest(
+                        nonce: scrollToRowRequest.nonce &+ 1, rowID: rowID)
+                })
+        }
         .agentDetailHiddenNavigationChrome(
             keyboardInset: keyboardInset,
             mountedWindow: mountedWindow,
@@ -614,7 +627,9 @@ struct AgentChatSurfaceView: View {
                 syncState: syncState,
                 collapseRequest: collapseRequest,
                 jumpToLatestRequest: jumpToLatestRequest,
+                scrollToRowRequest: scrollToRowRequest,
                 topObstruction: topInset + headerObstruction + bannerHeight,
+                stickyTopReferenceY: stickyHeaderPlacement.nestledVisualBottom,
                 bottomEdge: bottomEdge,
                 trailingReserve: edgeHandleReserve,
                 textSize: dynamicTypeSize,
@@ -1098,7 +1113,8 @@ struct AgentChatSurfaceView: View {
                 return portPreview.open(link)
             },
             collapseAvailabilityChanged: { floatingControls.canCollapseTrajectory = $0 },
-            previousMessageAvailabilityChanged: { floatingControls.canJumpToPreviousMessage = $0 })
+            previousMessageAvailabilityChanged: { floatingControls.canJumpToPreviousMessage = $0 },
+            stickyUserMessageChanged: { floatingControls.stickyUserMessage = $0 })
     }
 
     /// What an expanded row whose output was never read says until it can
@@ -2474,6 +2490,20 @@ struct AgentChatSurfaceView: View {
         max(statusBarInset, windowControlsHeight)
     }
 
+    private var stickyHeaderPlacement: ChatStickyHeaderPlacement {
+        let bounds = (sceneWindow?.window ?? mountedWindow.window)?.bounds ?? .zero
+        return ChatStickyHeaderPlacement.resolve(
+            windowBounds: bounds,
+            statusBarInset: statusBarInset,
+            topInset: topInset,
+            headerObstruction: headerObstruction,
+            bannerHeight: bannerHeight,
+            cameraSideFrame: duoTopCameraSideFrame ?? portraitCoverHeaderFrame,
+            isDuoInnerPortrait: isDuoInnerPortrait,
+            isDuoOuterDisplay: fitsAgentDetailToWindow,
+            isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize)
+    }
+
     private var bottomBarModel: AgentBottomControlBarModel {
         let onBackAction: (() -> Void)? = showsBackButton ? { dismiss() } : nil
         let onRevealAction: (() -> Void)? = showsBackButton ? nil : revealDetailSidebar.map { reveal in
@@ -2633,6 +2663,7 @@ private final class ChatFloatingControlsState {
     var isFollowing = true
     var canJumpToPreviousMessage = false
     var canCollapseTrajectory = false
+    var stickyUserMessage: ChatStickyUserMessage?
 }
 
 /// Tracks the last `TimelineFeed` delivered to `ChatTimelineModel` without
@@ -2962,6 +2993,21 @@ private struct ChatFloatingTimelineControlsOverlay: View {
     }
 }
 
+/// Isolates sticky user prompt observation from `AgentChatSurfaceView.body` so
+/// scrolling never invalidates the chat surface or Composer chrome.
+private struct ChatStickyUserMessageOverlay: View {
+    let controls: ChatFloatingControlsState
+    let timeline: ChatTimelineModel
+    let showsTimeline: Bool
+    let placement: ChatStickyHeaderPlacement
+    let onTap: (ChatRowID) -> Void
+
+    var body: some View {
+        let message = showsTimeline && timeline.state.isReady ? controls.stickyUserMessage : nil
+        ChatStickyUserMessageBar(message: message, placement: placement, onTap: onTap)
+    }
+}
+
 /// Isolates `ChatTimelineModel.state` observation to the timeline surface and
 /// its loading overlay so streaming text deltas do not re-evaluate
 /// `AgentChatSurfaceView.body` or its Composer / header chrome.
@@ -2970,7 +3016,9 @@ private struct ChatTimelineBodySlot: View {
     let syncState: ChatSurfaceSyncState
     let collapseRequest: Int
     let jumpToLatestRequest: Int
+    let scrollToRowRequest: ChatScrollToRowRequest
     let topObstruction: CGFloat
+    let stickyTopReferenceY: CGFloat?
     let bottomEdge: ChatTimelineBottomEdge
     let trailingReserve: CGFloat
     let textSize: DynamicTypeSize
@@ -2993,7 +3041,9 @@ private struct ChatTimelineBodySlot: View {
                 followRequest: syncState.followRequest,
                 collapseRequest: collapseRequest,
                 jumpToLatestRequest: jumpToLatestRequest,
+                scrollToRowRequest: scrollToRowRequest,
                 topObstruction: topObstruction,
+                stickyTopReferenceY: stickyTopReferenceY,
                 bottomEdge: bottomEdge,
                 trailingReserve: trailingReserve,
                 textSize: textSize,
