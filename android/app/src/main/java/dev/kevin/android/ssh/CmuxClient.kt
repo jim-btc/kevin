@@ -687,9 +687,44 @@ class CmuxClient(
             delay(250L)
         }
         val usePaste = grid?.hasBracketedPaste() == true
+        val standaloneImage = isStandaloneImagePath(trimmed)
+        val beforeMediaCount = if (standaloneImage && grid != null) {
+            PromptParser.parseAgyAttachedMediaCount(grid.extractScreenLines())
+        } else {
+            0
+        }
         sendInput(surfaceId, trimmed, paste = usePaste)
-        delay(40)
-        sendKey(surfaceId, "enter")
+        if (standaloneImage) {
+            // Antigravity CLI collapses pasted image paths into a `▸ 📎 N media attached`
+            // chip above the composer box while leaving `>` empty (upstream `a838cbb`).
+            // Give the CLI a brief settle window to attach the chip before submitting Enter.
+            val settleDeadline = System.currentTimeMillis() + AGY_MEDIA_SETTLE_MS
+            var observedMediaAfterPaste = beforeMediaCount
+            delay(120)
+            while (System.currentTimeMillis() < settleDeadline) {
+                val afterGrid = runCatching { readLiveGrid(surfaceId) }.getOrNull()
+                val afterCount = afterGrid?.let { PromptParser.parseAgyAttachedMediaCount(it.extractScreenLines()) } ?: 0
+                if (afterCount > beforeMediaCount) {
+                    observedMediaAfterPaste = afterCount
+                    break
+                }
+                delay(60)
+            }
+            sendKey(surfaceId, "enter")
+            // If an `agy` media chip was observed and is still sitting unsubmitted after Enter,
+            // send one single retry Enter (avoiding duplicates once submitted).
+            if (observedMediaAfterPaste > beforeMediaCount) {
+                delay(160)
+                val verifyGrid = runCatching { readLiveGrid(surfaceId) }.getOrNull()
+                val verifyCount = verifyGrid?.let { PromptParser.parseAgyAttachedMediaCount(it.extractScreenLines()) } ?: 0
+                if (verifyCount == observedMediaAfterPaste) {
+                    sendKey(surfaceId, "enter")
+                }
+            }
+        } else {
+            delay(40)
+            sendKey(surfaceId, "enter")
+        }
     }
 
     private fun isTransientDisconnectError(err: Throwable?): Boolean {
@@ -1157,6 +1192,24 @@ class CmuxClient(
         const val MIN_VIEWPORT_COLS: Int = 10
         const val MIN_VIEWPORT_ROWS: Int = 2
         const val CHAT_SEND_RECONNECT_WAIT_MS: Long = 6_000L
+        const val AGY_MEDIA_SETTLE_MS: Long = 450L
+
+        private val STANDALONE_IMAGE_PATH = Regex(
+            """^(?:file://)?(?:/|~/)\S+\.(?:png|jpe?g|webp|gif|heic|bmp)$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        /**
+         * Returns true when a chat send consists solely of a pasted local image path
+         * (e.g. `/tmp/kevin-uploads/12345.png`), which Antigravity CLI collapses into a
+         * `▸ 📎 N media attached` chip above the composer box before submission
+         * (ported from upstream `STRML/kevin` commit `a838cbb`).
+         */
+        fun isStandaloneImagePath(message: String): Boolean {
+            val trimmed = message.trim()
+            if (trimmed.isEmpty() || trimmed.contains('\n') || trimmed.contains('\r')) return false
+            return STANDALONE_IMAGE_PATH.matches(trimmed)
+        }
 
         /**
          * Guards transient sliver dimensions (`< 10x2`, e.g. `81x1` during layout or keyboard

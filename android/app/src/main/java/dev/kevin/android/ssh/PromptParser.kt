@@ -12,8 +12,11 @@ import java.security.MessageDigest
  * with a deterministic screen fingerprint so keystrokes are never sent blind.
  */
 object PromptParser {
-    private val NUMBERED_OPTION = Regex("""^\s*[❯>›●•*\-]?\s*(\d)\.\s+(.+)$""")
+    private val NUMBERED_OPTION = Regex("""^\s*[❯>›●•*\-]?\s*(\d{1,2})\.\s+(.+)$""")
     private val POINTER_OPTION = Regex("""^(\s*)[❯›>\uF054]\s+(.+)$""")
+    private val SCROLL_MORE_INDICATOR = Regex("""^\s*([↑↓])\s*(\d+)\s+more\b\s*$""")
+    private val TRAILING_SCROLL_MORE = Regex("""\s+[↑↓]\s*\d+\s+more\b.*$""")
+    private val AGY_ATTACHED_MEDIA = Regex("""^[▸▾]\s*(?:📎\s*)?(\d+)\s+media attached\b""")
     private val YES_NO_INLINE = Regex("""\[(Y/n|y/N|yes/no)]""", RegexOption.IGNORE_CASE)
     private val BASH_HEADER = Regex("""(?i)(bash|run command|execute|shell|terminal command)""")
     private val FILE_HEADER = Regex("""(?i)(edit file|write file|create file|patch|update file)""")
@@ -59,21 +62,42 @@ object PromptParser {
         val fingerprint = fingerprintOf(tail)
 
         // Extract numbered choices (e.g. "❯ 1. Yes", "2. Yes, allow all ...", "3. No")
+        // Also supports scrolled Antigravity CLI question lists framed by "↑ N more" / "↓ N more"
+        // (ported from upstream `STRML/kevin` commit `2f0bdea`).
         val choices = mutableListOf<PromptChoice>()
         var firstChoiceIdx = -1
+        var hiddenAboveCount = 0
+        var hiddenBelowCount = 0
 
         for ((idx, line) in tail.withIndex()) {
+            val scrollMatch = SCROLL_MORE_INDICATOR.matchEntire(stripQuoteAndBoxBars(line))
+            if (scrollMatch != null) {
+                val arrow = scrollMatch.groupValues[1]
+                val count = scrollMatch.groupValues[2].toIntOrNull() ?: 0
+                if (count > 0) {
+                    if (arrow == "↑" && choices.isEmpty()) {
+                        hiddenAboveCount = count
+                    } else if (arrow == "↓" && choices.isNotEmpty() && hiddenBelowCount == 0) {
+                        hiddenBelowCount = count
+                    }
+                }
+                continue
+            }
             val match = NUMBERED_OPTION.matchEntire(line) ?: continue
             val digit = match.groupValues[1]
-            val label = match.groupValues[2].trim()
-            if (label.isEmpty() || digit == "0") continue
+            val num = digit.toIntOrNull() ?: continue
+            val label = match.groupValues[2].replace(TRAILING_SCROLL_MORE, "").trim()
+            if (label.isEmpty() || num !in 1..25) continue
             // Avoid matching unrelated numbered prose far above the bottom of the screen
             if (tail.size - idx > 14 && choices.isEmpty()) continue
             // If a new "1." menu starts below an earlier numbered block, keep only the bottom-most menu
             if (digit == "1" && choices.isNotEmpty()) {
                 choices.clear()
                 firstChoiceIdx = idx
+                hiddenAboveCount = 0
+                hiddenBelowCount = 0
             }
+            if (hiddenBelowCount > 0) continue
             if (choices.any { it.key == digit }) continue
             if (firstChoiceIdx == -1) firstChoiceIdx = idx
 
@@ -91,8 +115,10 @@ object PromptParser {
         }
 
         if (choices.isNotEmpty()) {
-            val contextLines = tail.subList(0, firstChoiceIdx).dropLastWhile { it.isBlank() }
+            val contextLines = tail.subList(0, firstChoiceIdx)
+                .dropLastWhile { it.isBlank() || SCROLL_MORE_INDICATOR.matches(stripQuoteAndBoxBars(it)) }
             val detailSlice = contextLines.takeLast(12)
+                .filterNot { SCROLL_MORE_INDICATOR.matches(stripQuoteAndBoxBars(it)) }
             val isFileAccess = detailSlice.any { FILE_ACCESS_HEADER.containsMatchIn(stripQuoteAndBoxBars(it)) }
             val isAskDialog = detailSlice.any { ASK_HEADER.matches(stripQuoteAndBoxBars(it)) }
             val title = detectTitle(detailSlice)
@@ -122,13 +148,25 @@ object PromptParser {
 
             // Check if this looks like a multi-select prompt (checkboxes [ ] / [x])
             val isMultiSelect = choices.any { it.label.startsWith("[ ]") || it.label.startsWith("[x]") || it.label.startsWith("☐") }
+            val scrolledTotal = if (hiddenAboveCount > 0 || hiddenBelowCount > 0) {
+                hiddenAboveCount + choices.size + hiddenBelowCount
+            } else {
+                0
+            }
+            val effectiveFingerprint = if (scrolledTotal > 0) {
+                fingerprintOf(
+                    detailSlice + listOf("scrolled-options:$scrolledTotal") + choices.map { "${it.key}:${it.label}" },
+                )
+            } else {
+                fingerprint
+            }
 
             return PromptSnapshot(
                 title = title,
                 detailText = detailText.ifBlank { "Waiting for selection" },
                 isMonospacedDetail = isMono,
                 choices = choices,
-                fingerprint = fingerprint,
+                fingerprint = effectiveFingerprint,
                 requiresTerminalReason = if (isMultiSelect) "Multi-select prompt — open Terminal to toggle choices." else null,
             )
         }
@@ -420,6 +458,41 @@ object PromptParser {
             }
             else -> cleanedLines.firstOrNull { it.isNotBlank() }?.trim()?.take(72) ?: "Permission Request"
         }
+    }
+
+    /**
+     * Parses Antigravity CLI's attached-media chip (`▸ 📎 N media attached` / `▾ N media attached`)
+     * rendered directly above the composer's top rule while the input box `>` stays empty
+     * (ported from upstream `STRML/kevin` commit `a838cbb`).
+     */
+    fun parseAgyAttachedMediaCount(rawLines: List<String>): Int {
+        val nonEmpty = rawLines.map { it.trimEnd() }.dropLastWhile { it.isBlank() }
+        if (nonEmpty.isEmpty()) return 0
+        val tail = nonEmpty.takeLast(24)
+
+        // Locate the composer top rule near the bottom (the rule immediately preceding the composer
+        // input line, or the second-to-last rule when a bottom rule is present).
+        val ruleIndices = tail.indices.filter { isRuleLine(tail[it]) }
+        val topRuleIdx = when {
+            ruleIndices.size >= 2 -> ruleIndices[ruleIndices.size - 2]
+            ruleIndices.size == 1 -> ruleIndices.last()
+            else -> -1
+        }
+        if (topRuleIdx <= 0) return 0
+
+        val lowerBound = (topRuleIdx - 8).coerceAtLeast(0)
+        var idx = topRuleIdx - 1
+        while (idx >= lowerBound) {
+            val trimmed = tail[idx].trim()
+            if (trimmed.isEmpty()) break
+            if (isRuleLine(trimmed)) break
+            val match = AGY_ATTACHED_MEDIA.find(trimmed)
+            if (match != null) {
+                return match.groupValues[1].toIntOrNull() ?: 0
+            }
+            idx--
+        }
+        return 0
     }
 
     fun fingerprintOf(lines: List<String>): String {

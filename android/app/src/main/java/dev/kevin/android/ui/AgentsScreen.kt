@@ -68,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.kevin.android.data.HostStore
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.AgentFilterMode
@@ -122,6 +123,8 @@ fun AgentsScreen(
     swarms: List<SwarmRoomSnapshot> = emptyList(),
     showSwimlanes: Boolean = true,
     onOpenSwarm: (String) -> Unit = {},
+    acknowledgedErrorHostIds: Set<String> = emptySet(),
+    onAcknowledgeHostError: (String) -> Unit = {},
 ) {
     val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
     var showQuotaDetails by remember { mutableStateOf(false) }
@@ -225,10 +228,16 @@ fun AgentsScreen(
                             style = MaterialTheme.typography.titleLarge,
                             color = KevinColors.TextPrimary,
                         )
+                        val errorHostId = activeHost?.id ?: lastHostId
+                        val showErrorBanner = HostStore.shouldShowHostErrorBanner(errorHostId, acknowledgedErrorHostIds)
                         val subtitle = when (connectionState) {
                             is ConnectionState.Connected -> "${connectionState.hostName} · ${agents.size} active panes"
                             is ConnectionState.Connecting -> connectionState.stage
-                            is ConnectionState.Error -> "Connection error · pull to retry"
+                            is ConnectionState.Error -> if (showErrorBanner) {
+                                "Connection error · pull to retry"
+                            } else {
+                                "Disconnected · pull to retry"
+                            }
                             is ConnectionState.Disconnected -> "Not connected"
                         }
                         Text(
@@ -294,19 +303,43 @@ fun AgentsScreen(
                     }
                 }
             } else if (connectionState is ConnectionState.Error) {
-                item {
-                    Surface(
-                        color = KevinColors.StatusError.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, KevinColors.StatusError.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = connectionState.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = KevinColors.StatusError,
-                            modifier = Modifier.padding(14.dp),
-                        )
+                val errorHostId = activeHost?.id ?: lastHostId
+                if (HostStore.shouldShowHostErrorBanner(errorHostId, acknowledgedErrorHostIds)) {
+                    item {
+                        Surface(
+                            color = KevinColors.StatusError.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, KevinColors.StatusError.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = connectionState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KevinColors.StatusError,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (errorHostId != null) {
+                                    IconButton(
+                                        onClick = { onAcknowledgeHostError(errorHostId) },
+                                        modifier = Modifier.size(32.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss connection error",
+                                            tint = KevinColors.StatusError,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

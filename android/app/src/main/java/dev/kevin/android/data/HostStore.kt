@@ -250,6 +250,31 @@ class HostStore(context: Context) {
         prefs.edit().putString(KEY_AGY_WRAPPER_PROMPTED_HOSTS, json.encodeToString(current + id)).apply()
     }
 
+    /**
+     * Persisted set of host IDs whose connection errors have been acknowledged/dismissed by the user
+     * until that host connects cleanly, is manually retried, edited, or deleted
+     * (ported from upstream `STRML/kevin` commit `92206e3`).
+     */
+    fun loadAcknowledgedErrorHostIds(): Set<String> {
+        val raw = prefs.getString(KEY_ACKNOWLEDGED_ERROR_HOST_IDS, null) ?: return emptySet()
+        return runCatching { json.decodeFromString<Set<String>>(raw) }.getOrDefault(emptySet())
+    }
+
+    fun acknowledgeHostError(hostId: String): Set<String> {
+        val updated = applyAcknowledgeHostError(loadAcknowledgedErrorHostIds(), hostId)
+        prefs.edit().putString(KEY_ACKNOWLEDGED_ERROR_HOST_IDS, json.encodeToString(updated)).apply()
+        return updated
+    }
+
+    fun clearAcknowledgedHostError(hostId: String): Set<String> {
+        val current = loadAcknowledgedErrorHostIds()
+        val updated = applyClearAcknowledgedHostError(current, hostId)
+        if (updated != current) {
+            prefs.edit().putString(KEY_ACKNOWLEDGED_ERROR_HOST_IDS, json.encodeToString(updated)).apply()
+        }
+        return updated
+    }
+
     companion object {
         private const val PREFS_NAME = "kevin_android_secure_prefs"
         private const val KEY_CLIENT_ID = "client_id"
@@ -266,6 +291,7 @@ class HostStore(context: Context) {
         private const val KEY_KEV_CONFIG = "kev_endpoint_config_v1"
         private const val KEY_SHOW_SWIMLANES = "show_swimlanes_v1"
         private const val KEY_AGY_WRAPPER_PROMPTED_HOSTS = "agy_wrapper_prompted_hosts_v1"
+        private const val KEY_ACKNOWLEDGED_ERROR_HOST_IDS = "acknowledged_error_host_ids_v1"
 
         val DEFAULT_SNIPPETS: List<PromptSnippet> = listOf(
             PromptSnippet(
@@ -303,5 +329,20 @@ class HostStore(context: Context) {
         fun hostKeyId(host: String, port: Int): String = "${host.trim().lowercase()}:$port"
 
         private fun normalizeHostKeyId(hostKeyId: String): String = hostKeyId.trim().lowercase()
+
+        fun applyAcknowledgeHostError(current: Set<String>, hostId: String): Set<String> {
+            val id = hostId.trim()
+            return if (id.isEmpty()) current else current + id
+        }
+
+        fun applyClearAcknowledgedHostError(current: Set<String>, hostId: String): Set<String> {
+            val id = hostId.trim()
+            return if (id.isEmpty() || id !in current) current else current - id
+        }
+
+        fun shouldShowHostErrorBanner(hostId: String?, acknowledgedHostIds: Set<String>): Boolean {
+            val id = hostId?.trim().orEmpty()
+            return id.isEmpty() || id !in acknowledgedHostIds
+        }
     }
 }

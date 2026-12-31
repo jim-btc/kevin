@@ -183,6 +183,9 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState
 
+    private val _acknowledgedErrorHostIds = MutableStateFlow(hostStore.loadAcknowledgedErrorHostIds())
+    val acknowledgedErrorHostIds: StateFlow<Set<String>> = _acknowledgedErrorHostIds
+
     private val _rawCmuxAgents = MutableStateFlow<List<AgentItem>>(emptyList())
     private val _helperInventory = MutableStateFlow(InventorySnapshot())
     private val _unreadState = MutableStateFlow(UnreadDeltaEvent(0, 0L, emptyMap()))
@@ -507,15 +510,28 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             profile
         }
         _hosts.value = hostStore.upsertHost(withId)
+        clearAcknowledgedHostError(withId.id)
     }
 
     fun deleteHost(hostId: String) {
         if (_activeHost.value?.id == hostId) disconnect()
         _hosts.value = hostStore.deleteHost(hostId)
+        clearAcknowledgedHostError(hostId)
+    }
+
+    fun acknowledgeHostError(hostId: String) {
+        _acknowledgedErrorHostIds.value = hostStore.acknowledgeHostError(hostId)
+    }
+
+    private fun clearAcknowledgedHostError(hostId: String) {
+        if (hostId in _acknowledgedErrorHostIds.value) {
+            _acknowledgedErrorHostIds.value = hostStore.clearAcknowledgedHostError(hostId)
+        }
     }
 
     fun connectHost(profile: HostProfile) {
         manualDisconnect = false
+        clearAcknowledgedHostError(profile.id)
         reconnectLoopJob?.cancel()
         reconnectLoopJob = null
         _isReconnecting.value = false
@@ -723,6 +739,7 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
 
         return try {
             connectSshWithTofu(profile)
+            clearAcknowledgedHostError(profile.id)
             _connectionState.value = ConnectionState.Connecting("Starting kevind & cmux bridges…")
 
             // 1. Start kevind Unix socket bridge + WebSocket client

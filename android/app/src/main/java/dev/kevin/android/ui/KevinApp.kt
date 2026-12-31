@@ -77,6 +77,7 @@ fun KevinApp(
     val lastHostId by vm.lastHostId.collectAsStateWithLifecycle()
     val activeHost by vm.activeHost.collectAsStateWithLifecycle()
     val connectionState by vm.connectionState.collectAsStateWithLifecycle()
+    val acknowledgedErrorHostIds by vm.acknowledgedErrorHostIds.collectAsStateWithLifecycle()
     val agents by vm.agents.collectAsStateWithLifecycle()
     val actionQueue by vm.actionQueue.collectAsStateWithLifecycle()
     val cmuxGrids by vm.cmuxGrids.collectAsStateWithLifecycle()
@@ -479,6 +480,8 @@ fun KevinApp(
                             currentTab = MainTab.SWARMS
                             vm.selectSwarm(brainDir)
                         },
+                        acknowledgedErrorHostIds = acknowledgedErrorHostIds,
+                        onAcknowledgeHostError = { vm.acknowledgeHostError(it) },
                     )
 
                     MainTab.QUEUE -> QueueScreen(
