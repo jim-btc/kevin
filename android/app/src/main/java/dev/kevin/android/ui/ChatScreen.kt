@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
@@ -330,6 +331,7 @@ fun ChatScreen(
     onUploadAttachment: (fileName: String, bytes: ByteArray) -> Unit = { _, _ -> },
     onClearAttachment: () -> Unit = {},
     onAnswerInteractiveQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
+    onSubmitInteractiveWizard: (List<InteractiveQuestion>, Map<Int, Set<Int>>) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenRemoteFile: (path: String, title: String?, highlightLine: Int?) -> Unit = { _, _, _ -> },
     onCloseRemoteFile: () -> Unit = {},
@@ -361,7 +363,7 @@ fun ChatScreen(
         chatState.pendingEchoes.size
     var galleryState by remember { mutableStateOf<Pair<List<ChatImageRef>, Int>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
-    var showAttachMenu by remember { mutableStateOf(false) }
+    var showComposerMenu by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture(),
@@ -602,6 +604,7 @@ fun ChatScreen(
                                         chatImageBase64 = chatImageBase64,
                                         loadingChatImages = loadingChatImages,
                                         onAnswerQuestion = onAnswerInteractiveQuestion,
+                                        onSubmitWizard = onSubmitInteractiveWizard,
                                         onRequestLoadImage = onRequestLoadImage,
                                         onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
                                         onOpenRemoteFile = onOpenRemoteFile,
@@ -836,19 +839,42 @@ fun ChatScreen(
                 Box {
                     IconButton(
                         enabled = !isUploadingAttachment && !chatState.isSending,
-                        onClick = { showAttachMenu = true },
-                        modifier = Modifier.size(36.dp),
+                        onClick = { showComposerMenu = true },
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = if (showComposerMenu || pendingAttachmentRemotePath != null) {
+                                ChatVisualPalette.EmeraldPillFill
+                            } else {
+                                ChatVisualPalette.ComposerPillFill
+                            },
+                            contentColor = if (showComposerMenu || pendingAttachmentRemotePath != null) {
+                                ChatVisualPalette.Emerald
+                            } else {
+                                ChatVisualPalette.MutedInk
+                            },
+                        ),
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Image,
-                            contentDescription = "Attach image or take photo",
-                            tint = if (pendingAttachmentRemotePath != null) ChatVisualPalette.Emerald else ChatVisualPalette.MutedInk,
-                            modifier = Modifier.size(20.dp),
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "More composer actions",
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
+                    if (pendingAttachmentRemotePath != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(3.dp)
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(ChatVisualPalette.Emerald),
                         )
                     }
                     DropdownMenu(
-                        expanded = showAttachMenu,
-                        onDismissRequest = { showAttachMenu = false },
+                        expanded = showComposerMenu,
+                        onDismissRequest = { showComposerMenu = false },
                         containerColor = ChatVisualPalette.SurfaceElevated,
                     ) {
                         DropdownMenuItem(
@@ -862,7 +888,7 @@ fun ChatScreen(
                                 )
                             },
                             onClick = {
-                                showAttachMenu = false
+                                showComposerMenu = false
                                 imagePickerLauncher.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                                 )
@@ -879,7 +905,7 @@ fun ChatScreen(
                                 )
                             },
                             onClick = {
-                                showAttachMenu = false
+                                showComposerMenu = false
                                 runCatching {
                                     val (file, uri) = createTempCameraPhoto(context)
                                     pendingCameraFile = file
@@ -890,50 +916,57 @@ fun ChatScreen(
                                 }
                             },
                         )
+                        DropdownMenuItem(
+                            text = { Text("Prompt Snippets", color = ChatVisualPalette.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.BookmarkBorder,
+                                    contentDescription = null,
+                                    tint = ChatVisualPalette.MutedInk,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showComposerMenu = false
+                                showSnippetsSheet = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Voice Input", color = ChatVisualPalette.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Mic,
+                                    contentDescription = null,
+                                    tint = ChatVisualPalette.MutedInk,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showComposerMenu = false
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${agent?.displayName ?: "agent"}")
+                                }
+                                runCatching { speechLauncher.launch(intent) }
+                                    .onFailure { onShowMessage("Voice input unavailable on this device") }
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Talk via Kev", color = ChatVisualPalette.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = null,
+                                    tint = ChatVisualPalette.Emerald,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                showComposerMenu = false
+                                onTalkToAgentWithKev()
+                            },
+                        )
                     }
-                }
-                IconButton(
-                    enabled = !chatState.isSending,
-                    onClick = {
-                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to ${agent?.displayName ?: "agent"}")
-                        }
-                        runCatching { speechLauncher.launch(intent) }
-                            .onFailure { onShowMessage("Voice input unavailable on this device") }
-                    },
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Mic,
-                        contentDescription = "Voice input",
-                        tint = ChatVisualPalette.MutedInk,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(
-                    enabled = !chatState.isSending,
-                    onClick = onTalkToAgentWithKev,
-                    modifier = Modifier.size(34.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GraphicEq,
-                        contentDescription = "Talk to this agent via Kev",
-                        tint = ChatVisualPalette.Emerald,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-                IconButton(
-                    enabled = !chatState.isSending,
-                    onClick = { showSnippetsSheet = true },
-                    modifier = Modifier.size(34.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.BookmarkBorder,
-                        contentDescription = "Snippets",
-                        tint = ChatVisualPalette.MutedInk,
-                        modifier = Modifier.size(20.dp),
-                    )
                 }
                 OutlinedTextField(
                     value = draft,
@@ -1421,6 +1454,7 @@ private fun AssistantOutputRow(
     chatImageBase64: Map<String, String> = emptyMap(),
     loadingChatImages: Set<String> = emptySet(),
     onAnswerQuestion: (InteractiveQuestion, InteractiveQuestionOption) -> Unit = { _, _ -> },
+    onSubmitWizard: (List<InteractiveQuestion>, Map<Int, Set<Int>>) -> Unit = { _, _ -> },
     onRequestLoadImage: (ChatImageRef) -> Unit = {},
     onOpenGallery: (images: List<ChatImageRef>, initialIndex: Int) -> Unit = { _, _ -> },
     onOpenRemoteFile: (path: String, title: String?, highlightLine: Int?) -> Unit = { _, _, _ -> },
@@ -1520,6 +1554,7 @@ private fun AssistantOutputRow(
                 isLatest = isLatestInteractive,
                 answeredLabels = answeredLabels,
                 onSelectOption = onAnswerQuestion,
+                onSubmitWizard = onSubmitWizard,
             )
         }
         if (allImages.isNotEmpty()) {

@@ -53,6 +53,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
@@ -60,6 +62,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -67,6 +71,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,6 +104,7 @@ import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.InlineEditDiff
 import dev.kevin.android.model.InteractiveQuestion
 import dev.kevin.android.model.InteractiveQuestionOption
+import dev.kevin.android.model.QuestionWizardState
 import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 
@@ -118,8 +124,12 @@ internal fun createTempCameraPhoto(context: Context): Pair<File, Uri> {
 }
 
 /**
- * Interactive multi-choice card for `AskUserQuestion` and `ask_question` tool invocations,
- * with a full-screen expandable drawer for long questions/options (upstream `dfaaf24`).
+ * Interactive multi-choice card for `AskUserQuestion` and `ask_question` tool invocations.
+ *
+ * - Single-question prompts keep the instant 1-tap option card flow.
+ * - Multi-question prompts (2+ questions) render a 1-by-1 wizard stepper (`1 / N`, Back/Next,
+ *   step progress pills, and a Review & Submit summary card) so long questionnaires stay compact
+ *   on mobile, while still supporting the full-screen expandable drawer.
  */
 @Composable
 fun AskUserQuestionCard(
@@ -127,11 +137,357 @@ fun AskUserQuestionCard(
     isLatest: Boolean,
     answeredLabels: Set<String>,
     onSelectOption: (question: InteractiveQuestion, option: InteractiveQuestionOption) -> Unit,
+    onSubmitWizard: (questions: List<InteractiveQuestion>, selections: Map<Int, Set<Int>>) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     if (questions.isEmpty()) return
     val haptic = LocalHapticFeedback.current
     var expandedQuestion by remember { mutableStateOf<InteractiveQuestion?>(null) }
+
+    if (QuestionWizardState.isWizardMode(questions)) {
+        var wizardState by remember(questions) { mutableStateOf(QuestionWizardState()) }
+        val total = questions.size
+        val answeredCount = wizardState.answeredQuestionCount(total)
+        val hasAnyRemoteAnswer = answeredLabels.isNotEmpty()
+        val safeStep = wizardState.currentStep.coerceIn(0, total - 1)
+        val activeQuestion = questions[safeStep]
+
+        Surface(
+            color = ChatVisualPalette.ApprovalCardBackground,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+                1.dp,
+                if (isLatest) ChatVisualPalette.EmeraldPillBorder else ChatVisualPalette.ApprovalCardBorder,
+            ),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Wizard progress header: step pill + clickable dots + expand button
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(14.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (isLatest) ChatVisualPalette.Emerald else ChatVisualPalette.AmberInk),
+                        )
+                        Surface(
+                            color = ChatVisualPalette.EmeraldPillFill,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, ChatVisualPalette.EmeraldPillBorder),
+                        ) {
+                            Text(
+                                text = if (wizardState.showReview) "REVIEW · $answeredCount/$total" else "${safeStep + 1} / $total",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = ChatVisualPalette.EmeraldPillInk,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                        if (!wizardState.showReview) {
+                            Text(
+                                text = (activeQuestion.header ?: "QUESTION").uppercase(),
+                                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.6.sp),
+                                color = if (isLatest) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.AmberInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (!wizardState.showReview) {
+                        IconButton(
+                            onClick = { expandedQuestion = activeQuestion },
+                            modifier = Modifier.size(26.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInFull,
+                                contentDescription = "Expand question full screen",
+                                tint = ChatVisualPalette.MutedInk,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Step progress dots (tap any dot to jump directly to that question)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    questions.forEachIndexed { idx, _ ->
+                        val isCurrent = !wizardState.showReview && idx == safeStep
+                        val isDone = wizardState.selectedOptionsFor(idx).isNotEmpty()
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    when {
+                                        isCurrent -> ChatVisualPalette.Emerald
+                                        isDone -> ChatVisualPalette.Emerald.copy(alpha = 0.55f)
+                                        else -> ChatVisualPalette.ApprovalSecondaryBorder
+                                    },
+                                )
+                                .clickable {
+                                    wizardState = QuestionWizardState.jumpToStep(wizardState, idx, total)
+                                },
+                        )
+                    }
+                }
+
+                if (wizardState.showReview) {
+                    Text(
+                        text = "Review answers before submitting",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = ChatVisualPalette.TextPrimary,
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        questions.forEachIndexed { idx, q ->
+                            val chosenSet = wizardState.selectedOptionsFor(idx)
+                            val chosenText = q.options
+                                .filter { it.index in chosenSet }
+                                .joinToString(", ") { it.label }
+                                .ifBlank { "Skipped" }
+                            Surface(
+                                color = ChatVisualPalette.ApprovalOptionSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (chosenSet.isNotEmpty()) ChatVisualPalette.EmeraldPillBorder else ChatVisualPalette.ApprovalSecondaryBorder,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        wizardState = QuestionWizardState.jumpToStep(wizardState, idx, total)
+                                    },
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}.",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = ChatVisualPalette.EmeraldPillInk,
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = q.header ?: q.prompt,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ChatVisualPalette.MutedInk,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = chosenText,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                            color = if (chosenSet.isNotEmpty()) ChatVisualPalette.TextPrimary else ChatVisualPalette.DimInk,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = "Edit",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ChatVisualPalette.Emerald,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = activeQuestion.prompt,
+                        style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
+                        color = ChatVisualPalette.TextPrimary,
+                        softWrap = true,
+                    )
+                    if (activeQuestion.multiSelect) {
+                        Text(
+                            text = "Select one or more, then tap Next",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ChatVisualPalette.DimInk,
+                        )
+                    }
+                    val stepSelections = wizardState.selectedOptionsFor(safeStep)
+                    if (activeQuestion.options.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            activeQuestion.options.forEach { option ->
+                                val isSelected = option.index in stepSelections ||
+                                    option.label in answeredLabels ||
+                                    "${option.index}. ${option.label}" in answeredLabels
+                                Surface(
+                                    color = if (isSelected) ChatVisualPalette.EmeraldPillFill else ChatVisualPalette.ApprovalOptionSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) ChatVisualPalette.Emerald else ChatVisualPalette.ApprovalSecondaryBorder,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(enabled = isLatest) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            wizardState = QuestionWizardState.selectOption(
+                                                state = wizardState,
+                                                questions = questions,
+                                                questionIndex = safeStep,
+                                                optionIndex = option.index,
+                                            )
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "${option.index}.",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = if (isSelected) ChatVisualPalette.Emerald else ChatVisualPalette.EmeraldPillInk,
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        ) {
+                                            Text(
+                                                text = option.label,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                                color = if (isLatest || isSelected) ChatVisualPalette.TextPrimary else ChatVisualPalette.MutedInk,
+                                            )
+                                            if (!option.description.isNullOrBlank()) {
+                                                Text(
+                                                    text = option.description,
+                                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp),
+                                                    color = ChatVisualPalette.DimInk,
+                                                )
+                                            }
+                                        }
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Default.Check,
+                                                contentDescription = "Selected",
+                                                tint = ChatVisualPalette.Emerald,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Footer navigation + submit
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        enabled = wizardState.showReview || safeStep > 0,
+                        onClick = { wizardState = QuestionWizardState.goBack(wizardState) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text("Back", style = MaterialTheme.typography.labelMedium)
+                    }
+
+                    if (wizardState.showReview) {
+                        Button(
+                            enabled = isLatest && answeredCount > 0,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSubmitWizard(questions, wizardState.selections)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ChatVisualPalette.Emerald,
+                                contentColor = ChatVisualPalette.EmeraldOnAccent,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = if (hasAnyRemoteAnswer) "Resend ($answeredCount/$total)" else "Submit ($answeredCount/$total)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            )
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { wizardState = QuestionWizardState.goNext(wizardState, total) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (safeStep + 1 < total) "Next" else "Review",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ChatVisualPalette.Emerald,
+                            )
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = ChatVisualPalette.Emerald,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        expandedQuestion?.let { question ->
+            val qIdx = questions.indexOf(question).coerceAtLeast(0)
+            FullScreenQuestionDrawerDialog(
+                question = question,
+                isLatest = isLatest,
+                answeredLabels = answeredLabels + question.options
+                    .filter { it.index in wizardState.selectedOptionsFor(qIdx) }
+                    .map { it.label },
+                onSelectOption = { opt ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    wizardState = QuestionWizardState.selectOption(
+                        state = wizardState,
+                        questions = questions,
+                        questionIndex = qIdx,
+                        optionIndex = opt.index,
+                    )
+                    if (!question.multiSelect) {
+                        expandedQuestion = null
+                    }
+                },
+                onDismiss = { expandedQuestion = null },
+            )
+        }
+        return
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),

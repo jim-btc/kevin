@@ -1217,5 +1217,37 @@ class CmuxClient(
          */
         fun isSliverViewport(cols: Int, rows: Int): Boolean =
             cols < MIN_VIEWPORT_COLS || rows < MIN_VIEWPORT_ROWS
+
+        /**
+         * Builds a shell-safe macOS command to sync an agent rename from Android back to
+         * desktop `cmux` via `cmux rename-tab` (and `cmux rename-workspace` when the workspace
+         * holds only a single pane so the sidebar title matches too).
+         */
+        fun buildMacCmuxRenameCommand(
+            surfaceId: String,
+            workspaceId: String?,
+            title: String,
+            renameWorkspace: Boolean,
+        ): String? {
+            val cleanSurface = surfaceId.trim()
+            val cleanTitle = title.trim().replace(Regex("""[\r\n]+"""), " ")
+            if (cleanSurface.isEmpty() || cleanTitle.isEmpty()) return null
+            val cleanWorkspace = workspaceId?.trim()?.takeIf { it.isNotEmpty() }
+            val wsFlag = if (cleanWorkspace != null) " --workspace ${shellQuote(cleanWorkspace)}" else ""
+            val quotedSurface = shellQuote(cleanSurface)
+            val quotedTitle = shellQuote(cleanTitle)
+            return buildString {
+                append("CMUX_BIN=\"\$(command -v cmux 2>/dev/null || true)\"\n")
+                append("if [ -z \"\$CMUX_BIN\" ] && [ -x /Applications/cmux.app/Contents/Resources/bin/cmux ]; then ")
+                append("CMUX_BIN=/Applications/cmux.app/Contents/Resources/bin/cmux; fi\n")
+                append("if [ -z \"\$CMUX_BIN\" ] && [ -x \"\$HOME/Applications/cmux.app/Contents/Resources/bin/cmux\" ]; then ")
+                append("CMUX_BIN=\"\$HOME/Applications/cmux.app/Contents/Resources/bin/cmux\"; fi\n")
+                append("[ -n \"\$CMUX_BIN\" ] || exit 127\n")
+                append("\"\$CMUX_BIN\" rename-tab$wsFlag --surface $quotedSurface -- $quotedTitle")
+                if (renameWorkspace && cleanWorkspace != null) {
+                    append(" && \"\$CMUX_BIN\" rename-workspace --workspace ${shellQuote(cleanWorkspace)} -- $quotedTitle")
+                }
+            }
+        }
     }
 }

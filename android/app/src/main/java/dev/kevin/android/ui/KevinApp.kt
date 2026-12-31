@@ -279,6 +279,7 @@ fun KevinApp(
                             onUploadAttachment = { name, bytes -> vm.uploadChatAttachment(name, bytes) },
                             onClearAttachment = { vm.clearPendingAttachment() },
                             onAnswerInteractiveQuestion = { q, opt -> vm.answerInteractiveQuestion(sid, q, opt) },
+                            onSubmitInteractiveWizard = { qs, sels -> vm.submitInteractiveWizardAnswers(sid, qs, sels) },
                             onRequestLoadImage = { ref -> vm.loadChatImage(ref) },
                             onOpenRemoteFile = { path, title, line -> vm.openChatRemoteFile(path, title, line) },
                             onCloseRemoteFile = { vm.closeChatRemoteFile() },

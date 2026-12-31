@@ -37,6 +37,7 @@ import dev.kevin.android.model.InteractiveQuestionOption
 import dev.kevin.android.model.ProjectedTranscriptRow
 import dev.kevin.android.model.PromptChoice
 import dev.kevin.android.model.PromptSnapshot
+import dev.kevin.android.model.QuestionWizardState
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.SwarmSource
 import dev.kevin.android.service.KevinMonitorService
@@ -1181,7 +1182,31 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _customTitles.value + (surfaceId to clean)
         _customTitles.value = updated
         hostStore.setCustomTitles(updated)
-        showToast("Renamed to \"$clean\"")
+
+        val currentAgents = agents.value
+        val targetAgent = currentAgents.firstOrNull { it.surfaceId == surfaceId }
+        val workspaceId = targetAgent?.workspaceId?.trim()?.takeIf { it.isNotEmpty() }
+        val renameWorkspace = workspaceId != null &&
+            currentAgents.count { it.workspaceId == workspaceId } <= 1
+        val syncCmd = CmuxClient.buildMacCmuxRenameCommand(
+            surfaceId = surfaceId,
+            workspaceId = workspaceId,
+            title = clean,
+            renameWorkspace = renameWorkspace,
+        )
+        if (syncCmd == null || !ssh.isConnected) {
+            showToast("Renamed to \"$clean\"")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { ssh.execOneShot(syncCmd, timeoutMs = 8_000L) }.getOrNull()
+            if (res != null && res.exitCode == 0) {
+                runCatching { cmux?.refreshInventory() }
+                showToast("Renamed to \"$clean\" (synced to Mac)")
+            } else {
+                showToast("Renamed locally to \"$clean\"")
+            }
+        }
     }
 
     fun resetAgentTitle(surfaceId: String) {
@@ -2472,6 +2497,27 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                     }
             }
         }
+    }
+
+    fun submitInteractiveWizardAnswers(
+        surfaceId: String,
+        questions: List<InteractiveQuestion>,
+        selections: Map<Int, Set<Int>>,
+    ) {
+        val formatted = QuestionWizardState.formatCombinedAnswers(questions, selections)
+        if (formatted.isBlank()) return
+        val newKeys = buildSet {
+            questions.forEachIndexed { qIdx, question ->
+                val chosen = selections[qIdx].orEmpty()
+                question.options.filter { it.index in chosen }.forEach { opt ->
+                    add(interactiveAnswerKey(surfaceId, question, opt))
+                }
+            }
+        }
+        if (newKeys.isNotEmpty()) {
+            _answeredQuestionKeys.update { it + newKeys }
+        }
+        sendChatMessage(surfaceId, formatted)
     }
 
     fun loadChatImage(imageRef: ChatImageRef) {
