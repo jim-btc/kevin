@@ -766,6 +766,37 @@ class CmuxClient(
         }
     }
 
+    /**
+     * Verifies the live screen fingerprint, presses `Tab` on an `agy` command-approval prompt
+     * to open its inline amend note field (`Yes, and tell Antigravity CLI what to do next`),
+     * pastes [note], and submits `Enter` (inspired by upstream `agy-209-167-perm-run-command-amend`).
+     */
+    suspend fun submitVerifiedAmendNote(
+        surfaceId: String,
+        expectedFingerprint: String,
+        note: String,
+        optionOffset: Int = 0,
+    ): Result<Unit> {
+        return runCatching {
+            val cleanNote = note.trim()
+            if (cleanNote.isEmpty()) error("Enter an amend note before submitting")
+            val freshGrid = readLiveGrid(surfaceId) ?: error("Unable to read live terminal screen")
+            val freshPrompt = PromptParser.parse(freshGrid)
+            if (freshPrompt.fingerprint != expectedFingerprint) {
+                error("Screen changed; refreshed prompt before sending amend note")
+            }
+            repeat(optionOffset.coerceAtLeast(0)) {
+                sendKey(surfaceId, "down")
+                delay(30)
+            }
+            sendKey(surfaceId, "tab")
+            delay(140)
+            sendInput(surfaceId, cleanNote, paste = freshGrid.hasBracketedPaste())
+            delay(60)
+            sendKey(surfaceId, "enter")
+        }
+    }
+
     suspend fun createTerminal(
         workspaceId: String? = null,
         cwd: String? = null,

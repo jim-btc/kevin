@@ -313,6 +313,8 @@ fun ChatScreen(
     onSubmitChoice: (PromptChoice) -> Unit,
     onRefreshPrompt: () -> Unit,
     onDismissPrompt: () -> Unit,
+    onPersistAgyRule: (cwd: String, rulesText: String, approveAfterSave: Boolean) -> Unit = { _, _, _ -> },
+    onAmendCommandPrompt: (note: String) -> Unit = {},
     slashCommands: List<SlashCommandDisplayItem> = emptyList(),
     pendingAttachmentName: String? = null,
     pendingAttachmentRemotePath: String? = null,
@@ -797,6 +799,10 @@ fun ChatScreen(
                     onDismiss = onDismissPrompt,
                     showOpenChatButton = false,
                     useChatTheme = true,
+                    onPersistAgyRule = { rulesText, approve ->
+                        onPersistAgyRule(blockedQueueItem.agent.cwd, rulesText, approve)
+                    },
+                    onAmendCommandPrompt = onAmendCommandPrompt,
                 )
             }
         }

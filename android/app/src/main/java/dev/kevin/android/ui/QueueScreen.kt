@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,17 +24,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,6 +60,7 @@ import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.ActionQueueKind
 import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.ssh.AgyProjectPermissionRule
 import dev.kevin.android.ui.theme.ChatVisualPalette
 import dev.kevin.android.ui.theme.KevinColors
 import dev.kevin.android.viewmodel.DetailSurface
@@ -68,6 +76,8 @@ fun QueueScreen(
     onDismissItem: (ActionQueueItem) -> Unit,
     onMarkAllRead: () -> Unit,
     onSendReply: (surfaceId: String, message: String) -> Unit = { _, _ -> },
+    onPersistAgyRule: (surfaceId: String, cwd: String, rulesText: String, approveAfterSave: Boolean) -> Unit = { _, _, _, _ -> },
+    onAmendCommandPrompt: (surfaceId: String, note: String) -> Unit = { _, _ -> },
 ) {
     var showTriageSheet by remember { mutableStateOf(false) }
 
@@ -186,6 +196,12 @@ fun QueueScreen(
                         onOpenTerminal = { onOpenAgent(item.agent.surfaceId, DetailSurface.TERMINAL) },
                         onRefreshPrompt = { onEnrichPrompt(item.agent.surfaceId) },
                         onDismiss = { onDismissItem(item) },
+                        onPersistAgyRule = { rulesText, approve ->
+                            onPersistAgyRule(item.agent.surfaceId, item.agent.cwd, rulesText, approve)
+                        },
+                        onAmendCommandPrompt = { note ->
+                            onAmendCommandPrompt(item.agent.surfaceId, note)
+                        },
                     )
                 } else {
                     ReviewQueueCard(
@@ -226,8 +242,20 @@ fun NeedsYouInlineCard(
     onDismiss: (() -> Unit)? = null,
     showOpenChatButton: Boolean = true,
     useChatTheme: Boolean = false,
+    onPersistAgyRule: ((rulesText: String, approveAfterSave: Boolean) -> Unit)? = null,
+    onAmendCommandPrompt: ((note: String) -> Unit)? = null,
 ) {
     val prompt = item.prompt
+    var showPersistDialog by remember { mutableStateOf(false) }
+    var showAmendDialog by remember { mutableStateOf(false) }
+    val isAgyCommandApproval = remember(item.agent, prompt) {
+        AgyProjectPermissionRule.isEligibleCommandApproval(item.agent, prompt)
+    }
+    val inferredRules = remember(prompt, isAgyCommandApproval) {
+        if (!isAgyCommandApproval || prompt == null) null
+        else AgyProjectPermissionRule.extractCommandFromPrompt(prompt)
+            ?.let { AgyProjectPermissionRule.inferCommandRules(it) }
+    }
     val cardContainer = if (useChatTheme) ChatVisualPalette.ApprovalCardBackground else KevinColors.SurfaceElevated
     val cardBorder = if (useChatTheme) ChatVisualPalette.ApprovalCardBorder else KevinColors.StatusNeedsYou.copy(alpha = 0.65f)
     val badgeFill = if (useChatTheme) ChatVisualPalette.AmberPillFill else KevinColors.StatusNeedsYou.copy(alpha = 0.16f)
@@ -344,6 +372,64 @@ fun NeedsYouInlineCard(
                             )
                         }
                     }
+                    if (isAgyCommandApproval && (onPersistAgyRule != null || onAmendCommandPrompt != null)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onPersistAgyRule != null && item.agent.cwd.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { showPersistDialog = true },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (useChatTheme) ChatVisualPalette.EmeraldPillBorder else KevinColors.Accent.copy(alpha = 0.5f),
+                                    ),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Security,
+                                        contentDescription = null,
+                                        tint = if (useChatTheme) ChatVisualPalette.EmeraldPillInk else KevinColors.Accent,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "Persist to project…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (useChatTheme) ChatVisualPalette.EmeraldPillInk else KevinColors.Accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (onAmendCommandPrompt != null) {
+                                OutlinedButton(
+                                    onClick = { showAmendDialog = true },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 5.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (useChatTheme) ChatVisualPalette.ApprovalSecondaryBorder else KevinColors.Border,
+                                    ),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Edit,
+                                        contentDescription = null,
+                                        tint = KevinColors.TextPrimary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(
+                                        text = "Amend",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KevinColors.TextPrimary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } else if (!prompt.requiresTerminalReason.isNullOrBlank()) {
                     Text(
                         text = prompt.requiresTerminalReason,
@@ -385,6 +471,205 @@ fun NeedsYouInlineCard(
             }
         }
     }
+
+    if (showPersistDialog && onPersistAgyRule != null) {
+        AgyPersistRuleDialog(
+            projectCwd = item.agent.cwd,
+            inference = inferredRules,
+            onSave = { rulesText, approveAfterSave ->
+                showPersistDialog = false
+                onPersistAgyRule(rulesText, approveAfterSave)
+            },
+            onDismiss = { showPersistDialog = false },
+        )
+    }
+
+    if (showAmendDialog && onAmendCommandPrompt != null) {
+        CommandAmendNoteDialog(
+            agentName = item.agent.displayName,
+            onSubmit = { note ->
+                showAmendDialog = false
+                onAmendCommandPrompt(note)
+            },
+            onDismiss = { showAmendDialog = false },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AgyPersistRuleDialog(
+    projectCwd: String,
+    inference: AgyProjectPermissionRule.Inference?,
+    onSave: (rulesText: String, approveAfterSave: Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val suggestions = inference?.allSuggestions.orEmpty()
+    var ruleText by remember(inference) {
+        mutableStateOf(inference?.primary?.displayRuleText.orEmpty())
+    }
+    val validRules = remember(ruleText) { AgyProjectPermissionRule.normalizeEditedRules(ruleText) }
+    val folderLabel = remember(projectCwd) { projectCwd.trimEnd('/').substringAfterLast('/').ifBlank { projectCwd } }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = KevinColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Persist to $folderLabel",
+                style = MaterialTheme.typography.titleMedium,
+                color = KevinColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Saves an allow rule to ~/.gemini/config/projects/ so recurring commands stop prompting.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = KevinColors.TextSecondary,
+                )
+                if (suggestions.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        suggestions.forEach { suggestion ->
+                            FilterChip(
+                                selected = ruleText.trim() == suggestion.displayRuleText,
+                                onClick = { ruleText = suggestion.displayRuleText },
+                                label = {
+                                    Text(
+                                        text = suggestion.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = ruleText,
+                    onValueChange = { ruleText = it },
+                    label = { Text("Permission rule (one per line)") },
+                    placeholder = { Text("command(make test)") },
+                    minLines = 2,
+                    maxLines = 4,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (ruleText.isNotBlank() && validRules.isEmpty()) {
+                    Text(
+                        text = "Truncated rules containing … or ⋯ cannot be saved. Edit to a clean command prefix.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = KevinColors.StatusError,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(
+                    enabled = validRules.isNotEmpty(),
+                    onClick = { onSave(ruleText, false) },
+                ) {
+                    Text("Save Only")
+                }
+                Button(
+                    enabled = validRules.isNotEmpty(),
+                    onClick = { onSave(ruleText, true) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ChatVisualPalette.Emerald,
+                        contentColor = ChatVisualPalette.EmeraldOnAccent,
+                    ),
+                ) {
+                    Text("Save & Approve")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CommandAmendNoteDialog(
+    agentName: String,
+    onSubmit: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var note by remember { mutableStateOf("") }
+    val quickNotes = remember {
+        listOf(
+            "Run with --dry-run first",
+            "Show diff before applying",
+            "Skip slow tests for now",
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = KevinColors.SurfaceElevated,
+        title = {
+            Text(
+                text = "Amend & Approve",
+                style = MaterialTheme.typography.titleMedium,
+                color = KevinColors.TextPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Approves this command in $agentName and attaches your instruction via Tab.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = KevinColors.TextSecondary,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    quickNotes.forEach { preset ->
+                        FilterChip(
+                            selected = note == preset,
+                            onClick = { note = preset },
+                            label = { Text(preset, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("Instruction for agent") },
+                    placeholder = { Text("e.g. Run with --dry-run first") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = note.trim().isNotEmpty(),
+                onClick = { onSubmit(note.trim()) },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ChatVisualPalette.Emerald,
+                    contentColor = ChatVisualPalette.EmeraldOnAccent,
+                ),
+            ) {
+                Text("Approve with Note")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

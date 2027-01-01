@@ -41,6 +41,7 @@ import dev.kevin.android.model.QuestionWizardState
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.SwarmSource
 import dev.kevin.android.service.KevinMonitorService
+import dev.kevin.android.ssh.AgyProjectPermissionRule
 import dev.kevin.android.ssh.AgyProjectWrapperInstaller
 import dev.kevin.android.ssh.CmuxClient
 import dev.kevin.android.ssh.CmuxConnectionStatus
@@ -1848,6 +1849,72 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 showToast(err.message ?: "Prompt changed — refreshed")
+                enrichPrompt(surfaceId)
+            }
+        }
+    }
+
+    fun persistAgyProjectRules(
+        surfaceId: String,
+        cwd: String,
+        rulesText: String,
+        approveAfterSave: Boolean = true,
+    ) {
+        val rules = AgyProjectPermissionRule.normalizeEditedRules(rulesText)
+        if (rules.isEmpty()) {
+            showToast("Enter at least one valid rule (truncated lines with … or ⋯ are skipped)")
+            return
+        }
+        val script = AgyProjectPermissionRule.buildSaveProjectRulesScript(cwd, rules)
+        if (script == null) {
+            showToast("Could not determine project folder for this agent")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { ssh.execOneShot(script, timeoutMs = 10_000L) }.getOrNull()
+            val parsed = if (res != null && res.exitCode == 0) {
+                AgyProjectPermissionRule.parseSaveResult(res.stdout)
+            } else {
+                null
+            }
+            if (parsed == null) {
+                val detail = res?.stderr?.trim()?.takeIf { it.isNotEmpty() } ?: "Failed to save project rule"
+                showToast(detail)
+                return@launch
+            }
+            val (projectName, addedCount) = parsed
+            val summary = if (addedCount > 0) {
+                "Saved $addedCount rule${if (addedCount == 1) "" else "s"} to $projectName"
+            } else {
+                "Rule already in $projectName"
+            }
+            showToast(summary)
+            maybePromptAgyProjectWrapper()
+            if (approveAfterSave) {
+                val snap = _promptsBySurface.value[surfaceId]
+                val yesChoice = snap?.choices?.firstOrNull { it.key == "1" } ?: snap?.choices?.firstOrNull()
+                if (yesChoice != null) {
+                    submitPromptChoice(surfaceId, yesChoice)
+                }
+            }
+        }
+    }
+
+    fun amendCommandPrompt(surfaceId: String, note: String) {
+        val clean = note.trim()
+        if (clean.isEmpty()) return
+        val snapshot = _promptsBySurface.value[surfaceId] ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = cmux?.submitVerifiedAmendNote(surfaceId, snapshot.fingerprint, clean)
+                ?: Result.failure(IllegalStateException("cmux not connected"))
+            res.onSuccess {
+                promptEpochCounter.incrementAndGet()
+                inFlightEnrichJobs.remove(surfaceId)?.cancel()
+                showToast("Approved with amend note")
+                _promptsBySurface.update { it - surfaceId }
+                cmux?.refreshInventory()
+            }.onFailure { err ->
+                showToast(err.message ?: "Prompt changed; refreshed")
                 enrichPrompt(surfaceId)
             }
         }

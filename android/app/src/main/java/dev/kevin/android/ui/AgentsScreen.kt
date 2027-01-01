@@ -125,6 +125,8 @@ fun AgentsScreen(
     onOpenSwarm: (String) -> Unit = {},
     acknowledgedErrorHostIds: Set<String> = emptySet(),
     onAcknowledgeHostError: (String) -> Unit = {},
+    onPersistAgyRule: (surfaceId: String, cwd: String, rulesText: String, approveAfterSave: Boolean) -> Unit = { _, _, _, _ -> },
+    onAmendCommandPrompt: (surfaceId: String, note: String) -> Unit = { _, _ -> },
 ) {
     val needsYou = queue.filter { it.kind == ActionQueueKind.BLOCKED }
     var showQuotaDetails by remember { mutableStateOf(false) }
@@ -571,6 +573,12 @@ fun AgentsScreen(
                     onOpenChat = { onOpenAgent(item.agent.surfaceId, DetailSurface.CHAT) },
                     onOpenTerminal = { onOpenAgent(item.agent.surfaceId, DetailSurface.TERMINAL) },
                     onDismiss = { onDismissBlocked(item.agent.surfaceId) },
+                    onPersistAgyRule = { rulesText, approve ->
+                        onPersistAgyRule(item.agent.surfaceId, item.agent.cwd, rulesText, approve)
+                    },
+                    onAmendCommandPrompt = { note ->
+                        onAmendCommandPrompt(item.agent.surfaceId, note)
+                    },
                 )
             }
         }

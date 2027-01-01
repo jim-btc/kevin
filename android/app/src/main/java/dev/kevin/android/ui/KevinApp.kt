@@ -261,6 +261,10 @@ fun KevinApp(
                             onSubmitChoice = { vm.submitPromptChoice(sid, it) },
                             onRefreshPrompt = { vm.enrichPrompt(sid) },
                             onDismissPrompt = { vm.dismissBlockedAgent(sid) },
+                            onPersistAgyRule = { cwd, rulesText, approve ->
+                                vm.persistAgyProjectRules(sid, cwd, rulesText, approve)
+                            },
+                            onAmendCommandPrompt = { note -> vm.amendCommandPrompt(sid, note) },
                             slashCommands = slashCommands,
                             pendingAttachmentName = pendingAttachmentName,
                             pendingAttachmentRemotePath = pendingAttachmentRemotePath,
@@ -483,6 +487,10 @@ fun KevinApp(
                         },
                         acknowledgedErrorHostIds = acknowledgedErrorHostIds,
                         onAcknowledgeHostError = { vm.acknowledgeHostError(it) },
+                        onPersistAgyRule = { sid, cwd, rulesText, approve ->
+                            vm.persistAgyProjectRules(sid, cwd, rulesText, approve)
+                        },
+                        onAmendCommandPrompt = { sid, note -> vm.amendCommandPrompt(sid, note) },
                     )
 
                     MainTab.QUEUE -> QueueScreen(
@@ -495,6 +503,10 @@ fun KevinApp(
                         onDismissItem = { vm.dismissQueueItem(it) },
                         onMarkAllRead = { vm.markAllRead() },
                         onSendReply = { sid, msg -> vm.sendChatMessage(sid, msg) },
+                        onPersistAgyRule = { sid, cwd, rulesText, approve ->
+                            vm.persistAgyProjectRules(sid, cwd, rulesText, approve)
+                        },
+                        onAmendCommandPrompt = { sid, note -> vm.amendCommandPrompt(sid, note) },
                     )
 
                     MainTab.SWARMS -> SwarmsScreen(
