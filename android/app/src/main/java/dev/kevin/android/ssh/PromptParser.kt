@@ -17,8 +17,21 @@ object PromptParser {
     private val SCROLL_MORE_INDICATOR = Regex("""^\s*([↑↓])\s*(\d+)\s+more\b\s*$""")
     private val TRAILING_SCROLL_MORE = Regex("""\s+[↑↓]\s*\d+\s+more\b.*$""")
     private val AGY_ATTACHED_MEDIA = Regex("""^[▸▾]\s*(?:📎\s*)?(\d+)\s+media attached\b""")
+    private val AGY_HIDDEN_LINES = Regex("""^⋯\s*\(\d+\s+lines?\s+hidden\)$""")
+    private val AGY_OVERLAY_HINT_ITEMS = setOf(
+        "↑/↓ navigate",
+        "enter select",
+        "enter submit",
+        "esc close",
+        "esc go back",
+    )
+    private val AGY_WORKING_HINTS = setOf(
+        "esc to cancel",
+        "Press up to edit queued messages",
+        "press ↑ to edit queued messages",
+    )
     private val YES_NO_INLINE = Regex("""\[(Y/n|y/N|yes/no)]""", RegexOption.IGNORE_CASE)
-    private val BASH_HEADER = Regex("""(?i)(bash|run command|execute|shell|terminal command)""")
+    private val BASH_HEADER = Regex("""(?i)(bash|run command|run this command\?|execute|shell|terminal command)""")
     private val FILE_HEADER = Regex("""(?i)(edit file|write file|create file|patch|update file)""")
     private val NETWORK_SANDBOX_HEADER = Regex("""(?i)(^network request outside of sandbox\b|^fetch\b)""")
     private val ASK_HEADER = Regex("""^Ask\s*[·•:\-]\s*(.+)$""")
@@ -117,8 +130,17 @@ object PromptParser {
         if (choices.isNotEmpty()) {
             val contextLines = tail.subList(0, firstChoiceIdx)
                 .dropLastWhile { it.isBlank() || SCROLL_MORE_INDICATOR.matches(stripQuoteAndBoxBars(it)) }
-            val detailSlice = contextLines.takeLast(12)
-                .filterNot { SCROLL_MORE_INDICATOR.matches(stripQuoteAndBoxBars(it)) }
+            val hasCommandApprovalContext = contextLines.takeLast(18).any {
+                val cleaned = stripQuoteAndBoxBars(it)
+                cleaned.equals("Run this command?", ignoreCase = true) ||
+                    isAgyHiddenLinesNotice(cleaned)
+            }
+            val contextLimit = if (hasCommandApprovalContext) 18 else 12
+            val detailSlice = contextLines.takeLast(contextLimit)
+                .filterNot {
+                    val cleaned = stripQuoteAndBoxBars(it)
+                    SCROLL_MORE_INDICATOR.matches(cleaned) || isAgyOverlayHint(cleaned)
+                }
             val isFileAccess = detailSlice.any { FILE_ACCESS_HEADER.containsMatchIn(stripQuoteAndBoxBars(it)) }
             val isAskDialog = detailSlice.any { ASK_HEADER.matches(stripQuoteAndBoxBars(it)) }
             val title = detectTitle(detailSlice)
@@ -139,6 +161,8 @@ object PromptParser {
                 val cleaned = stripQuoteAndBoxBars(it)
                 BASH_HEADER.containsMatchIn(cleaned) ||
                     NETWORK_SANDBOX_HEADER.containsMatchIn(cleaned) ||
+                    isAgyHiddenLinesNotice(cleaned) ||
+                    cleaned.equals("This command will run outside the sandbox.", ignoreCase = true) ||
                     cleaned.startsWith("Host:", ignoreCase = true) ||
                     cleaned.startsWith("URL:", ignoreCase = true) ||
                     cleaned.startsWith("$") ||
@@ -197,7 +221,11 @@ object PromptParser {
         val hasIdleInputLine = recentTail.any { IDLE_INPUT_LINE.matches(it) }
         val hasStatusOrRule = recentTail.any { IDLE_STATUS_FOOTER.containsMatchIn(it) } ||
             recentTail.count { isRuleLine(it) } >= 2
-        val isIdle = hasIdleInputLine && hasStatusOrRule
+        val hasOverlayOrWorkingHint = recentTail.any {
+            val cleaned = stripQuoteAndBoxBars(it)
+            isAgyOverlayHint(cleaned) || isAgyWorkingHint(cleaned)
+        }
+        val isIdle = hasIdleInputLine && hasStatusOrRule && !hasOverlayOrWorkingHint
 
         // Fallback excerpt
         val excerpt = tail.takeLast(10).joinToString("\n").trim()
@@ -458,6 +486,65 @@ object PromptParser {
             }
             else -> cleanedLines.firstOrNull { it.isNotBlank() }?.trim()?.take(72) ?: "Permission Request"
         }
+    }
+
+    /**
+     * Rejects horizontal (`…`) and midline (`⋯`, used by agy 1.6.7's `⋯ (N lines hidden)`)
+     * truncation marks (ported from upstream `STRML/kevin` commit `25c2674`).
+     */
+    fun containsTruncationMark(text: String): Boolean =
+        text.contains('…') || text.contains('⋯')
+
+    /**
+     * Returns true for agy 1.6.7's truncated command notice `⋯ (N lines hidden)`
+     * (ported from upstream `STRML/kevin` commit `f65f9b0`).
+     */
+    fun isAgyHiddenLinesNotice(line: String): Boolean =
+        AGY_HIDDEN_LINES.matches(line.trim())
+
+    private fun hintItems(line: String): List<String> =
+        line.trim().split(" · ").map { it.trim() }.filter { it.isNotEmpty() }
+
+    /**
+     * Matches Antigravity CLI dialog hint rows across both pre-1.6.7 Title Case (`↑/↓ Navigate`)
+     * and agy 1.6.7 lowercase (`↑/↓ navigate · enter select`, `enter submit`) as whole ` · `-separated
+     * items so lowercase prose is never matched falsely (ported from upstream `c5564a9` / `3e144c3`).
+     */
+    fun isAgyDialogHint(line: String): Boolean {
+        val text = line.trim()
+        if (text.isEmpty()) return false
+        if (text.contains("↑/↓ Navigate") || text.startsWith("enter Submit") || text.startsWith("f full diff")) {
+            return true
+        }
+        val items = hintItems(text)
+        return "↑/↓ navigate" in items || items.firstOrNull() == "enter submit"
+    }
+
+    /**
+     * Matches agy 1.6.7 overlay/dialog footer hints (`↑/↓ navigate`, `enter select`, `enter submit`,
+     * `esc close`, `esc go back`) as whole ` · `-separated items (ported from upstream `25c2674`).
+     */
+    fun isAgyOverlayHint(line: String): Boolean {
+        val text = line.trim()
+        if (text.isEmpty()) return false
+        if (isAgyDialogHint(text)) return true
+        if (text.contains("enter Submit") || text.contains("esc Close") || text.contains("esc Go Back")) {
+            return true
+        }
+        val firstItem = hintItems(text).firstOrNull() ?: return false
+        return firstItem in AGY_OVERLAY_HINT_ITEMS
+    }
+
+    /**
+     * Matches Antigravity CLI working/queued footer hints (`esc to cancel`, `Press up to edit queued messages`,
+     * and agy 1.6.7's lowercase `press ↑ to edit queued messages`) as whole ` · `-separated items
+     * (ported from upstream `3e144c3`).
+     */
+    fun isAgyWorkingHint(line: String): Boolean {
+        val text = line.trim()
+        if (text.isEmpty()) return false
+        val items = hintItems(text)
+        return items.any { it in AGY_WORKING_HINTS }
     }
 
     /**

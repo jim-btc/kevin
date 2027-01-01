@@ -3992,7 +3992,11 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
             if (firstLine.isNotEmpty()) parts.add(firstLine)
             for (i in (promptIdx + 1) until nonBlank.size) {
                 val line = nonBlank[i].trim()
-                if (isComposerBottomRule(line) || STATUS_FOOTER_REGEX.containsMatchIn(line)) break
+                if (isComposerBottomRule(line) ||
+                    STATUS_FOOTER_REGEX.containsMatchIn(line) ||
+                    PromptParser.isAgyWorkingHint(line) ||
+                    PromptParser.isAgyOverlayHint(line)
+                ) break
                 if (PROMPT_LINE_REGEX.containsMatchIn(line)) break
                 val stripped = line.trimStart('│', '┃', '|').trimEnd('│', '┃', '|').trim()
                 if (stripped.isNotEmpty()) parts.add(stripped)
