@@ -27,6 +27,7 @@ import dev.kevin.android.model.AgentStatus
 import dev.kevin.android.model.AgentSummary
 import dev.kevin.android.model.AuthType
 import dev.kevin.android.model.ChatImageRef
+import dev.kevin.android.model.ChatPathResolver
 import dev.kevin.android.model.ChoiceStyle
 import dev.kevin.android.model.CmuxGrid
 import dev.kevin.android.model.ConnectionState
@@ -2612,16 +2613,21 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                         ?.takeIf { it.isNotEmpty() }
                 }
 
-                // 2. Fallback to safe SSH base64 read for local file paths (capped at 12 MB)
+                // 2. Fallback to safe SSH base64 read for local file paths (capped at 12 MB),
+                // resolving slash-alternation shorthands like Dark-SRX-0/1.jpg (upstream 7664cd2).
                 val localPath = imageRef.localPath?.trim()?.takeIf { it.isNotEmpty() }
                 if (base64 == null && localPath != null && ssh.isConnected) {
-                    val quoted = SshSessionManager.shellQuote(localPath)
+                    val candidates = ChatPathResolver.candidatePaths(localPath)
+                    val quotedList = candidates.joinToString(" ") { SshSessionManager.shellQuote(it) }
                     val cmd = """
-                        P=$quoted
-                        [ -f "${'$'}P" ] || exit 1
-                        SZ=${'$'}(wc -c < "${'$'}P" | tr -d ' ')
+                        FOUND=""
+                        for C in $quotedList; do
+                          if [ -f "${'$'}C" ]; then FOUND="${'$'}C"; break; fi
+                        done
+                        [ -n "${'$'}FOUND" ] || exit 1
+                        SZ=${'$'}(wc -c < "${'$'}FOUND" | tr -d ' ')
                         [ "${'$'}SZ" -gt 0 ] && [ "${'$'}SZ" -le 12582912 ] || exit 2
-                        base64 < "${'$'}P" | tr -d '\n'
+                        base64 < "${'$'}FOUND" | tr -d '\n'
                     """.trimIndent()
                     val res = runCatching { ssh.execOneShot(cmd, timeoutMs = 20_000) }.getOrNull()
                     if (res != null && res.exitCode == 0) {
@@ -2660,10 +2666,14 @@ class KevinViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 return@launch
             }
-            val quoted = SshSessionManager.shellQuote(cleanPath)
+            val candidates = ChatPathResolver.candidatePaths(cleanPath)
+            val quotedList = candidates.joinToString(" ") { SshSessionManager.shellQuote(it) }
             val cmd = """
-                P=$quoted
-                [ -f "${'$'}P" ] || { printf 'MISSING\n' >&2; exit 1; }
+                P=""
+                for C in $quotedList; do
+                  if [ -f "${'$'}C" ]; then P="${'$'}C"; break; fi
+                done
+                [ -n "${'$'}P" ] || { printf 'MISSING\n' >&2; exit 1; }
                 SZ=${'$'}(wc -c < "${'$'}P" | tr -d ' ')
                 [ "${'$'}SZ" -le 524288 ] || { printf 'TOO_LARGE:%s\n' "${'$'}SZ" >&2; exit 2; }
                 cat "${'$'}P"

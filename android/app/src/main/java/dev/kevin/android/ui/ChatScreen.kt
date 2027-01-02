@@ -68,8 +68,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -122,12 +125,17 @@ import java.io.File
 import dev.kevin.android.model.ActionQueueItem
 import dev.kevin.android.model.AgentItem
 import dev.kevin.android.model.AgentStatus
+import dev.kevin.android.model.ChatFindEngine
 import dev.kevin.android.model.ChatImageRef
 import dev.kevin.android.model.ChatRowFilter
 import dev.kevin.android.model.ChatTimelineItem
+import dev.kevin.android.model.ComposerAutocompleteEngine
+import dev.kevin.android.model.ComposerSuggestion
+import dev.kevin.android.model.ComposerSuggestionKind
 import dev.kevin.android.model.InteractiveQuestion
 import dev.kevin.android.model.InteractiveQuestionOption
 import dev.kevin.android.model.PromptChoice
+import dev.kevin.android.model.SnippetCandidate
 import dev.kevin.android.model.SwarmRoomSnapshot
 import dev.kevin.android.model.ToolActivityEntry
 import dev.kevin.android.ui.theme.ChatVisualPalette
@@ -150,6 +158,8 @@ fun AgentDetailTopBar(
     onBack: () -> Unit,
     onSwitchSurface: (DetailSurface) -> Unit,
     onJumpNext: () -> Unit,
+    isSearchOpen: Boolean = false,
+    onToggleSearch: (() -> Unit)? = null,
 ) {
     Surface(
         color = KevinColors.Surface,
@@ -220,6 +230,17 @@ fun AgentDetailTopBar(
                 }
             } else {
                 Spacer(Modifier.weight(1f))
+            }
+
+            if (onToggleSearch != null) {
+                IconButton(onClick = onToggleSearch, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search chat",
+                        tint = if (isSearchOpen) ChatVisualPalette.Emerald else KevinColors.TextSecondary,
+                        modifier = Modifier.size(19.dp),
+                    )
+                }
             }
 
             if (queueCount > 0) {
@@ -366,6 +387,35 @@ fun ChatScreen(
     var galleryState by remember { mutableStateOf<Pair<List<ChatImageRef>, Int>?>(null) }
     var showSnippetsSheet by remember { mutableStateOf(false) }
     var showComposerMenu by remember { mutableStateOf(false) }
+    var showChatSearch by remember(chatState.surfaceId) { mutableStateOf(false) }
+    var searchQuery by remember(chatState.surfaceId) { mutableStateOf("") }
+    var activeSearchMatchPos by remember(chatState.surfaceId, searchQuery) { mutableIntStateOf(0) }
+    val searchMatchIndices = remember(timelineItems, searchQuery, showChatSearch) {
+        if (!showChatSearch || searchQuery.isBlank()) emptyList()
+        else ChatFindEngine.findMatchingIndices(timelineItems, searchQuery)
+    }
+    val focusedMatchTimelineIndex = if (searchMatchIndices.isNotEmpty()) {
+        searchMatchIndices[activeSearchMatchPos.coerceIn(0, searchMatchIndices.lastIndex)]
+    } else {
+        -1
+    }
+    val activeAtMention = remember(draft) { ComposerAutocompleteEngine.extractAtQuery(draft) }
+    val mentionablePaths = remember(timelineItems) {
+        ComposerAutocompleteEngine.extractMentionablePaths(timelineItems)
+    }
+    val snippetCandidates = remember(snippets) {
+        snippets.map { SnippetCandidate(it.id, it.title, it.body, it.category) }
+    }
+    val atSuggestions = remember(activeAtMention, mentionablePaths, snippetCandidates) {
+        if (activeAtMention == null) emptyList()
+        else ComposerAutocompleteEngine.suggest(activeAtMention.second, mentionablePaths, snippetCandidates)
+    }
+    LaunchedEffect(focusedMatchTimelineIndex) {
+        if (focusedMatchTimelineIndex >= 0) {
+            val lazyIdx = (if (chatState.hasMoreOlder) 1 else 0) + focusedMatchTimelineIndex
+            listState.animateScrollToItem(lazyIdx)
+        }
+    }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture(),
@@ -522,7 +572,38 @@ fun ChatScreen(
             onBack = onBack,
             onSwitchSurface = onSwitchSurface,
             onJumpNext = onJumpNext,
+            isSearchOpen = showChatSearch,
+            onToggleSearch = {
+                showChatSearch = !showChatSearch
+                if (!showChatSearch) searchQuery = ""
+            },
         )
+
+        if (showChatSearch) {
+            ChatFindBar(
+                query = searchQuery,
+                onQueryChange = {
+                    searchQuery = it
+                    activeSearchMatchPos = 0
+                },
+                matchCount = searchMatchIndices.size,
+                activeMatchIndex = activeSearchMatchPos,
+                onPrev = {
+                    if (searchMatchIndices.isNotEmpty()) {
+                        activeSearchMatchPos = (activeSearchMatchPos - 1 + searchMatchIndices.size) % searchMatchIndices.size
+                    }
+                },
+                onNext = {
+                    if (searchMatchIndices.isNotEmpty()) {
+                        activeSearchMatchPos = (activeSearchMatchPos + 1) % searchMatchIndices.size
+                    }
+                },
+                onClose = {
+                    showChatSearch = false
+                    searchQuery = ""
+                },
+            )
+        }
 
         if (activeSwarm != null) {
             ChatSwarmLiveBar(
@@ -589,37 +670,49 @@ fun ChatScreen(
                                 }
                             }
 
-                            items(timelineItems, key = { it.stableKey }) { item ->
-                                when (item) {
-                                    is ChatTimelineItem.UserMessage -> UserPromptRow(
-                                        item = item,
-                                        chatImageBase64 = chatImageBase64,
-                                        loadingChatImages = loadingChatImages,
-                                        onRequestLoadImage = onRequestLoadImage,
-                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
-                                    )
-                                    is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
-                                        item = item,
-                                        surfaceId = chatState.surfaceId,
-                                        isLatestInteractive = item.stableKey == latestInteractiveKey,
-                                        answeredQuestionKeys = answeredQuestionKeys,
-                                        chatImageBase64 = chatImageBase64,
-                                        loadingChatImages = loadingChatImages,
-                                        onAnswerQuestion = onAnswerInteractiveQuestion,
-                                        onSubmitWizard = onSubmitInteractiveWizard,
-                                        onRequestLoadImage = onRequestLoadImage,
-                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
-                                        onOpenRemoteFile = onOpenRemoteFile,
-                                    )
-                                    is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
-                                        group = item,
-                                        chatImageBase64 = chatImageBase64,
-                                        loadingChatImages = loadingChatImages,
-                                        onRequestLoadImage = onRequestLoadImage,
-                                        onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
-                                    )
-                                    is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
-                                    is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
+                            items(timelineItems.size, key = { timelineItems[it].stableKey }) { timelineIdx ->
+                                val item = timelineItems[timelineIdx]
+                                val isSearchMatch = timelineIdx == focusedMatchTimelineIndex
+                                Box(
+                                    modifier = if (isSearchMatch) {
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .background(ChatVisualPalette.EmeraldPillFill.copy(alpha = 0.35f))
+                                    } else {
+                                        Modifier.fillMaxWidth()
+                                    },
+                                ) {
+                                    when (item) {
+                                        is ChatTimelineItem.UserMessage -> UserPromptRow(
+                                            item = item,
+                                            chatImageBase64 = chatImageBase64,
+                                            loadingChatImages = loadingChatImages,
+                                            onRequestLoadImage = onRequestLoadImage,
+                                            onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
+                                        )
+                                        is ChatTimelineItem.AssistantMessage -> AssistantOutputRow(
+                                            item = item,
+                                            surfaceId = chatState.surfaceId,
+                                            isLatestInteractive = item.stableKey == latestInteractiveKey,
+                                            answeredQuestionKeys = answeredQuestionKeys,
+                                            chatImageBase64 = chatImageBase64,
+                                            loadingChatImages = loadingChatImages,
+                                            onAnswerQuestion = onAnswerInteractiveQuestion,
+                                            onSubmitWizard = onSubmitInteractiveWizard,
+                                            onRequestLoadImage = onRequestLoadImage,
+                                            onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
+                                            onOpenRemoteFile = onOpenRemoteFile,
+                                        )
+                                        is ChatTimelineItem.ToolGroup -> CollapsibleToolGroupRow(
+                                            group = item,
+                                            chatImageBase64 = chatImageBase64,
+                                            loadingChatImages = loadingChatImages,
+                                            onRequestLoadImage = onRequestLoadImage,
+                                            onOpenGallery = { imgs, idx -> galleryState = imgs to idx },
+                                        )
+                                        is ChatTimelineItem.ErrorMessage -> ErrorOutputRow(item = item)
+                                        is ChatTimelineItem.ContextCompacted -> ContextCompactedRow(item = item)
+                                    }
                                 }
                             }
 
@@ -812,6 +905,17 @@ fun ChatScreen(
                 query = draft,
                 commands = slashCommands,
                 onSelect = { cmd -> draft = "$cmd " },
+            )
+        } else if (activeAtMention != null && atSuggestions.isNotEmpty()) {
+            AtAutocompletePopup(
+                suggestions = atSuggestions,
+                onSelect = { suggestion ->
+                    draft = ComposerAutocompleteEngine.applySuggestion(
+                        draft = draft,
+                        atIndex = activeAtMention.first,
+                        insertion = suggestion.insertion,
+                    )
+                },
             )
         }
 
@@ -1094,6 +1198,173 @@ fun ChatScreen(
             onDeleteSnippet = onDeleteSnippet,
             onDismiss = { showSnippetsSheet = false },
         )
+    }
+}
+
+@Composable
+private fun ChatFindBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    matchCount: Int,
+    activeMatchIndex: Int,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Surface(
+        color = ChatVisualPalette.SurfaceElevated,
+        border = BorderStroke(1.dp, ChatVisualPalette.DividerLine),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = {
+                    Text(
+                        text = "Find in chat…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ChatVisualPalette.ComposerPlaceholder,
+                    )
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = ChatVisualPalette.TextPrimary),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ChatVisualPalette.Emerald,
+                    unfocusedBorderColor = ChatVisualPalette.ComposerPillBorder,
+                    focusedContainerColor = ChatVisualPalette.ComposerPillFill,
+                    unfocusedContainerColor = ChatVisualPalette.ComposerPillFill,
+                    focusedTextColor = ChatVisualPalette.TextPrimary,
+                    unfocusedTextColor = ChatVisualPalette.TextPrimary,
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = when {
+                    query.isBlank() -> ""
+                    matchCount == 0 -> "0/0"
+                    else -> "${activeMatchIndex + 1}/$matchCount"
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = if (matchCount > 0) ChatVisualPalette.EmeraldPillInk else ChatVisualPalette.MutedInk,
+            )
+            IconButton(
+                enabled = matchCount > 0,
+                onClick = onPrev,
+                modifier = Modifier.size(30.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowUp,
+                    contentDescription = "Previous match",
+                    tint = if (matchCount > 0) ChatVisualPalette.TextPrimary else ChatVisualPalette.DimInk,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                enabled = matchCount > 0,
+                onClick = onNext,
+                modifier = Modifier.size(30.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = "Next match",
+                    tint = if (matchCount > 0) ChatVisualPalette.TextPrimary else ChatVisualPalette.DimInk,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(30.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close search",
+                    tint = ChatVisualPalette.MutedInk,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AtAutocompletePopup(
+    suggestions: List<ComposerSuggestion>,
+    onSelect: (ComposerSuggestion) -> Unit,
+) {
+    Surface(
+        color = ChatVisualPalette.SurfaceElevated,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, ChatVisualPalette.DividerLine),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .heightIn(max = 210.dp),
+    ) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+            suggestions.forEachIndexed { idx, suggestion ->
+                if (idx > 0) {
+                    HorizontalDivider(color = ChatVisualPalette.DividerLine.copy(alpha = 0.5f))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(suggestion) }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (suggestion.kind == ComposerSuggestionKind.FILE) {
+                            Icons.Rounded.Description
+                        } else {
+                            Icons.Rounded.BookmarkBorder
+                        },
+                        contentDescription = null,
+                        tint = if (suggestion.kind == ComposerSuggestionKind.FILE) {
+                            ChatVisualPalette.Emerald
+                        } else {
+                            ChatVisualPalette.AmberInk
+                        },
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = suggestion.title,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = ChatVisualPalette.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = suggestion.subtitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ChatVisualPalette.MutedInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Surface(
+                        color = ChatVisualPalette.ToolSurface,
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        Text(
+                            text = if (suggestion.kind == ComposerSuggestionKind.FILE) "FILE" else "SNIPPET",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                            color = ChatVisualPalette.MutedInk,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

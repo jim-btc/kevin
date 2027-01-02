@@ -22,6 +22,8 @@ _REAL_SUBPROCESS_RUN = subprocess.run
 
 TIMING = {
     "poll": 1.0 / 15,
+    # Never slower, however quiet the Host: a title's spinner, the Helper's statuses and output all
+    # show an agent working only to a listing that falls inside its turn, and cmux need not announce one.
     "list": 1.0,
     "renew": 1.0,
     "heartbeat": 5.0,
@@ -34,7 +36,8 @@ TIMING = {
     "environments": 5.0,
     # How long a launch file, which holds a terminal's environment, waits for that terminal's shell.
     "launch": 120.0,
-    # How often the Helper's summaries are looked at, and how often a change to them alone is sent.
+    # How often the Helper's summaries are looked at, and how often a change to them or to titles
+    # alone is sent.
     "summaries": 1.0,
     "summary_gap": 2.0,
     # How long to wait before asking cmux for its boot again, and how long it has to answer.
@@ -67,6 +70,10 @@ DEFAULT_STATE = "~/.cache/kevin-cmux"
 COMMAND_LIMIT = 4 * 1024 * 1024
 # Past this much unread output no further command is taken, so replies are never dropped.
 OUTPUT_LIMIT = 512 * 1024
+# How often the loop may press one size on cmux, by nudging it or by setting the pane's policy
+# again, before the pane has held that size for CONVERGED_FOR seconds.
+RECOVERY_BUDGET = 16
+CONVERGED_FOR = 30.0
 # The most one command scrolls. A unit moves a pane's own view three rows, the Mac's view with
 # it, or sends a program that reads the mouse three wheel events.
 SCROLL_LIMIT = 10
@@ -1078,11 +1085,15 @@ AGENT_OUTPUT_PROGRAMS = frozenset({
 })
 
 
+def agent_program(terminal):
+    source = terminal.get("agent_source")
+    return source.lower() if isinstance(source, str) and source else os.path.basename(
+        terminal.get("foreground_executable") or "").lower()
+
+
 def pane_output_at(terminal, born):
     """A macOS PTY slave's mtime is its last output. Reading its input changes atime."""
-    source = terminal.get("agent_source")
-    program = source.lower() if isinstance(source, str) and source else os.path.basename(
-        terminal.get("foreground_executable") or "").lower()
+    program = agent_program(terminal)
     tty = terminal.get("tty")
     if (program not in AGENT_OUTPUT_PROGRAMS or not terminal["is_ready"]
             or not born or not tty or not re.fullmatch(r"ttys[0-9]+", tty)):
@@ -1106,14 +1117,15 @@ def summarized(inventory):
         if "summary" in terminal}
 
 
-WORKSPACE_SUMMARY_KEYS = ("last_activity_at", "preview", "preview_at", "has_unread", "unread_count")
+WORKSPACE_SUMMARY_KEYS = ("title", "last_activity_at", "preview", "preview_at", "has_unread", "unread_count")
+TERMINAL_SUMMARY_KEYS = ("title", "summary", "output_at_ms")
 
 
 def without_summaries(inventory):
     return dict(inventory, workspaces=[
         dict(
             {k: v for k, v in workspace.items() if k not in WORKSPACE_SUMMARY_KEYS},
-            terminals=[{k: v for k, v in terminal.items() if k not in ("summary", "output_at_ms")}
+            terminals=[{k: v for k, v in terminal.items() if k not in TERMINAL_SUMMARY_KEYS}
                        for terminal in workspace["terminals"]],
         )
         for workspace in inventory["workspaces"]])
@@ -2534,7 +2546,7 @@ class Attachment:
         self.nudge_target = None
         self.nudge_restore_at = None
         self.nudge_deadline = 0.0
-        self.mismatch_nudges = 0
+        self.refill_recoveries()
         # Polled faster until then, and a changed screen held back until `emit_at` is sent then.
         self.boost_until = 0.0
         self.emitted_at = -math.inf
@@ -2555,8 +2567,29 @@ class Attachment:
         if self.paused:
             self.paused = False
             self.size_changed_at = now
-            self.mismatch_nudges = 0
+            self.refill_recoveries()
             self.renew_at = 0.0
+
+    def refill_recoveries(self):
+        """For a size newly asked for. cmux moving to that size and off it again is no such
+        thing: a pane that keeps flapping runs out, and stays as cmux has it."""
+        self.mismatch_nudges = 0
+        self.recoveries = 0
+        self.converged_at = None
+
+    def lose_convergence(self, now):
+        """cmux shows another size. Only a size that held for long enough until now gives back
+        what was spent on it."""
+        if self.converged_at is not None and now - self.converged_at >= CONVERGED_FOR:
+            self.recoveries = 0
+        self.converged_at = None
+
+    def spend_recovery(self):
+        """Whether this size may be pressed on cmux once more."""
+        if self.recoveries >= RECOVERY_BUDGET:
+            return False
+        self.recoveries += 1
+        return True
 
 
 def participant_of(client, identifier):
@@ -3238,11 +3271,8 @@ class Loop:
         )
 
     def track_omp_output_working(self, terminal, output_at, recent_key, program_idle_at):
-        source = terminal.get("agent_source")
-        program = source.lower() if isinstance(source, str) and source else os.path.basename(
-            terminal.get("foreground_executable") or "").lower()
         key = terminal["id"].upper()
-        if program not in OUTPUT_ACTIVITY_PROGRAMS or output_at is None:
+        if agent_program(terminal) not in OUTPUT_ACTIVITY_PROGRAMS or output_at is None:
             self.omp_output_activity.pop(key, None)
             return False
         pid = terminal.get("foreground_pid")
@@ -3395,7 +3425,7 @@ class Loop:
         self.omp_surfaces = omp_surfaces
         self.listed = surfaces_of(inventory)
         if inventory != self.inventory:
-            # A summary changing alone is not worth a screenful of rows more than once in a while.
+            # A summary or title changing alone is not worth a screenful of rows more than once in a while.
             only_summaries = self.inventory is not None and without_summaries(inventory) == without_summaries(
                 self.inventory)
             # What was gained or is no longer to be shown goes at once.
@@ -3481,7 +3511,7 @@ class Loop:
             attachment.nudge_target = None
             attachment.nudge_restore_at = None
             attachment.nudge_deadline = 0.0
-            attachment.mismatch_nudges = 0
+            attachment.refill_recoveries()
             self.event(
                 "viewport", surface_id=attachment.surface, attachment=attachment.identifier, active=False,
                 reason="taken_over")
@@ -3602,7 +3632,10 @@ class Loop:
         if got_cols == want_cols and got_rows == want_rows:
             if attachment.nudge_target is None:
                 attachment.mismatch_nudges = 0
+                if attachment.converged_at is None:
+                    attachment.converged_at = now
             return
+        attachment.lose_convergence(now)
         # cmux's MobileViewportApplyGovernor stages back-to-back resizes (such as
         # rotation + split-view sidebar toggle) for 400 ms before applying them.
         # Keep polling briskly and re-asserting briefly so the resized grid lands
@@ -3662,7 +3695,7 @@ class Loop:
             self.stopping = True
             return
         self.yield_if_claimed(attachment)
-        if not attachment.asserting:
+        if not attachment.asserting or not attachment.spend_recovery():
             return
         if not self.reapply_mobile_size_policy(attachment):
             return
@@ -3691,7 +3724,8 @@ class Loop:
         if (attachment.nudge_target is not None
                 or attachment.mismatch_nudges >= max_nudges
                 or now - attachment.size_changed_at < stall_threshold
-                or (rows <= 10 if is_omp else columns <= 20)):
+                or (rows <= 10 if is_omp else columns <= 20)
+                or not attachment.spend_recovery()):
             return
         attachment.mismatch_nudges += 1
         attachment.nudge_target = (columns, rows)
@@ -4300,7 +4334,10 @@ class Loop:
         return True
 
     def viewport_diagnostics(self, attachment):
-        nudges_exhausted = attachment.mismatch_nudges >= self.max_mismatch_nudges(attachment.surface)
+        nudges_exhausted = (
+            attachment.mismatch_nudges >= self.max_mismatch_nudges(attachment.surface)
+            or attachment.recoveries >= RECOVERY_BUDGET
+        )
         clamped = (
             attachment.size is not None
             and attachment.last_grid_size is not None
@@ -4350,7 +4387,7 @@ class Loop:
                 # counts/priority non-destructively so the holder keeps the pane.
                 attachment.forced = True
                 attachment.poll_at = 0.0
-                attachment.mismatch_nudges = 0
+                attachment.refill_recoveries()
                 attachment.renew_at = 0.0
                 self.reapply_mobile_size_policy(attachment, propagate_disconnect=True)
                 attachment.boost_until = max(attachment.boost_until, now + max(self.timing["boost_for"], 1.2))
@@ -4368,7 +4405,7 @@ class Loop:
         attachment.nudge_target = None
         attachment.nudge_restore_at = None
         attachment.nudge_deadline = 0.0
-        attachment.mismatch_nudges = 0
+        attachment.refill_recoveries()
         attachment.alt_borrow_until = 0.0
         # Apply the exact target size directly instead of eagerly nudging columns by -1.
         # Differential alternate-screen TUIs (such as agy) wrap and leave stale status
@@ -4400,7 +4437,7 @@ class Loop:
             attachment.nudge_target = None
             attachment.nudge_restore_at = None
             attachment.nudge_deadline = 0.0
-            attachment.mismatch_nudges = 0
+            attachment.refill_recoveries()
             if command.get("pause", True) is not False:
                 attachment.paused = True
                 attachment.boost_until = 0.0
