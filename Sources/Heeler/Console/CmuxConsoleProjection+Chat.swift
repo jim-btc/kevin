@@ -450,6 +450,8 @@ extension CmuxConsoleProjection {
         switch typing {
         case .paste(let text):
             return [.input(attachment, text: text, paste: true)]
+        case .text(let text):
+            return [.input(attachment, text: text, paste: false)]
         case .keys(let names):
             return try names.map { name -> CmuxCommand in
                 guard let input = CmuxPaneAttach.Input.keystroke(name) else {
@@ -494,8 +496,14 @@ final class CmuxComposerSend: CheckedComposerSend {
 
     func send(_ text: String, route: ComposerRoute, attach: AgentAttachStore?,
               verifying: ComposerWriteVerification?) async -> CheckedSendOutcome {
+        await send(text, route: route, attach: attach, verifying: verifying, asShellCommand: false)
+    }
+
+    func send(_ text: String, route: ComposerRoute, attach: AgentAttachStore?,
+              verifying: ComposerWriteVerification?, asShellCommand: Bool) async -> CheckedSendOutcome {
         guard isCurrent() else { return .failed(CmuxFailure.notConnected.localizedDescription) }
-        return await typing.send(text, route: route, verifying: verifying, current: isCurrent)
+        return await typing.send(
+            text, route: route, verifying: verifying, current: isCurrent, asShellCommand: asShellCommand)
     }
 
     var withheldTicket: UUID? { typing.withheldTicket }

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { rmSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { readJSON, writeJSON } from "./cache.js";
 import { runLimitsRequest } from "./limits-process.js";
 
@@ -48,7 +48,7 @@ function readingFrom(body) {
 // Claude Code 2.1.12 and earlier leave an unknown control request unanswered,
 // so get_usage would only time out. Later versions answer it with an error.
 const LAST_SILENT_VERSION = [2, 1, 12];
-const atOrBefore = (version, limit) => {
+export const claudeAtOrBefore = (version, limit = LAST_SILENT_VERSION) => {
   for (let index = 0; index < limit.length; index++) if (version[index] !== limit[index]) return version[index] < limit[index];
   return true;
 };
@@ -66,7 +66,7 @@ export async function claudeVersion(runtime, directory, known) {
     const file = statSync(runtime.claude);
     identity = [file.dev, file.ino, file.size, file.mtimeMs].join(":");
   } catch { return null; }
-  if (known?.identity === identity && Array.isArray(known.version) && !atOrBefore(known.version, LAST_SILENT_VERSION)) return known;
+  if (known?.identity === identity && Array.isArray(known.version) && !claudeAtOrBefore(known.version, LAST_SILENT_VERSION)) return known;
   const version = await new Promise(resolve => execFile(runtime.claude, ["--version"], {
     cwd: directory, env: strings(runtime.env),
     timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
@@ -109,20 +109,118 @@ export function nextClaudeRead(entries, accounts) {
 /** Ask Claude Code to handle its own sign-in. No prompt or user message is sent. */
 export async function readClaudeLimits(runtime, directory, version = null) {
   if (typeof runtime.claude !== "string" || !runtime.claude.startsWith("/")) return unavailable("programMissing");
-  if (Array.isArray(version) && atOrBefore(version, LAST_SILENT_VERSION)) return unavailable("programTooOld");
+  if (Array.isArray(version) && claudeAtOrBefore(version, LAST_SILENT_VERSION)) return unavailable("programTooOld");
   const reading = await requestClaudeLimits(runtime, directory);
   // Claude Code that cannot use its keychain item answers as if the sign-in
-  // had no plan limits.
-  if (process.platform === "darwin" && reading.state === "unavailable" && reading.reason === "noPlanLimits"
-      && !(await keychainUsable(runtime, directory))) return unavailable("keychainUnavailable");
+  // had no plan limits. When thebees headroom has cached Claude's statusline
+  // or live rate limits on this Host, serve those instead of failing closed.
+  if (reading.state === "unavailable" && reading.reason === "noPlanLimits") {
+    const cached = readHeadroomClaudeLimits(runtime);
+    if (cached) return cached;
+    if (process.platform === "darwin" && !(await keychainUsable(runtime, directory))) {
+      return unavailable("keychainUnavailable");
+    }
+  }
   return reading;
+}
+
+/**
+ * Derives the `thebees headroom` Claude cache stem (`claude`, `claude-rush`,
+ * `claude-sigint`, ...) from the account's `CLAUDE_CONFIG_DIR`.
+ */
+export function headroomAccountName(runtime) {
+  const home = runtime?.env?.HOME;
+  if (typeof home !== "string" || !home.startsWith("/")) return null;
+  const configDir = runtime?.env?.CLAUDE_CONFIG_DIR;
+  if (typeof configDir !== "string" || !configDir.trim()) return "claude";
+  const resolved = resolve(configDir);
+  if (resolved === resolve(home, ".claude")) return "claude";
+  const name = basename(resolved).replace(/^\.+/, "");
+  return /^[a-zA-Z0-9._-]+$/.test(name) ? name : null;
+}
+
+/**
+ * Reads cached Claude Code `rate_limits` written by `thebees headroom`
+ * (`~/.local/state/{thebees,swarm}/.headroom/claude/<account>{,.live}.json`)
+ * when SSH cannot unlock the macOS login keychain. Returns null if absent.
+ */
+export function readHeadroomClaudeLimits(runtime, now = Date.now()) {
+  const home = runtime?.env?.HOME;
+  const account = headroomAccountName(runtime);
+  if (!account || typeof home !== "string" || !home.startsWith("/")) return null;
+  const dirs = [
+    join(home, ".local", "state", "thebees", ".headroom", "claude"),
+    join(home, ".local", "state", "swarm", ".headroom", "claude"),
+  ];
+  const readCache = (path) => {
+    try {
+      const mtimeMs = statSync(path).mtimeMs;
+      const data = readJSON(path);
+      const limits = data?.rate_limits;
+      if (!Number.isFinite(mtimeMs) || !object(limits)) return null;
+      return { limits, mtimeMs };
+    } catch { return null; }
+  };
+  let session = null;
+  let live = null;
+  for (const dir of dirs) {
+    const s = readCache(join(dir, `${account}.json`));
+    if (s && (!session || s.mtimeMs > session.mtimeMs)) session = s;
+    const l = readCache(join(dir, `${account}.live.json`));
+    if (l && (!live || l.mtimeMs > live.mtimeMs)) live = l;
+  }
+  const best = live && (!session || live.mtimeMs >= session.mtimeMs) ? live : session;
+  const donor = best === live ? session : live;
+  if (!best) return null;
+
+  const windows = [];
+  for (const [key, rawWindow] of Object.entries(best.limits)) {
+    if (!object(rawWindow)) continue;
+    const used = rawWindow.used_percentage ?? rawWindow.utilization;
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0) continue;
+    let reset = rawWindow.resets_at ?? null;
+    if (reset === null && object(donor?.limits?.[key]) && donor.limits[key].resets_at != null) {
+      const donorReset = donor.limits[key].resets_at;
+      const donorMs = typeof donorReset === "string" ? Date.parse(donorReset)
+        : Number.isFinite(donorReset) ? donorReset * 1000 : NaN;
+      if (Number.isFinite(donorMs) && donorMs > now) reset = donorReset;
+    }
+    const resetMs = reset === null ? null : typeof reset === "string" ? Date.parse(reset)
+      : Number.isFinite(reset) ? reset * 1000 : NaN;
+    if (resetMs !== null && !Number.isFinite(resetMs)) continue;
+    const expired = resetMs !== null && resetMs <= now;
+    const known = knownWindows[key];
+    if (known) {
+      windows.push({
+        id: known[0],
+        durationMinutes: known[1],
+        usedPercent: used,
+        resetsAt: resetMs === null ? null : new Date(resetMs).toISOString(),
+        expired,
+      });
+    } else if (used > 0 || resetMs !== null) {
+      const label = key.charAt(0).toUpperCase() + key.slice(1);
+      const durationMinutes = Number.isFinite(rawWindow.window_minutes) && rawWindow.window_minutes > 0
+        ? rawWindow.window_minutes : 10080;
+      windows.push({
+        id: `claude:${key}`,
+        durationMinutes,
+        usedPercent: used,
+        resetsAt: resetMs === null ? null : new Date(resetMs).toISOString(),
+        expired,
+        label,
+      });
+    }
+  }
+  if (windows.length === 0) return null;
+  return { state: "ok", source: "lastSession", observedAt: new Date(best.mtimeMs).toISOString(), windows };
 }
 
 /**
  * Whether this session can use the default keychain. An SSH session on macOS
  * cannot. Only the keychain's settings are asked for; no item is read.
  */
-function keychainUsable(runtime, directory) {
+export function keychainUsable(runtime, directory) {
   return new Promise(resolve => execFile("security", ["show-keychain-info"], {
     cwd: directory, env: strings(runtime.env), timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
   }, error => resolve(!error)));

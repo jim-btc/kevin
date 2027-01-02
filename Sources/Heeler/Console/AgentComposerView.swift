@@ -1,6 +1,7 @@
 import Observation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum AgentComposerKeyboardPresentation: Equatable, Sendable {
     case hidden
@@ -102,6 +103,10 @@ struct AgentComposerActions {
     let addImage: (() -> Void)?
     /// Stages the clipboard's image as Add Image would. Nil hides the entry.
     var pasteImage: (() -> Void)? = nil
+    /// Stages explicit media item providers handed to `paste(itemProviders:)`
+    /// (such as iPad drag-and-drop or Edit Menu item-provider pastes) without
+    /// reading `UIPasteboard.general`.
+    var pasteMedia: (([ClipboardAttachment]) -> Void)? = nil
     let addFile: (() -> Void)?
     let showAttachLinks: () -> Void
     let openTerminal: (() -> Void)?
@@ -233,11 +238,13 @@ struct AgentComposerLinkPresentation: Equatable {
     }
 }
 
-/// Decides whether the Composer shows Chat's leading `/` command menu or falls
-/// through to inline skill suggestions (`$skill`, mid-message `/skill`, etc.).
+/// Decides whether the Composer shows Chat's leading `/` command + snippet
+/// menu, `@file` path completion, or inline skill suggestions (`$skill`,
+/// mid-message `/skill`, etc.).
 enum AgentComposerSuggestionPresentation: Equatable {
     case none
-    case commands([ChatCommand])
+    case commands([ChatCommand], snippets: [Snippet] = [])
+    case files(ChatFileCompletion, paths: [String])
     case skills(SkillSuggestionTrigger)
 
     static func resolve(
@@ -246,19 +253,48 @@ enum AgentComposerSuggestionPresentation: Equatable {
         skillsPhase: SkillsPaneStore.Phase?,
         skillTriggerPrefixes: [String]
     ) -> AgentComposerSuggestionPresentation {
-        if let commandMenu, let matches = ChatCommandMenu.suggestions(for: draft, in: commandMenu) {
-            if !matches.isEmpty {
-                return .commands(matches)
-            }
-            if let skillsPhase {
-                switch skillsPhase {
-                case .loading, .failed:
-                    return .commands(matches)
-                case .idle, .loaded:
-                    return .none
+        resolve(
+            draft: draft,
+            commandMenu: commandMenu,
+            skillsPhase: skillsPhase,
+            skillTriggerPrefixes: skillTriggerPrefixes,
+            snippets: [],
+            filePaths: [])
+    }
+
+    static func resolve(
+        draft: String,
+        commandMenu: [ChatCommand]?,
+        skillsPhase: SkillsPaneStore.Phase?,
+        skillTriggerPrefixes: [String],
+        snippets: [Snippet],
+        filePaths: [String]
+    ) -> AgentComposerSuggestionPresentation {
+        if draft.hasPrefix("/") {
+            let commandMatches = commandMenu.flatMap { ChatCommandMenu.suggestions(for: draft, in: $0) }
+            let snippetMatches = snippets.isEmpty ? nil : ChatSnippetCompletion.matches(for: draft, in: snippets)
+            if commandMatches != nil || snippetMatches != nil {
+                let cmds = commandMatches ?? []
+                let snips = snippetMatches ?? []
+                if !cmds.isEmpty || !snips.isEmpty {
+                    return .commands(cmds, snippets: snips)
                 }
+                if commandMenu != nil, let skillsPhase {
+                    switch skillsPhase {
+                    case .loading, .failed:
+                        return .commands(cmds, snippets: snips)
+                    case .idle, .loaded:
+                        break
+                    }
+                }
+                return .none
             }
-            return .none
+        }
+        if !filePaths.isEmpty, let trigger = ChatFileCompletion.detect(draft: draft) {
+            let matches = trigger.matches(in: filePaths)
+            if !matches.isEmpty {
+                return .files(trigger, paths: matches)
+            }
         }
         if !skillTriggerPrefixes.isEmpty,
            let trigger = SkillSuggestionTrigger.detect(draft: draft, prefixes: skillTriggerPrefixes)
@@ -343,6 +379,12 @@ struct AgentComposerView<InputReplacement: View>: View {
     /// Chat's `/` menu, in place of the inline Skill suggestions; nil
     /// outside Chat.
     var commandMenu: [ChatCommand]? = nil
+    /// Optional snippet catalog enabling `/` snippet completion in the strip.
+    var snippets: SnippetStore? = nil
+    /// Optional static file paths for `@file` completion.
+    var fileCompletionPaths: [String] = []
+    /// Optional lazy provider for `@file` paths so transcript updates never rebuild `AgentComposerView.body`.
+    var fileCompletionProvider: (@MainActor () -> [String])? = nil
     /// Offered beside a refusal the terminal can carry out.
     var openAgentTerminal: (() -> Void)? = nil
     /// Shown in the input's place, above the switcher: Chat's Blocked card.
@@ -595,6 +637,9 @@ struct AgentComposerView<InputReplacement: View>: View {
                 store: store,
                 commandMenu: commandMenu,
                 skills: skills,
+                snippets: snippets,
+                filePaths: fileCompletionPaths,
+                fileCompletionProvider: fileCompletionProvider,
                 dismissal: suggestionDismissal)
         }
     }
@@ -605,6 +650,9 @@ struct AgentComposerView<InputReplacement: View>: View {
             isInputFocused: isInputFocused,
             commandMenu: commandMenu,
             skills: skills,
+            snippets: snippets,
+            filePaths: fileCompletionPaths,
+            fileCompletionProvider: fileCompletionProvider,
             dismissal: suggestionDismissal)
     }
 
@@ -697,7 +745,8 @@ struct AgentComposerView<InputReplacement: View>: View {
             onFirstResponderRequest: onFirstResponderRequest,
             onKeyboardHandoffSettled: onKeyboardHandoffSettled,
             onHardwareReturn: sendDraft,
-            onPasteImage: actions.canBegin ? actions.pasteImage : nil)
+            onPasteImage: actions.pasteImage,
+            onPasteMedia: actions.pasteMedia)
     }
 
     private func failureRow(
@@ -776,7 +825,15 @@ struct AgentComposerView<InputReplacement: View>: View {
         // without a picker, such as Claude Code's /clear. The send still
         // reads the input box first, and the terminal is one tap away if
         // the command opens a menu.
-        if store.canSendAnyway {
+        if store.isShellCommandConfirmation {
+            Button("Run Command") {
+                Task { await deliverDraft { await store.sendAnyway(policy: sendPolicy) } }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .accessibilityHint(String(localized: "Types ! to enter shell mode and runs this command in the Agent"))
+            .accessibilityIdentifier("composer.runShellCommand")
+        } else if store.canSendAnyway {
             Button("Send Anyway") {
                 Task { await deliverDraft { await store.sendAnyway(policy: sendPolicy) } }
             }
@@ -1099,6 +1156,9 @@ extension AgentComposerView where InputReplacement == EmptyView {
         inputMode: AgentInputMode = .composer,
         sendPolicy: ComposerDeliveryPolicy = .terminal,
         commandMenu: [ChatCommand]? = nil,
+        snippets: SnippetStore? = nil,
+        fileCompletionPaths: [String] = [],
+        fileCompletionProvider: (@MainActor () -> [String])? = nil,
         openAgentTerminal: (() -> Void)? = nil,
         focusRequest: Int = 0,
         keyboardDismissRequest: Int = 0,
@@ -1142,6 +1202,9 @@ extension AgentComposerView where InputReplacement == EmptyView {
             inputMode: inputMode,
             sendPolicy: sendPolicy,
             commandMenu: commandMenu,
+            snippets: snippets,
+            fileCompletionPaths: fileCompletionPaths,
+            fileCompletionProvider: fileCompletionProvider,
             openAgentTerminal: openAgentTerminal,
             inputReplacement: nil,
             focusRequest: focusRequest,
@@ -1168,28 +1231,47 @@ private struct ComposerSuggestionsSlot: View {
     let isInputFocused: Bool
     let commandMenu: [ChatCommand]?
     let skills: SkillsPaneStore?
+    let snippets: SnippetStore?
+    let filePaths: [String]
+    let fileCompletionProvider: (@MainActor () -> [String])?
     let dismissal: ComposerSuggestionDismissal
 
     private var presentation: AgentComposerSuggestionPresentation {
-        AgentComposerSuggestionPresentation.resolve(
+        let resolvedFiles = fileCompletionProvider?() ?? filePaths
+        return AgentComposerSuggestionPresentation.resolve(
             draft: store.draft,
             commandMenu: commandMenu,
             skillsPhase: skills?.phase,
-            skillTriggerPrefixes: skills?.triggerPrefixes ?? [])
+            skillTriggerPrefixes: skills?.triggerPrefixes ?? [],
+            snippets: snippets?.snippets ?? [],
+            filePaths: resolvedFiles)
     }
 
     var body: some View {
         if isInputFocused, !dismissal.isDismissed {
             switch presentation {
-            case .commands(let commands):
+            case .commands(let commands, let matchedSnippets):
                 ChatCommandSuggestions(
                     commands: commands,
+                    snippets: matchedSnippets,
                     skillsPhase: skills?.phase,
                     onRetrySkills: skills.map { store in
                         { Task { await store.refresh() } }
                     },
                     onSelect: { command in
                         store.replaceDraft(with: "/\(command.name) ")
+                    },
+                    onSelectSnippet: { snippet in
+                        store.replaceDraft(with: snippet.body)
+                    },
+                    onDismiss: { dismissal.isDismissed = true })
+            case .files(let trigger, let paths):
+                ChatFilePathSuggestions(
+                    trigger: trigger,
+                    paths: paths,
+                    onSelect: { path in
+                        store.replaceTrailingToken(
+                            trigger.token, with: ChatFileCompletion.insertionText(for: path))
                     },
                     onDismiss: { dismissal.isDismissed = true })
             case .skills(let trigger):
@@ -1216,6 +1298,9 @@ private struct ComposerSuggestionsDraftObserver: View {
     let store: AgentComposerStore
     let commandMenu: [ChatCommand]?
     let skills: SkillsPaneStore?
+    let snippets: SnippetStore?
+    let filePaths: [String]
+    let fileCompletionProvider: (@MainActor () -> [String])?
     let dismissal: ComposerSuggestionDismissal
 
     var body: some View {
@@ -1227,12 +1312,16 @@ private struct ComposerSuggestionsDraftObserver: View {
     }
 
     private func resetDismissalIfNeeded(for draft: String) {
-        let hasActiveTrigger =
+        let resolvedFiles = fileCompletionProvider?() ?? filePaths
+        let hasSlashTrigger =
             (commandMenu.flatMap { ChatCommandMenu.suggestions(for: draft, in: $0) } != nil)
-            || (skills.flatMap { SkillSuggestionTrigger.detect(draft: draft, prefixes: $0.triggerPrefixes) } != nil)
+            || (snippets.flatMap { ChatSnippetCompletion.matches(for: draft, in: $0.snippets) } != nil)
+        let hasFileTrigger = !resolvedFiles.isEmpty && ChatFileCompletion.detect(draft: draft) != nil
+        let hasSkillTrigger = skills.flatMap { SkillSuggestionTrigger.detect(draft: draft, prefixes: $0.triggerPrefixes) } != nil
+        let hasActiveTrigger = hasSlashTrigger || hasFileTrigger || hasSkillTrigger
         if !hasActiveTrigger {
             dismissal.isDismissed = false
-        } else if !dismissal.isDismissed, let skills {
+        } else if !dismissal.isDismissed, (commandMenu != nil && hasSlashTrigger) || hasSkillTrigger, let skills {
             // Typing the prefix is the pane-selection moment: load once,
             // then reuse (the ConsoleStore caches underneath).
             Task { await skills.loadIfNeeded() }
@@ -1255,6 +1344,7 @@ private struct ComposerEditorSlot: View {
     let onKeyboardHandoffSettled: (UUID) -> Void
     let onHardwareReturn: () -> Void
     let onPasteImage: (() -> Void)?
+    var onPasteMedia: (([ClipboardAttachment]) -> Void)? = nil
     @Environment(\.chatFonts) private var chatFonts
 
     var body: some View {
@@ -1267,7 +1357,8 @@ private struct ComposerEditorSlot: View {
                 keyboardHandoffID: keyboardHandoffID, isKeyboardHandoffCurrent: isKeyboardHandoffCurrent,
                 onFirstResponderRequest: onFirstResponderRequest, onKeyboardHandoffSettled: onKeyboardHandoffSettled,
                 onHardwareReturn: onHardwareReturn, onComposingChange: { store.setEditorComposing($0) },
-                onPasteImage: onPasteImage)
+                onPasteImage: onPasteImage,
+                onPasteMedia: onPasteMedia)
             if store.draft.isEmpty {
                 Text(placeholder)
                     .font(chatFonts.body)
@@ -1727,6 +1818,7 @@ private struct AgentComposerTextEditor: UIViewRepresentable {
     let onComposingChange: (Bool) -> Void
     /// Paste Image, for a system paste of a clipboard holding an image and no text.
     var onPasteImage: (() -> Void)? = nil
+    var onPasteMedia: (([ClipboardAttachment]) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onEdit: onEdit, onComposingChange: onComposingChange, isFocused: $isFocused)
@@ -1746,6 +1838,7 @@ private struct AgentComposerTextEditor: UIViewRepresentable {
         textView.onKeyboardHandoffSettled = onKeyboardHandoffSettled
         textView.onHardwareReturn = onHardwareReturn
         textView.onPasteImage = onPasteImage
+        textView.onPasteMedia = onPasteMedia
         return textView
     }
 
@@ -1793,6 +1886,7 @@ private struct AgentComposerTextEditor: UIViewRepresentable {
         textView.onKeyboardHandoffSettled = onKeyboardHandoffSettled
         textView.onHardwareReturn = onHardwareReturn
         textView.onPasteImage = onPasteImage
+        textView.onPasteMedia = onPasteMedia
         let shouldFocus = isFocused
         let focusChanged = coordinator.lastSwiftUIFocus != shouldFocus
         let handoffChanged =
@@ -2013,22 +2107,88 @@ final class AgentComposerUITextView: UITextView {
     var onHardwareReturn: (() -> Void)?
     /// Stages the clipboard's image or video. A text view takes only text, so
     /// without it a paste of media from the edit menu or keyboard does nothing.
-    var onPasteImage: (() -> Void)?
+    var onPasteImage: (() -> Void)? {
+        didSet { updatePasteConfiguration() }
+    }
+    /// Stages media directly from `NSItemProvider`s handed to `paste(itemProviders:)`,
+    /// avoiding reading `UIPasteboard.general` on drag-and-drop or provider pastes.
+    var onPasteMedia: (([ClipboardAttachment]) -> Void)? {
+        didSet { updatePasteConfiguration() }
+    }
+
+    private func updatePasteConfiguration() {
+        if onPasteImage != nil || onPasteMedia != nil {
+            let config = UIPasteConfiguration(forAccepting: NSString.self)
+            config.addTypeIdentifiers(forAccepting: UIImage.self)
+            config.acceptableTypeIdentifiers += [UTType.movie.identifier, UTType.video.identifier]
+            pasteConfiguration = config
+        } else {
+            pasteConfiguration = nil
+        }
+    }
 
     private var pastesAttachment: Bool {
         onPasteImage != nil && ClipboardAttachment.canPasteInTextView(in: .general)
     }
 
+    private static func itemProvidersCarryMediaOnly(_ itemProviders: [NSItemProvider]) -> Bool {
+        let hasVideo = itemProviders.contains {
+            ClipboardAttachment.preferredVideoType(in: $0.registeredTypeIdentifiers) != nil
+        }
+        if hasVideo { return true }
+        let hasImage = itemProviders.contains { ClipboardImageSelection.providerHasImage($0) }
+        let hasText = itemProviders.contains { $0.canLoadObject(ofClass: NSString.self) }
+        return hasImage && !hasText
+    }
+
+    private static func mediaAttachments(from itemProviders: [NSItemProvider]) -> [ClipboardAttachment] {
+        var attachments: [ClipboardAttachment] = []
+        for provider in itemProviders {
+            if let videoType = ClipboardAttachment.preferredVideoType(in: provider.registeredTypeIdentifiers) {
+                attachments.append(.file(ClipboardVideoSelection.fromItemProvider(provider, preferredType: videoType)))
+            } else if ClipboardImageSelection.providerHasImage(provider) {
+                attachments.append(.image(ClipboardImageSelection.fromItemProvider(provider)))
+            }
+        }
+        return attachments
+    }
+
     /// The keyboard's clipboard suggestion, the edit menu and ⌘V all send this.
-    /// `paste(itemProviders:)` stays UITextView's: UIKit calls it only after
-    /// `canPaste(_:)`, which UITextView grants to text alone, so taking the
-    /// clipboard's media there would replace the text it was handed.
     override func paste(_ sender: Any?) {
         if pastesAttachment, let onPasteImage {
             onPasteImage()
         } else {
             super.paste(sender)
         }
+    }
+
+    /// When the caret is mid-draft or a word is selected, iOS's Edit Menu can
+    /// route Paste through `UITextPasteConfigurationSupporting`. Inspect the
+    /// passed `itemProviders` directly so text pastes still use UIKit's default
+    /// insertion while image/video pastes stage without erasing selected text
+    /// or reading a stale clipboard on drag-and-drop.
+    override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+        if (onPasteMedia != nil || onPasteImage != nil), Self.itemProvidersCarryMediaOnly(itemProviders) {
+            return true
+        }
+        return super.canPaste(itemProviders)
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        if Self.itemProvidersCarryMediaOnly(itemProviders) {
+            if let onPasteMedia {
+                let attachments = Self.mediaAttachments(from: itemProviders)
+                if !attachments.isEmpty {
+                    onPasteMedia(attachments)
+                    return
+                }
+            }
+            if let onPasteImage {
+                onPasteImage()
+                return
+            }
+        }
+        super.paste(itemProviders: itemProviders)
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {

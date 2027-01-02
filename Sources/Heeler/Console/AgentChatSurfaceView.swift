@@ -57,6 +57,7 @@ struct AgentChatSurfaceView: View {
     @State private var collapseRequest = 0
     @State private var jumpToLatestRequest = 0
     @State private var scrollToRowRequest = ChatScrollToRowRequest()
+    @State private var findState = ChatFindState()
     /// Whether this Chat has offered the Workspace terminals drawer
     /// (`edgeHandleReserve`).
     @State private var hasOfferedWorkspaceDrawer = false
@@ -573,12 +574,24 @@ struct AgentChatSurfaceView: View {
             ChatStickyUserMessageOverlay(
                 controls: floatingControls,
                 timeline: activeTimeline,
-                showsTimeline: presentation == .timeline && !hidesConversation && checkAgain == nil,
+                showsTimeline: presentation == .timeline && !hidesConversation && checkAgain == nil && !findState.isPresented,
                 placement: stickyHeaderPlacement,
                 onTap: { rowID in
                     scrollToRowRequest = ChatScrollToRowRequest(
                         nonce: scrollToRowRequest.nonce &+ 1, rowID: rowID)
                 })
+        }
+        .overlay(alignment: .top) {
+            if findState.isPresented {
+                ChatFindBarOverlay(
+                    state: findState,
+                    timeline: activeTimeline,
+                    topPadding: max(statusBarInset, topInset) + 4,
+                    onJump: { rowID in
+                        scrollToRowRequest = ChatScrollToRowRequest(
+                            nonce: scrollToRowRequest.nonce &+ 1, rowID: rowID)
+                    })
+            }
         }
         .agentDetailHiddenNavigationChrome(
             keyboardInset: keyboardInset,
@@ -1155,7 +1168,8 @@ struct AgentChatSurfaceView: View {
             rules: sendRules, activity: agentActivity, readScreen: readAgentScreen, droidTarget: chat?.droidScreen.droidTarget,
             displayedDroidTarget: { [chat] in chat?.displayedDroidTarget }, confirmSession: confirmSession,
             heldSession: heldSession, sendConcern: sendConcern, willReadScreen: registerSends,
-            conversation: conversationStamp, cardShown: { [chat] in chat?.blocked.replacesComposer == true })
+            conversation: conversationStamp, cardShown: { [chat] in chat?.blocked.replacesComposer == true },
+            screenClearedBlocked: { [chat] in chat?.blocked.screenProvedLiveComposer == true })
         policy.sessionWrite = chat?.composerWriteCheck(for: composer)
         if let chat, chat.tracksConversationDraft, !program.pinsComposerToSession {
             policy.shownDraftOwner = { chat.composerSessionID }
@@ -1362,6 +1376,12 @@ struct AgentChatSurfaceView: View {
             prepareKeyboardPresentation: prepareComposerKeyboardPresentation,
             sendPolicy: sendPolicy,
             commandMenu: commands,
+            snippets: terminal.snippets,
+            fileCompletionProvider: { [chat, cwd = agent.agent.cwd] in
+                ChatFilePathExtractor.extractPaths(
+                    from: chat?.conversation.transcript.entries ?? [],
+                    workspaceRoot: cwd)
+            },
             openAgentTerminal: { showAgentTerminal() },
             inputReplacement: blockedCard,
             focusRequest: chat?.blocked.composerFocusRequest ?? 0,
@@ -2333,6 +2353,8 @@ struct AgentChatSurfaceView: View {
             addImage: offers.attachments && program != .amp ? { sharedModals.isSelectingPhoto = true } : nil,
             pasteImage: offers.attachments && program != .amp
                 ? { session.pasteClipboard() } : nil,
+            pasteMedia: offers.attachments && program != .amp
+                ? { session.pasteClipboard($0) } : nil,
             addFile: offers.attachments && program != .amp ? { sharedModals.isSelectingFile = true } : nil,
             showAttachLinks: {},
             openTerminal: canOpenTerminal
@@ -2567,10 +2589,16 @@ struct AgentChatSurfaceView: View {
     @Environment(\.openAgentDisplay) private var openAgentDisplay
 
     private var backHeaderActions: [AgentDetailHeaderAction] {
-        var actions = [AgentDetailHeaderAction(id: "terminal-font", title: "Terminal font",
-                                               systemImage: useTerminalFont ? "checkmark" : "textformat") {
-            useTerminalFont.toggle()
-        }]
+        var actions = [
+            AgentDetailHeaderAction(id: "find-in-chat", title: "Find in Chat", systemImage: "magnifyingglass") {
+                findState.present()
+                findState.updateRows(activeTimeline.latest.rows)
+            },
+            AgentDetailHeaderAction(id: "terminal-font", title: "Terminal font",
+                                    systemImage: useTerminalFont ? "checkmark" : "textformat") {
+                useTerminalFont.toggle()
+            }
+        ]
         if let openAgentDisplay {
             actions.append(AgentDetailHeaderAction(id: "display", title: "Display", systemImage: "textformat.size",
                                                    perform: { openAgentDisplay() }))
@@ -2974,7 +3002,7 @@ private struct ChatFloatingTimelineControlsOverlay: View {
     let jumpToLatest: () -> Void
 
     var body: some View {
-        let isReady = timeline.state.isReady
+        let isReady = timeline.isReady
         ZStack(alignment: .bottom) {
             ChatJumpToLatestButton(
                 isVisible: showsTimeline && isReady && !controls.isFollowing,
@@ -3003,14 +3031,13 @@ private struct ChatStickyUserMessageOverlay: View {
     let onTap: (ChatRowID) -> Void
 
     var body: some View {
-        let message = showsTimeline && timeline.state.isReady ? controls.stickyUserMessage : nil
+        let message = showsTimeline && timeline.isReady ? controls.stickyUserMessage : nil
         ChatStickyUserMessageBar(message: message, placement: placement, onTap: onTap)
     }
 }
 
-/// Isolates `ChatTimelineModel.state` observation to the timeline surface and
-/// its loading overlay so streaming text deltas do not re-evaluate
-/// `AgentChatSurfaceView.body` or its Composer / header chrome.
+/// The timeline and its loading overlay. The controller observes the rows
+/// itself, so streamed text re-evaluates no SwiftUI view.
 private struct ChatTimelineBodySlot: View {
     let timeline: ChatTimelineModel
     let syncState: ChatSurfaceSyncState
@@ -3033,10 +3060,8 @@ private struct ChatTimelineBodySlot: View {
     let actions: ChatTimelineActions
 
     var body: some View {
-        let state = timeline.state
         ZStack {
             ChatTimelineView(
-                state: state,
                 timelineModel: timeline,
                 followRequest: syncState.followRequest,
                 collapseRequest: collapseRequest,
@@ -3057,7 +3082,7 @@ private struct ChatTimelineBodySlot: View {
             .ignoresSafeArea(.container, edges: .bottom)
             .opacity(isHidden ? 0 : 1)
             .allowsHitTesting(!isHidden)
-            if showsLoadingRowsOverlay, state.rows.isEmpty {
+            if showsLoadingRowsOverlay, !timeline.hasRows {
                 ProgressView {
                     Text("Loading conversation…")
                         .foregroundStyle(.secondary)
@@ -3070,14 +3095,14 @@ private struct ChatTimelineBodySlot: View {
     }
 }
 
-/// Isolates the cached-sync banner's `timeline.state.rows.isEmpty` observation
+/// Isolates the cached-sync banner's `timeline.hasRows` observation
 /// so live streaming never triggers banner rebuilds in `AgentChatSurfaceView`.
 private struct ChatSyncingCachedBannerSlot: View {
     let timeline: ChatTimelineModel
     let isEligible: Bool
 
     var body: some View {
-        if isEligible, !timeline.state.rows.isEmpty {
+        if isEligible, timeline.hasRows {
             ChatBanner(
                 systemImage: "arrow.triangle.2.circlepath",
                 text: String(localized: "Syncing latest messages…"),
@@ -3633,6 +3658,25 @@ private struct SwitchQuestion: Equatable, Sendable {
     }
 }
 
+private struct ChatFindBarOverlay: View {
+    @Bindable var state: ChatFindState
+    let timeline: ChatTimelineModel
+    let topPadding: CGFloat
+    let onJump: (ChatRowID) -> Void
+
+    var body: some View {
+        ChatFindBar(
+            state: state,
+            rows: { timeline.latest.rows },
+            onJump: onJump)
+        .padding(.top, topPadding)
+        .padding(.horizontal, 12)
+        .onChange(of: timeline.state.revision) { _, _ in
+            state.updateRows(timeline.latest.rows)
+        }
+    }
+}
+
 private struct ClaudeHeadsUpNotice: View {
     let shown: ClaudeHeadsUp.Shown
     let store: BlockedCardStore
@@ -3650,7 +3694,7 @@ private struct ClaudeHeadsUpNotice: View {
                     VStack(alignment: .leading) { actions }
                 }
                 .buttonStyle(.bordered)
-                .disabled(store.headsUpAnswered || shown.localWrites < 0)
+                .disabled(store.headsUpAnswered || shown.localWrites < 0 || store.isDisarmed)
                 if let error { Text(verbatim: error).foregroundStyle(.secondary) }
             }
         }

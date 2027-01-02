@@ -162,11 +162,18 @@ struct ComposerDeliveryPolicy: Sendable {
     var blockedWriteInTarget: (@MainActor () -> TerminalWriteInTarget?)? = nil
     /// Custom write-in delivery hook for non-Attach hosts or tests.
     var deliverBlockedWriteIn: (@MainActor (String, TerminalWriteInTarget) async -> CheckedSendOutcome)? = nil
+    /// Whether this policy's program supports running an explicit `! <command>`
+    /// shell command from Chat after user confirmation.
+    var supportsShellCommand = false
+    /// Whether the backend may split a leading `! <command>` into a literal
+    /// unbracketed `!` keystroke plus pasted body. Enabled only after explicit
+    /// Run Command confirmation in Chat or in the user's Terminal Composer.
+    var submitsAsShellCommand = false
 
     static let terminal = ComposerDeliveryPolicy(
         route: .terminal, insertsIntoAttachWhenBlocked: true, outgoingText: { $0 },
         validate: { _ in nil }, preflight: nil, verify: nil,
-        allowsWriteInWhenBlocked: true)
+        allowsWriteInWhenBlocked: true, submitsAsShellCommand: true)
 
     @MainActor func activeBlockedWriteInTarget(fallback: TerminalWriteInTarget? = nil) -> TerminalWriteInTarget? {
         guard allowsWriteInWhenBlocked || route == .terminal else { return nil }
@@ -246,6 +253,31 @@ struct ComposerDeliveryPolicy: Sendable {
         return policy
     }
 
+    /// This policy with an explicit `! <command>` let past validation after
+    /// the user tapped Run Command. All preflight, Blocked, session, and
+    /// screen checks still apply, and outgoing text is formatted as
+    /// `"!" + body` with no trailing space so backends type literal `!`
+    /// followed by the command body.
+    func admittingShellCommand() -> ComposerDeliveryPolicy {
+        var policy = self
+        let baseValidate = self.validate
+        let baseOutgoing = self.outgoingText
+        policy.validate = { text in
+            if ChatSendRules.shellCommandBody(in: text) != nil {
+                return nil
+            }
+            return baseValidate(text)
+        }
+        policy.outgoingText = { text in
+            if let body = ChatSendRules.shellCommandBody(in: text) {
+                return "!" + body
+            }
+            return baseOutgoing(text)
+        }
+        policy.submitsAsShellCommand = true
+        return policy
+    }
+
     /// This policy with an `.unconfirmedInputBox` screen-recognition hold
     /// overridden, for a Send Anyway the user chose after that refusal.
     /// Validation, Blocked, session, dialog, shell-mode, draft, and
@@ -280,4 +312,7 @@ struct ComposerNotice: Equatable {
     /// The `/command` already admitted by a prior Send Anyway on this draft,
     /// carried forward if preflight then held with `.unconfirmedInputBox`.
     var admittedCommand: String? = nil
+    /// Whether this refusal is a runnable `! <command>` shell command that
+    /// offers a one-tap Run Command action.
+    var allowsShellCommandRun: Bool = false
 }

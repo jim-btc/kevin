@@ -26,17 +26,29 @@ final class CoordinatorStore {
         let role: Role
         var text: String
         var isUntrustedToolOutput: Bool
+        /// Identifies the dedicated Host session (`"<hostUUID>:<paneID>"`) that owns
+        /// this message when created in `.hostSession` mode, or `nil` for Direct Model
+        /// turns so Host transcript syncs replace only their own session's block.
+        var hostSessionID: String?
+        /// Transcript entry IDs for Host messages (a combined reply spanning
+        /// tool calls may map to multiple assistant entries) so a bounded sync
+        /// window preserves all older owned turns instead of dropping them.
+        var hostEntryIDs: [String]
 
         init(
             id: UUID = UUID(),
             role: Role,
             text: String,
-            isUntrustedToolOutput: Bool = false
+            isUntrustedToolOutput: Bool = false,
+            hostSessionID: String? = nil,
+            hostEntryIDs: [String] = []
         ) {
             self.id = id
             self.role = role
             self.text = text
             self.isUntrustedToolOutput = isUntrustedToolOutput
+            self.hostSessionID = hostSessionID
+            self.hostEntryIDs = hostEntryIDs
         }
     }
 
@@ -56,6 +68,9 @@ final class CoordinatorStore {
             self.paragraphIndex = paragraphIndex
         }
     }
+
+    static let maxMessages = 200
+    static let maxSpokenSegments = 200
 
     private(set) var messages: [ConversationMessage] = []
     private(set) var voiceState: VoiceState = .idle {
@@ -102,6 +117,7 @@ final class CoordinatorStore {
     @ObservationIgnored private var activeTurnTask: Task<Void, Never>?
     @ObservationIgnored private var activeTurnGeneration: UInt64?
     @ObservationIgnored private var activeAssistantMessageID: UUID?
+    @ObservationIgnored private var droppedUntrustedDepth = 0
     @ObservationIgnored private var spokenSegmentCounter = 0
     @ObservationIgnored private var speechSegmentOffset = 0
     @ObservationIgnored private var lastSpokenParagraphIndex = 0
@@ -179,12 +195,19 @@ final class CoordinatorStore {
             direct.onSessionCardHighlight = { [weak self] highlight in
                 self?.updateSessionCardHighlight(highlight)
             }
+            harness.priorHistoryProvider = { [weak self] in
+                guard let self else { return ([], 0) }
+                return (self.messages, self.droppedUntrustedDepth)
+            }
         }
         if let persisted = memoryStore?.loadConversation(), !persisted.isEmpty {
             self.messages = persisted.compactMap { item in
                 guard let role = ConversationMessage.Role(rawValue: item.role) else { return nil }
-                return ConversationMessage(id: item.id, role: role, text: item.text)
+                return ConversationMessage(
+                    id: item.id, role: role, text: item.text,
+                    hostSessionID: item.hostSessionID, hostEntryIDs: item.hostEntryIDs ?? [])
             }
+            trimMessagesIfNeeded()
         }
         audio.onEvent = { [weak self] event in
             self?.handleAudioEvent(event)
@@ -220,7 +243,9 @@ final class CoordinatorStore {
         // never stalls while cancelling any previous turn or audio playback.
         activeAssistantMessageID = nil
         let displayText = Self.formatDisplayedUserMessage(text: trimmed, attachments: attachments)
-        appendMessage(role: .user, text: displayText)
+        let activeHostKey = currentHostSessionKey
+        let submittedUserMessageID = appendMessage(
+            role: .user, text: displayText, hostSessionID: activeHostKey)
         liveCaption = ""
         errorMessage = nil
         toolActivity = nil
@@ -268,7 +293,11 @@ final class CoordinatorStore {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.executeTurn(userText: trimmed, attachments: attachments, fromVoice: fromVoice)
+            await self.executeTurn(
+                userText: trimmed,
+                attachments: attachments,
+                fromVoice: fromVoice,
+                userMessageID: submittedUserMessageID)
         }
         activeTurnTask = task
         activeTurnGeneration = generation
@@ -301,10 +330,21 @@ final class CoordinatorStore {
     private func executeTurn(
         userText: String,
         attachments: [CoordinatorAttachment] = [],
-        fromVoice: Bool = false
+        fromVoice: Bool = false,
+        userMessageID: UUID? = nil
     ) async {
         if fromVoice {
             voiceTurnsInSession += 1
+        }
+        let turnBackendMode = settings.snapshot.backendMode
+        activeTurnBackendMode = turnBackendMode
+        defer { activeTurnBackendMode = nil }
+        if turnBackendMode != .hostSession,
+            let userID = userMessageID,
+            let idx = messages.lastIndex(where: { $0.id == userID })
+        {
+            messages[idx].hostSessionID = nil
+            messages[idx].hostEntryIDs = []
         }
         activeAssistantMessageID = nil
         spokenSegments = []
@@ -322,20 +362,33 @@ final class CoordinatorStore {
         dispatchAckSpokenInTurn = false
         cancelSlowToolFeedback()
         turnPlaybackBaseline = playbackFinishedCount
+        var turnAssistantMessageID: UUID?
         let result = await backend.runTurn(
             userText: userText,
             attachments: attachments,
             onTextDelta: { [weak self] delta in
                 self?.handleTextDelta(delta)
+                if turnAssistantMessageID == nil {
+                    turnAssistantMessageID = self?.activeAssistantMessageID
+                }
             },
             onSentence: { [weak self] sentence in
                 self?.handleModelSentence(sentence)
+                if turnAssistantMessageID == nil {
+                    turnAssistantMessageID = self?.activeAssistantMessageID
+                }
             },
             onToolActivity: { [weak self] activity in
                 self?.handleToolActivity(activity)
             })
         cancelSlowToolFeedback()
         if Task.isCancelled {
+            if turnBackendMode == .hostSession {
+                backfillHostSessionTagForTurn(
+                    userMessageID: userMessageID,
+                    assistantMessageID: turnAssistantMessageID)
+                persistConversation()
+            }
             if voiceState != .listening {
                 voiceState = .idle
             }
@@ -344,6 +397,11 @@ final class CoordinatorStore {
         switch result {
         case .completed:
             toolActivity = nil
+            if turnBackendMode == .hostSession {
+                backfillHostSessionTagForTurn(
+                    userMessageID: userMessageID,
+                    assistantMessageID: turnAssistantMessageID)
+            }
             persistConversation()
             if currentTurnSpeaks {
                 await drainSpeech()
@@ -355,6 +413,12 @@ final class CoordinatorStore {
             await handlePendingConfirmation()
         case .cancelled:
             toolActivity = nil
+            if turnBackendMode == .hostSession {
+                backfillHostSessionTagForTurn(
+                    userMessageID: userMessageID,
+                    assistantMessageID: turnAssistantMessageID)
+                persistConversation()
+            }
             cancelledTurnsInSession += 1
             if voiceState != .listening {
                 await settleAfterTurn()
@@ -389,7 +453,10 @@ final class CoordinatorStore {
             needsParagraphBreakBeforeNextDelta = false
             let cleaned = delta.drop(while: { $0 == "\n" || $0 == "\r" })
             guard !cleaned.isEmpty else { return }
-            activeAssistantMessageID = appendMessage(role: .assistant, text: String(cleaned))
+            activeAssistantMessageID = appendMessage(
+                role: .assistant,
+                text: String(cleaned),
+                hostSessionID: activeTurnBackendMode == .hostSession ? currentHostSessionKey : nil)
         }
         gate.clearConfirmationPromptRecency()
     }
@@ -404,7 +471,10 @@ final class CoordinatorStore {
             {
                 messages[index].text += " " + trimmed
             } else {
-                activeAssistantMessageID = appendMessage(role: .assistant, text: trimmed)
+                activeAssistantMessageID = appendMessage(
+                    role: .assistant,
+                    text: trimmed,
+                    hostSessionID: activeTurnBackendMode == .hostSession ? currentHostSessionKey : nil)
             }
         }
         gate.clearConfirmationPromptRecency()
@@ -419,7 +489,7 @@ final class CoordinatorStore {
             },
             fallback: lastSpokenParagraphIndex)
         lastSpokenParagraphIndex = max(lastSpokenParagraphIndex, paragraphIndex)
-        spokenSegments.append(SpokenSegment(id: segmentID, text: trimmed, paragraphIndex: paragraphIndex))
+        appendSpokenSegment(SpokenSegment(id: segmentID, text: trimmed, paragraphIndex: paragraphIndex))
         if turnFirstSentenceAt == nil {
             turnFirstSentenceAt = Date()
         }
@@ -483,7 +553,7 @@ final class CoordinatorStore {
         modelSpeechEnqueuedForTurn = true
         let segmentID = spokenSegmentCounter
         spokenSegmentCounter += 1
-        spokenSegments.append(
+        appendSpokenSegment(
             SpokenSegment(id: segmentID, text: Self.dispatchAckText, paragraphIndex: lastSpokenParagraphIndex))
         enqueueSpeech(Self.dispatchAckText)
     }
@@ -805,6 +875,24 @@ final class CoordinatorStore {
         await stopConfirmationSpeechForForegroundTap()
         let outcome = await gate.handleTap(.cancel(nonce: action.nonce))
         await applyGateOutcome(outcome)
+    }
+
+    /// Drops what waits for approval before Drive Mode moves to another
+    /// Agent, and ends the turn under way, which could stage more for the
+    /// Agent left behind. The gate is disarmed before this first suspends,
+    /// even while `pendingAction` does not show what a turn staged there, and
+    /// again once the turn has ended.
+    func cancelPendingActionForNavigation() async {
+        let turn = activeTurnTask
+        let wasWaiting = gate.pendingAction != nil || pendingAction != nil
+        guard wasWaiting || turn != nil else { return }
+        gate.cancelPendingAction()
+        pendingAction = nil
+        await bargeIn()
+        await turn?.value
+        gate.cancelPendingAction()
+        refreshPendingAction()
+        if wasWaiting { backend.recordExternalOutcome("User cancelled the pending action.") }
     }
 
     func selectCandidate(_ index: Int) async {
@@ -1250,6 +1338,8 @@ final class CoordinatorStore {
         activeAssistantMessageID = nil
         currentTurnSpeaks = false
         messages.removeAll()
+        droppedUntrustedDepth = 0
+        turnCounter &+= 1
         memoryStore?.clearConversation()
         liveCaption = ""
         toolActivity = nil
@@ -1263,7 +1353,7 @@ final class CoordinatorStore {
     func renderRedactedMarkdown() -> String {
         guard !messages.isEmpty else { return "" }
         var lines: [String] = ["# Coordinator Conversation", ""]
-        var redactor = UntrustedExportRedactor()
+        var redactor = UntrustedExportRedactor(initialDepth: droppedUntrustedDepth)
         for message in messages {
             let body: String
             if message.isUntrustedToolOutput {
@@ -1285,9 +1375,13 @@ final class CoordinatorStore {
     }
 
     @MainActor
-    private struct UntrustedExportRedactor {
+    struct UntrustedExportRedactor {
         private static let placeholder = CoordinatorSafetyGate.redactedUntrustedOutput
-        private var untrustedDepth = 0
+        private(set) var untrustedDepth = 0
+
+        init(initialDepth: Int = 0) {
+            untrustedDepth = max(0, initialDepth)
+        }
 
         mutating func redact(_ text: String) -> String {
             if untrustedDepth == 0, text.range(of: "untrusted_", options: .caseInsensitive) == nil {
@@ -1517,24 +1611,85 @@ final class CoordinatorStore {
         return text.isEmpty ? header : "\(header)\n\(text)"
     }
 
+    @ObservationIgnored private var activeTurnBackendMode: CoordinatorBackendMode?
+
+    static func hostSessionKey(for id: ConsoleAgent.ID) -> String {
+        "\(id.hostID.uuidString):\(id.paneID)"
+    }
+
+    private var currentHostSessionKey: String? {
+        guard settings.snapshot.backendMode == .hostSession,
+            let linked = harnessBackend?.linkedLiveSession()
+        else { return nil }
+        return Self.hostSessionKey(for: linked.id)
+    }
+
+    private func backfillHostSessionTagForTurn(
+        userMessageID: UUID?,
+        assistantMessageID: UUID?
+    ) {
+        let completed = harnessBackend?.takeLastCompletedTurnEntryIDs()
+        guard let key = completed?.sessionKey ?? currentHostSessionKey else { return }
+        if let userID = userMessageID,
+            let idx = messages.lastIndex(where: { $0.id == userID })
+        {
+            if messages[idx].hostSessionID == nil {
+                messages[idx].hostSessionID = key
+            }
+            if let ids = completed?.userIDs, !ids.isEmpty {
+                messages[idx].hostEntryIDs = ids
+            }
+        }
+        if let assistantID = assistantMessageID,
+            let idx = messages.lastIndex(where: { $0.id == assistantID })
+        {
+            if messages[idx].hostSessionID == nil {
+                messages[idx].hostSessionID = key
+            }
+            if let ids = completed?.assistantIDs, !ids.isEmpty {
+                messages[idx].hostEntryIDs = ids
+            }
+        }
+    }
+
     @discardableResult
     private func appendMessage(
         role: ConversationMessage.Role,
         text: String,
-        isUntrustedToolOutput: Bool = false
+        isUntrustedToolOutput: Bool = false,
+        hostSessionID: String? = nil
     ) -> UUID {
         let message = ConversationMessage(
             role: role,
             text: text,
-            isUntrustedToolOutput: isUntrustedToolOutput)
+            isUntrustedToolOutput: isUntrustedToolOutput,
+            hostSessionID: hostSessionID)
         messages.append(message)
+        trimMessagesIfNeeded()
         persistConversation()
         return message.id
     }
 
+    private func trimMessagesIfNeeded() {
+        guard messages.count > Self.maxMessages else { return }
+        let dropCount = messages.count - Self.maxMessages
+        var redactor = UntrustedExportRedactor(initialDepth: droppedUntrustedDepth)
+        for message in messages[..<dropCount] where !message.isUntrustedToolOutput {
+            _ = redactor.redact(message.text)
+        }
+        droppedUntrustedDepth = redactor.untrustedDepth
+        messages = Array(messages.suffix(Self.maxMessages))
+    }
+
+    private func appendSpokenSegment(_ segment: SpokenSegment) {
+        spokenSegments.append(segment)
+        guard spokenSegments.count > Self.maxSpokenSegments else { return }
+        spokenSegments = Array(spokenSegments.suffix(Self.maxSpokenSegments))
+    }
+
     private func persistConversation() {
         guard let memoryStore else { return }
-        var redactor = UntrustedExportRedactor()
+        var redactor = UntrustedExportRedactor(initialDepth: droppedUntrustedDepth)
         let persisted: [CoordinatorPersistedMessage] = messages.compactMap { message in
             guard !message.isUntrustedToolOutput else { return nil }
             let clean = CoordinatorSecretRedactor.redact(redactor.redact(message.text))
@@ -1543,7 +1698,9 @@ final class CoordinatorStore {
             return CoordinatorPersistedMessage(
                 id: message.id,
                 role: message.role.rawValue,
-                text: clean)
+                text: clean,
+                hostSessionID: message.hostSessionID,
+                hostEntryIDs: message.hostEntryIDs.isEmpty ? nil : message.hostEntryIDs)
         }
         memoryStore.saveConversation(persisted)
     }
@@ -1792,20 +1949,208 @@ final class CoordinatorStore {
         return harnessBackend?.linkedLiveSession()
     }
 
+    /// Resets the linked Host session's primed flag so the next turn sent to a
+    /// freshly launched session seeds prior visual chat history cleanly.
+    func prepareForFreshHostSession() {
+        harnessBackend?.prepareForFreshSession()
+    }
+
     /// Pulls recent turns from the linked Host Coordinator session so messages typed on
-    /// desktop appear in Kev's mobile Chat view when returning to the screen.
+    /// desktop appear in Kev's mobile Chat view when returning to the screen, replacing
+    /// only the overlapping window of messages owned by that Host session so pre-switch
+    /// Direct turns, older owned turns outside the sync window, earlier Host sessions,
+    /// and interleaved Direct turns stay intact with zero duplication.
     func syncFromHostSessionIfNeeded() async {
         guard settings.snapshot.backendMode == .hostSession,
             activeTurnTask == nil,
-            let harnessBackend,
-            let synced = await harnessBackend.syncMessagesFromLinkedSession(),
-            !synced.isEmpty
+            let harnessBackend
         else { return }
-        let existingPairs = messages.map { ($0.role, $0.text) }
-        let syncedPairs = synced.map { ($0.role, $0.text) }
-        guard !Self.pairsEqual(existingPairs, syncedPairs) else { return }
-        messages = synced.map { ConversationMessage(role: $0.role, text: $0.text) }
+        let generationBeforeSync = turnCounter
+        guard let result = await harnessBackend.syncMessagesWithSessionKey(),
+            !result.messages.isEmpty
+        else { return }
+        // Drop stale sync if a user turn started/completed or backend mode changed while awaiting.
+        guard settings.snapshot.backendMode == .hostSession,
+            activeTurnTask == nil,
+            turnCounter == generationBeforeSync
+        else { return }
+        let updated = Self.replacingHostSessionMessages(
+            in: messages, for: result.sessionKey, with: result.messages)
+        let existingPairs = messages.map { ($0.role, $0.text, $0.hostSessionID, $0.hostEntryIDs) }
+        let updatedPairs = updated.map { ($0.role, $0.text, $0.hostSessionID, $0.hostEntryIDs) }
+        guard existingPairs.count != updatedPairs.count
+            || zip(existingPairs, updatedPairs).contains(where: { $0 != $1 })
+        else { return }
+        messages = updated
+        trimMessagesIfNeeded()
         persistConversation()
+    }
+
+    /// Replaces only the overlapping window of messages owned by `sessionKey` with `synced`,
+    /// keeping every owned message before the first overlapping entry (and keeping all owned
+    /// messages when nothing overlaps a bounded tail window), plus preserving full stored text
+    /// when a byte-capped sync clipped a prefix, and keeping all Direct / other-session turns.
+    static func replacingHostSessionMessages(
+        in existing: [ConversationMessage],
+        for sessionKey: String,
+        with synced: [(role: ConversationMessage.Role, text: String, entryID: String?)]
+    ) -> [ConversationMessage] {
+        guard !synced.isEmpty else { return existing }
+        guard let firstOwned = existing.firstIndex(where: { $0.hostSessionID == sessionKey }) else {
+            return existing + synced.map {
+                ConversationMessage(
+                    role: $0.role, text: $0.text, hostSessionID: sessionKey,
+                    hostEntryIDs: $0.entryID.map { [$0] } ?? [])
+            }
+        }
+        let owned = existing[firstOwned...].filter { $0.hostSessionID == sessionKey }
+        let syncedEntryIDs = Set(synced.compactMap(\.entryID))
+
+        // Preserve full stored text when the byte cap clipped an existing entry's text to a prefix.
+        var storedTextByEntryID: [String: String] = [:]
+        for msg in owned where msg.hostEntryIDs.count == 1 {
+            if let entryID = msg.hostEntryIDs.first {
+                storedTextByEntryID[entryID] = msg.text
+            }
+        }
+        let replacement: [ConversationMessage] = synced.map { item in
+            let text: String
+            if let entryID = item.entryID,
+                let stored = storedTextByEntryID[entryID],
+                stored.count > item.text.count,
+                stored.hasPrefix(item.text)
+            {
+                text = stored
+            } else {
+                text = item.text
+            }
+            return ConversationMessage(
+                role: item.role, text: text, hostSessionID: sessionKey,
+                hostEntryIDs: item.entryID.map { [$0] } ?? [])
+        }
+
+        func untaggedMatches(
+            _ msg: ConversationMessage,
+            _ item: (role: ConversationMessage.Role, text: String, entryID: String?)
+        ) -> Bool {
+            guard msg.hostEntryIDs.isEmpty, msg.role == item.role else { return false }
+            if msg.text == item.text { return true }
+            return msg.text.count >= 24 && item.text.count >= 24
+                && (msg.text.hasPrefix(item.text) || item.text.hasPrefix(msg.text))
+        }
+
+        var keptOlderOwned: [ConversationMessage]
+        if let firstOverlap = owned.firstIndex(where: { msg in
+            !msg.hostEntryIDs.isEmpty && msg.hostEntryIDs.contains(where: { syncedEntryIDs.contains($0) })
+        }) {
+            var overlapStart = firstOverlap
+            // Walk backwards across any contiguous untagged turn(s) immediately preceding
+            // `firstOverlap` (e.g. an interrupted turn that didn't capture entry IDs before
+            // the next turn completed) so they are replaced rather than duplicated.
+            var untaggedRunStart = firstOverlap
+            while untaggedRunStart > 0 && owned[untaggedRunStart - 1].hostEntryIDs.isEmpty {
+                untaggedRunStart -= 1
+            }
+            if untaggedRunStart < firstOverlap {
+                var syncedCursor = synced.firstIndex(where: { item in
+                    guard let id = item.entryID else { return false }
+                    return owned[firstOverlap].hostEntryIDs.contains(id)
+                }) ?? 0
+                var idx = firstOverlap - 1
+                while idx >= untaggedRunStart && syncedCursor > 0 {
+                    let msg = owned[idx]
+                    if let match = synced[..<syncedCursor].lastIndex(where: { untaggedMatches(msg, $0) }) {
+                        overlapStart = idx
+                        syncedCursor = match
+                        idx -= 1
+                        continue
+                    }
+                    // An interrupted turn may have left a short partial assistant bubble
+                    // immediately after its user message; if the preceding untagged user
+                    // message matches an earlier entry in `synced`, replace the whole pair.
+                    if msg.role == .assistant,
+                        idx > untaggedRunStart,
+                        owned[idx - 1].role == .user,
+                        let userMatch = synced[..<syncedCursor].lastIndex(where: {
+                            untaggedMatches(owned[idx - 1], $0)
+                        })
+                    {
+                        overlapStart = idx - 1
+                        syncedCursor = userMatch
+                        idx -= 2
+                        continue
+                    }
+                    break
+                }
+            }
+
+            keptOlderOwned = Array(owned[..<overlapStart])
+
+            // If `owned[firstOverlap]` combined multiple assistant entries (e.g. ["a1", "a2"])
+            // and the bounded incoming window starts inside it (at "a2"), preserve the dropped
+            // earlier part ("a1") before `replacement` so nothing is lost.
+            if overlapStart == firstOverlap {
+                let partial = owned[firstOverlap]
+                if partial.hostEntryIDs.count > 1,
+                    let firstCoveredOffset = partial.hostEntryIDs.firstIndex(where: { syncedEntryIDs.contains($0) }),
+                    firstCoveredOffset > 0
+                {
+                    let droppedIDs = Array(partial.hostEntryIDs[..<firstCoveredOffset])
+                    let firstCoveredID = partial.hostEntryIDs[firstCoveredOffset]
+                    let firstCoveredText = synced.first(where: { $0.entryID == firstCoveredID })?.text ?? ""
+                    var preservedPrefix: String?
+                    if !firstCoveredText.isEmpty,
+                        let range = partial.text.range(of: "\n\n" + firstCoveredText, options: .backwards)
+                    {
+                        let candidate = String(partial.text[..<range.lowerBound])
+                        if !candidate.isEmpty {
+                            preservedPrefix = candidate
+                        }
+                    }
+                    if preservedPrefix == nil {
+                        let chunks = partial.text.components(separatedBy: "\n\n")
+                        if chunks.count == partial.hostEntryIDs.count {
+                            let candidate = chunks[..<firstCoveredOffset].joined(separator: "\n\n")
+                            if !candidate.isEmpty {
+                                preservedPrefix = candidate
+                            }
+                        }
+                    }
+                    if let preservedPrefix {
+                        keptOlderOwned.append(
+                            ConversationMessage(
+                                role: partial.role,
+                                text: preservedPrefix,
+                                hostSessionID: sessionKey,
+                                hostEntryIDs: droppedIDs))
+                    }
+                }
+            }
+        } else {
+            // Only search untagged messages strictly after the last ID-tagged message so a
+            // repeated short prompt (e.g. "Status?") from an earlier untagged/failed send
+            // can never anchor before and wipe later ID-tagged turns.
+            let trailingUntaggedStart = (owned.lastIndex(where: { !$0.hostEntryIDs.isEmpty }) ?? -1) + 1
+            let trailingUntagged = owned[trailingUntaggedStart...]
+            if let exactTextAnchor = trailingUntagged.lastIndex(where: { msg in
+                msg.role == synced[0].role && msg.text == synced[0].text
+            }) {
+                keptOlderOwned = Array(owned[..<exactTextAnchor])
+            } else if synced[0].text.count >= 24, let prefixAnchor = trailingUntagged.lastIndex(where: { msg in
+                msg.role == synced[0].role
+                    && msg.text.count >= 24
+                    && (msg.text.hasPrefix(synced[0].text) || synced[0].text.hasPrefix(msg.text))
+            }) {
+                keptOlderOwned = Array(owned[..<prefixAnchor])
+            } else {
+                // Nothing in the bounded incoming window overlaps stored owned messages
+                // (e.g. session advanced past the 30-entry window on desktop): keep them all.
+                keptOlderOwned = owned
+            }
+        }
+        let before = existing[..<firstOwned].filter { $0.hostSessionID != sessionKey }
+        let after = existing[firstOwned...].filter { $0.hostSessionID != sessionKey }
+        return Array(before) + keptOlderOwned + replacement + Array(after)
     }
 
     private static func pairsEqual(

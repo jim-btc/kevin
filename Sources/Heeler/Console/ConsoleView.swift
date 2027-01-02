@@ -77,6 +77,11 @@ struct ConsoleView: View {
     @State var connectionDetailRequest: ConsoleConnectionDetailRequest? = nil
     @State var isShowingHostIssues = false
     @State var isShowingActionQueueTriage = false
+    @State var isShowingCrossTranscriptSearch = false
+    @State var isDuoInnerDisplay = false
+    @State private var duoWindow = WindowReference()
+    @State private var crossTranscriptSearchService = CrossTranscriptSearchService(
+        cacheRoot: FileChatTranscriptCache.defaultRoot)
     @State var actionQueueTriageDetent: PresentationDetent = .large
     @State var isShowingSwarmsSheet = false
     @State var isShowingCoordinatorSheet = false
@@ -224,6 +229,50 @@ struct ConsoleView: View {
     }
 
     private var tabs: some View {
+        applyingPhase4Hooks(to: coreTabs)
+    }
+
+    private func applyingPhase4Hooks<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: $isShowingCrossTranscriptSearch) {
+                CrossTranscriptSearchView(
+                    service: crossTranscriptSearchService,
+                    hostNames: Dictionary(uniqueKeysWithValues: hosts.hosts.map { ($0.id, $0.name) }),
+                    hostFilter: hostFilter.isEmpty ? nil : hostFilter,
+                    onSelect: { hit in
+                        openAgentFromCrossTranscriptHit(hit)
+                    })
+            }
+            .onAppear {
+                consumeIntentDestination()
+            }
+            .onChange(of: KevinIntentNavigator.shared.request) { _, _ in
+                consumeIntentDestination()
+            }
+            .onChange(of: console.pendingActionQueueRequestNonce) { _, _ in
+                openActionQueueFromWidget()
+            }
+            .onChange(of: console.pendingBlockedJumpAgentID) { _, agentID in
+                guard let agentID else { return }
+                console.pendingBlockedJumpAgentID = nil
+                openAgentFromQueue(agentID)
+            }
+            .background {
+                WindowReader(
+                    onWindow: { window in
+                        duoWindow.attach(window)
+                        let inner = window.isDuoInnerDisplay
+                        if isDuoInnerDisplay != inner { isDuoInnerDisplay = inner }
+                    },
+                    onLayout: {
+                        guard let window = duoWindow.window else { return }
+                        let inner = window.isDuoInnerDisplay
+                        if isDuoInnerDisplay != inner { isDuoInnerDisplay = inner }
+                    })
+            }
+    }
+
+    private var coreTabs: some View {
         applyingConsoleSheets(to: tabViewContent)
             .sheet(isPresented: $isShowingActionQueueTriage, onDismiss: {
                 actionQueueTriageDetent = .large
@@ -319,6 +368,8 @@ struct ConsoleView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     console.unread.flushPendingPersist()
+                } else {
+                    consumeIntentDestination()
                 }
             }
             .onChange(of: listPick) {
@@ -944,6 +995,41 @@ struct ConsoleView: View {
         isShowingCoordinatorSheet = false
         selectAgent(id)
         detailDidOpenFromSidebar()
+    }
+
+    private func openActionQueueFromWidget() {
+        isShowingSwarmsSheet = false
+        isShowingCoordinatorSheet = false
+        if tabVisibility.isShown(.queue) {
+            selectTab(.queue)
+        } else {
+            isShowingActionQueueTriage = true
+        }
+    }
+
+    private func consumeIntentDestination() {
+        guard let destination = KevinIntentNavigator.shared.takeDestination() else { return }
+        switch destination {
+        case .driveMode:
+            openCoordinator(driveMode: true)
+        case .nextBlockedAgent:
+            if let blocked = console.agents.first(where: { $0.agent.status == .blocked }) {
+                openAgentFromQueue(blocked.id)
+            } else {
+                openActionQueueFromWidget()
+            }
+        case .usage:
+            showUsage()
+        }
+    }
+
+    private func openAgentFromCrossTranscriptHit(_ hit: CrossTranscriptSearchHit) {
+        if let agent = console.agents.first(where: {
+            $0.hostID == hit.hostID
+                && ($0.agent.terminalID == hit.terminalID || $0.agent.paneID == hit.terminalID)
+        }) {
+            openAgentInChat(agent.id)
+        }
     }
 
     /// A scoped Agent always opens the sheet, which carries the scope; the

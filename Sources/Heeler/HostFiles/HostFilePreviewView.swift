@@ -33,7 +33,7 @@ struct HostFilePreviewView: View {
                     }
                 }
         }
-        .task { preview.open() }
+        .task { preview.openIfNeeded() }
         .overlay {
             if let progress = preview.exportProgress {
                 HostFileExportProgress(received: progress.received, total: progress.total) {
@@ -78,6 +78,10 @@ struct HostFilePreviewView: View {
                 .ignoresSafeArea(edges: .bottom)
         case .media(let url):
             HostFileMediaView(url: url)
+        case .streamingMedia(let stream):
+            HostFileMediaView(stream: stream) { error in
+                preview.mediaPlaybackFailed(error)
+            }
         case .document(let url):
             HostFileDocumentView(url: url)
                 .ignoresSafeArea(edges: .bottom)
@@ -194,7 +198,6 @@ private struct HostFileTextPage: View {
             } else if let blocks = document.markdown, !preview.showsMarkdownSource {
                 ScrollView {
                     ChatMarkdownView(blocks: blocks)
-                        .textSelection(.enabled)
                         .padding(.horizontal, 20)
                         .padding(.vertical, 16)
                         .frame(maxWidth: ReadableColumn.width)

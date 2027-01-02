@@ -1315,13 +1315,263 @@ final class AgentChatStore {
     }
 
     func resolveHostPath(_ path: String, files: ChatHostFiles? = nil) async throws -> String {
-        if path.hasPrefix("/") { return path }
-        let home = path.hasPrefix("~/") ? try await (files ?? source.files).home() : nil
+        let hostFiles = files ?? source.files
+        if path.hasPrefix("/") {
+            let alternations = ChatImagePath.shorthandAlternations(of: path)
+            guard !alternations.isEmpty else { return path }
+            do {
+                if try await hostFiles.status(path) != nil { return path }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return path
+            }
+            for candidate in alternations {
+                do {
+                    if try await hostFiles.status(candidate) != nil { return candidate }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    continue
+                }
+            }
+            return path
+        }
+        let home = path.hasPrefix("~/") ? try await hostFiles.home() : nil
         let directory = agent.foregroundCwd.flatMap { $0.isEmpty ? nil : $0 } ?? agent.cwd
         guard let resolved = ChatImagePath.resolve(path, cwd: directory, home: home) else {
             throw ChatImagePreviewError.invalidPath
         }
-        return RemoteFilePath.windowsForSFTP(resolved)
+        let primary = RemoteFilePath.windowsForSFTP(resolved)
+        if path.hasPrefix("~/") {
+            let alternations = ChatImagePath.shorthandAlternations(of: resolved)
+            guard !alternations.isEmpty else { return primary }
+            do {
+                if try await hostFiles.status(primary) != nil { return primary }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return primary
+            }
+            for candidate in alternations {
+                let sftpCandidate = RemoteFilePath.windowsForSFTP(candidate)
+                do {
+                    if try await hostFiles.status(sftpCandidate) != nil { return sftpCandidate }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    continue
+                }
+            }
+            return primary
+        }
+        do {
+            if try await hostFiles.status(primary) != nil {
+                return primary
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Transport or permission errors should surface directly on the
+            // primary path instead of triggering fallback probes.
+            return primary
+        }
+        let candidates = Self.fallbackHostPathCandidates(
+            for: path,
+            primaryResolved: resolved,
+            cwd: directory,
+            entries: conversation.transcript.entries)
+        for candidate in candidates {
+            let sftpCandidate = RemoteFilePath.windowsForSFTP(candidate)
+            do {
+                if try await hostFiles.status(sftpCandidate) != nil {
+                    return sftpCandidate
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                continue
+            }
+        }
+        return primary
+    }
+
+    /// Prioritized fallback absolute paths for a relative file/image link
+    /// (such as a bare filename `poster.png` or sibling-repo path
+    /// `sibling-repo/README.md`) when `cwd + path` does not exist on the Host.
+    /// Grounded strictly in paths already seen in the session transcript and
+    /// the immediate parent directory of `cwd`; never walks the filesystem.
+    static func fallbackHostPathCandidates(
+        for rawPath: String,
+        primaryResolved: String,
+        cwd: String?,
+        entries: [ChatEntry],
+        limit: Int = 8
+    ) -> [String] {
+        var relative = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while relative.hasPrefix("./") {
+            relative.removeFirst(2)
+        }
+        while relative.hasSuffix("/") {
+            relative.removeLast()
+        }
+        guard !relative.isEmpty,
+            !relative.hasPrefix("/"),
+            !relative.hasPrefix("~"),
+            !relative.split(separator: "/").contains("..")
+        else { return [] }
+
+        let shorthandTargets = ChatImagePath.shorthandAlternations(of: relative)
+        let relativeTargets = [relative] + shorthandTargets
+        let targetSuffixes = relativeTargets.map { "/" + $0 }
+        var exactMatchesByTarget: [[String]] = Array(repeating: [], count: targetSuffixes.count)
+        var recentDirectories: [String] = []
+        var seenDirs: Set<String> = []
+
+        func recordDir(_ dir: String) {
+            var current = dir
+            while current.count > 1 && current.hasSuffix("/") {
+                current.removeLast()
+            }
+            for _ in 0..<3 {
+                guard current.hasPrefix("/"), current.count > 1 else { break }
+                if seenDirs.insert(current).inserted {
+                    recentDirectories.append(current)
+                }
+                guard let slash = current.lastIndex(of: "/"), slash > current.startIndex else { break }
+                current = String(current[..<slash])
+            }
+        }
+
+        func recordAbsolutePath(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("/"), RemoteFilePath.isAcceptable(trimmed) else { return }
+            for (index, suffix) in targetSuffixes.enumerated() where trimmed.hasSuffix(suffix) {
+                exactMatchesByTarget[index].append(trimmed)
+            }
+            if let slash = trimmed.lastIndex(of: "/"), slash > trimmed.startIndex {
+                recordDir(String(trimmed[..<slash]))
+            }
+        }
+
+        func extractFileURLPaths(from text: String) -> [String] {
+            var results: [String] = []
+            var searchStart = text.startIndex
+            while let range = text.range(of: "file:///", range: searchStart..<text.endIndex) {
+                var end = range.upperBound
+                while end < text.endIndex {
+                    let ch = text[end]
+                    if ch.isWhitespace || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'" {
+                        break
+                    }
+                    end = text.index(after: end)
+                }
+                let rawURL = String(text[range.lowerBound..<end])
+                if let parsed = URL(string: rawURL) {
+                    let path = parsed.path
+                    if path.hasPrefix("/") {
+                        results.append(path)
+                    }
+                }
+                searchStart = end
+            }
+            return results
+        }
+
+        // Scan newest entries first (bounded to 400 recent entries).
+        for entry in entries.suffix(400).reversed() {
+            switch entry.content {
+            case .tool(let tool):
+                if let imagePath = tool.imagePath {
+                    recordAbsolutePath(imagePath)
+                }
+                if let changes = tool.fileChanges {
+                    if let dir = changes.directory, dir.hasPrefix("/") {
+                        recordDir(dir)
+                    }
+                    for file in changes.files {
+                        if file.path.hasPrefix("/") {
+                            recordAbsolutePath(file.path)
+                        } else if let dir = changes.directory,
+                            let joined = ChatImagePath.resolve(file.path, cwd: dir)
+                        {
+                            recordAbsolutePath(joined)
+                        }
+                    }
+                }
+                if tool.title.hasPrefix("/") {
+                    let cleaned = tool.title.split(separator: ":", maxSplits: 1).first.map(String.init) ?? tool.title
+                    recordAbsolutePath(cleaned)
+                }
+                if let subtitle = tool.subtitle, subtitle.hasPrefix("/") {
+                    recordAbsolutePath(subtitle)
+                }
+            case .assistant(let message):
+                for urlPath in extractFileURLPaths(from: message.text) {
+                    recordAbsolutePath(urlPath)
+                }
+            case .user(let message):
+                for imagePath in message.imagePaths {
+                    recordAbsolutePath(imagePath)
+                }
+            default:
+                break
+            }
+        }
+
+        var ordered: [String] = []
+        var seen: Set<String> = [primaryResolved]
+
+        func appendCandidate(_ candidate: String) {
+            guard ordered.count < limit,
+                candidate.hasPrefix("/"),
+                RemoteFilePath.isAcceptable(candidate),
+                seen.insert(candidate).inserted
+            else { return }
+            ordered.append(candidate)
+        }
+
+        // 1. Exact suffix matches against paths already seen in the transcript
+        // (literal path first, then shorthand alternations in written order).
+        for matches in exactMatchesByTarget {
+            for match in matches {
+                appendCandidate(match)
+            }
+        }
+
+        // 2. Shorthand alternations inside cwd itself (e.g. Dark-SRX-0/1.jpg -> cwd/Dark-SRX-0.jpg).
+        if !shorthandTargets.isEmpty, let cwd, cwd.hasPrefix("/") {
+            var trimmedCwd = cwd
+            while trimmedCwd.count > 1 && trimmedCwd.hasSuffix("/") {
+                trimmedCwd.removeLast()
+            }
+            for alt in shorthandTargets {
+                appendCandidate("\(trimmedCwd)/\(alt)")
+            }
+        }
+
+        // 3. Sibling path under parent of agent CWD (e.g. sibling-repo/README.md).
+        if relative.contains("/"), let cwd, cwd.hasPrefix("/") {
+            var trimmedCwd = cwd
+            while trimmedCwd.count > 1 && trimmedCwd.hasSuffix("/") {
+                trimmedCwd.removeLast()
+            }
+            if let slash = trimmedCwd.lastIndex(of: "/"), slash > trimmedCwd.startIndex {
+                let parent = String(trimmedCwd[..<slash])
+                for target in relativeTargets {
+                    appendCandidate("\(parent)/\(target)")
+                }
+            }
+        }
+
+        // 4. Recently referenced transcript directories and their parent repo roots.
+        for dir in recentDirectories {
+            for target in relativeTargets {
+                appendCandidate("\(dir)/\(target)")
+            }
+        }
+
+        return ordered
     }
 
     /// Whether a user request for earlier history can start right now.
@@ -4515,6 +4765,15 @@ extension ChatProgram {
         switch self {
         case .pi, .omp, .grok: true
         case .claude, .codex, .opencode, .agy, .droid, .devin, .amp: false
+        }
+    }
+
+    /// Whether the program enters inline shell-command mode when a literal `!`
+    /// is typed on an empty prompt.
+    var supportsShellMode: Bool {
+        switch self {
+        case .claude, .codex, .pi, .omp, .grok, .opencode, .agy, .devin: true
+        case .droid, .amp: false
         }
     }
 
